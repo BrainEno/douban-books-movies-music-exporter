@@ -1,4 +1,4 @@
-# 发布计划：Grizzly / Greasemonkey 用户脚本平台
+# 发布计划：GreasyFork / OpenUserJS 用户脚本平台
 
 ## 目标
 将本脚本发布到用户脚本平台，提升影响力，让更多豆瓣用户能方便地将书影音目录导出到 Notion。
@@ -10,7 +10,7 @@
 | GreasyFork | https://greasyfork.org | 高 | 中文用户最熟悉的用户脚本平台，审核较快 |
 | GitHub (本仓库) | https://github.com/BrainEno/douban-books-movies-music-exporter | 高 | 已有仓库，可作为源码托管和更新来源 |
 | OpenUserJS | https://openuserjs.org | 中 | 另一个主流平台，审核宽松 |
-| Grizzly | https://grizzly.connect | 低 | 较新平台，受众相对较小 |
+
 
 ## 发布前检查清单
 
@@ -110,6 +110,6 @@ subject_id: 1234567
 
 ## 优先级排序
 
-1. **高**：Grizzly / GreasyFork 发布（提升影响力）
+1. **高**：GreasyFork 发布（提升影响力）
 2. **中**：Obsidian Markdown 导出（实现简单，用户价值明确）
 3. **低**：Excel .xlsx 直接输出（CSV 已满足大部分需求，SheetJS 会显著增加脚本体积）

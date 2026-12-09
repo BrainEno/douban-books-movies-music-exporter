@@ -91,10 +91,23 @@
     return Array.from(root.querySelectorAll(selector));
   }
 
+  // 检测文本中是否存在编码异常（如 Unicode 替换字符 \uFFFD、控制字符等）。
+  // 不修改原始文本，仅返回检测结果，供上层决定是否标记。
+  function detectEncodingIssues(text) {
+    const str = String(text || '');
+    const hasReplacement = /\uFFFD/.test(str);
+    const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
+    return {
+      hasIssues: hasReplacement || hasControl,
+      hasReplacementChar: hasReplacement,
+      hasControlChar: hasControl,
+    };
+  }
+
+  // 规范化文本：仅清理控制字符和过多空白，不删除 Unicode 替换字符，
+  // 以免掩盖编码问题。替换字符保留在输出中，配合 encodingStatus 标记使用。
   function normalizeText(text) {
     return String(text || '')
-      // 清理 Unicode 替换字符（乱码标记）
-      .replace(/\uFFFD/g, '')
       // 清理控制字符（除了常见空白）
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
       .replace(/\s+/g, ' ')
@@ -172,8 +185,10 @@
     return `${STORAGE_PREFIX}:${sourceId}:${media}:${mode}`;
   }
 
+  // 使用 localStorage 而非 sessionStorage，使浏览器刷新、意外关闭后
+  // 导出进度仍可恢复（localStorage 会跨会话保留）。
   function loadState(sourceId, media, mode) {
-    const raw = sessionStorage.getItem(getStorageKey(sourceId, media, mode));
+    const raw = localStorage.getItem(getStorageKey(sourceId, media, mode));
     if (!raw) return null;
     try {
       return JSON.parse(raw);
@@ -184,11 +199,11 @@
   }
 
   function saveState(sourceId, media, mode, state) {
-    sessionStorage.setItem(getStorageKey(sourceId, media, mode), JSON.stringify(state));
+    localStorage.setItem(getStorageKey(sourceId, media, mode), JSON.stringify(state));
   }
 
   function clearState(sourceId, media, mode) {
-    sessionStorage.removeItem(getStorageKey(sourceId, media, mode));
+    localStorage.removeItem(getStorageKey(sourceId, media, mode));
   }
 
   function createNewState(sourceId, media, mode) {
@@ -777,14 +792,32 @@
     });
   }
 
+  // 判断错误是否应触发重试：429（限流）、超时、网络错误应重试；
+  // 4xx 客户端错误（除 429）不重试。
+  function isRetryableError(error) {
+    const msg = String(error?.message || error || '');
+    if (/HTTP 429/.test(msg)) return true;
+    if (/timeout/i.test(msg)) return true;
+    if (/network|fetch|GM_xmlhttpRequest error/i.test(msg)) return true;
+    // 400/401/403/404 等不重试
+    const httpMatch = msg.match(/HTTP (\d{3})/);
+    if (httpMatch) {
+      const status = parseInt(httpMatch[1], 10);
+      return status >= 500 || status === 429;
+    }
+    return false;
+  }
+
+  // 指数退避重试：基础延迟随重试次数倍增，降低对服务器的压力。
   async function fetchWithRetry(url, attempt = 0) {
     try {
       return await httpGetText(url);
     } catch (error) {
-      if (attempt < RETRY_TIMES) {
-        await sleep(
-          RATE_LIMIT_MS * (attempt + 1),
-        );
+      if (attempt < RETRY_TIMES && isRetryableError(error)) {
+        const backoffMs =
+          RATE_LIMIT_MS * Math.pow(2, attempt);
+
+        await sleep(backoffMs);
 
         return fetchWithRetry(
           url,
@@ -1232,28 +1265,33 @@
     const infoMap =
       extractInfoMap(doc);
 
-    const title =
-      normalizeText(
-        qs(
-          '#wrapper h1 span',
-          doc,
-        )?.textContent ||
-        qs(
-          'h1 span',
-          doc,
-        )?.textContent ||
-        qs(
-          'h1',
-          doc,
-        )?.textContent ||
-        // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
-        qs(
-          'h1 a',
-          doc,
-        )?.textContent ||
-        item.title,
+    const rawTitleEl =
+      qs(
+        '#wrapper h1 span',
+        doc,
       ) ||
-      item.title;
+      qs(
+        'h1 span',
+        doc,
+      ) ||
+      qs(
+        'h1',
+        doc,
+      ) ||
+      // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
+      qs(
+        'h1 a',
+        doc,
+      );
+
+    const rawTitleText =
+      rawTitleEl?.textContent || item.title || '';
+
+    const titleEncoding =
+      detectEncodingIssues(rawTitleText);
+
+    const title =
+      normalizeText(rawTitleText) || item.title;
 
     const cover =
       qs(
@@ -1595,6 +1633,10 @@
         'ok',
       fetchError:
         '',
+      encodingStatus:
+        titleEncoding.hasIssues
+          ? 'suspected-mojibake'
+          : 'ok',
     };
   }
 
@@ -1632,8 +1674,11 @@
     }
   }
 
+  // 逐条抓取并检查点：每条条目抓取完成后立即调用 onCheckpoint 保存进度。
+  // 浏览器刷新或意外关闭后，已完成的条目不会重复请求，失败的条目可重试。
   async function enrichItemsSequentially(
     items,
+    onCheckpoint,
   ) {
     const enriched = [];
 
@@ -1645,6 +1690,12 @@
       const current =
         items[i];
 
+      // 若条目已标记为完成，跳过重复抓取
+      if (current.fetchStatus === 'completed') {
+        enriched.push(current);
+        continue;
+      }
+
       setOverlayStatus(
         `正在抓取详情页...\n` +
         `分类：${current.media}\n` +
@@ -1652,12 +1703,34 @@
         `标题：${current.title || current.subjectId}`,
       );
 
-      const detailItem =
-        await enrichItem(current);
+      let detailItem;
+      try {
+        detailItem =
+          await enrichItem(current);
+        detailItem.fetchStatus = 'completed';
+      } catch (error) {
+        detailItem = {
+          ...current,
+          fetchStatus: 'failed',
+          fetchError:
+            String(
+              error?.message ||
+              error ||
+              'unknown error',
+            ),
+          fetchAttempts:
+            (current.fetchAttempts || 0) + 1,
+        };
+      }
 
       enriched.push(
         detailItem,
       );
+
+      // 逐条检查点：保存当前进度，支持中断后恢复
+      if (onCheckpoint) {
+        await onCheckpoint(enriched);
+      }
 
       await sleep(
         RATE_LIMIT_MS,
@@ -1793,6 +1866,16 @@
     );
   }
 
+  // 电子表格公式注入防护：以 =、+、-、@ 开头的单元格内容，
+  // 前置制表符，防止 Excel / Numbers / Google Sheets 将其解释为公式。
+  // 制表符在电子表格中不可见，但能阻止公式解析。
+  const FORMULA_PREFIXES = ['=', '+', '-', '@'];
+
+  function startsWithFormulaTrigger(value) {
+    const trimmed = String(value ?? '').trimStart();
+    return FORMULA_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  }
+
   function escapeCsvValue(value) {
     const normalized =
       String(value ?? '')
@@ -1805,11 +1888,16 @@
           '\n',
         );
 
-    const escaped =
+    let escaped =
       normalized.replaceAll(
         '"',
         '""',
       );
+
+    // 公式注入防护：前置制表符，使电子表格将其视为纯文本而非公式
+    if (startsWithFormulaTrigger(escaped)) {
+      escaped = `\t${escaped}`;
+    }
 
     const shouldQuote =
       escaped.includes(',') ||
@@ -1828,7 +1916,9 @@
     const buffer = [];
 
     buffer.push(
-      // 已移除 BOM（\uFEFF），防止 Notion 将首列表头粘连导致所有字段挤在一列
+      // BOM 放在文件最开头，不与表头拼接。Excel 需要 BOM 识别 UTF-8 中文；
+      // Notion 会自动剥离 BOM，不会把 BOM 计入首个表头。
+      '\uFEFF' +
       headers
         .map(
           (h) =>
@@ -2003,184 +2093,112 @@
       });
   }
 
+  // 根据字段 Schema 构建通用表格 CSV 的行数据。
+  // 对于 Schema 中不存在于 item 的字段，输出空字符串。
+  // 根据字段 Schema 构建通用表格 CSV 的行数据。
+  // 数据从 item[f.id] 读取，写入行键 f.spreadsheetKey。
+  // 对于 Schema 中不存在于 item 的字段，输出空字符串。
   function buildSpreadsheetRows(items) {
-    return items.map(
-      (item) => ({
-        mediaType:
-          item.media,
-        status:
-          item.status,
-        title:
-          item.title,
-        creators:
-          item.creators,
-        author:
-          item.author,
-        countryOrRegion:
-          item.countryOrRegion,
-        doubanRating:
-          item.doubanRating,
-        myRating:
-          item.myRating,
-        markedAt:
-          item.markedAt,
-        dateText:
-          item.dateText,
-        year:
-          item.year,
-        publisherOrStudio:
-          item.publisherOrStudio,
-        identifier:
-          item.identifier,
-        price:
-          item.price,
-        genre:
-          item.genre,
-        comment:
-          item.comment,
-        summary:
-          item.summary,
-        cover:
-          item.cover,
-        link:
-          item.link,
-        subjectId:
-          item.subjectId,
-        fetchStatus:
-          item.fetchStatus,
-        fetchError:
-          item.fetchError,
-        rawInfo:
-          JSON.stringify(
-            item.rawInfo ||
-            {},
-          ),
-      }),
-    );
+    return items.map((item) => {
+      const row = {};
+      FIELD_SCHEMA.forEach((f) => {
+        const value =
+          item[f.id] !== undefined && item[f.id] !== null
+            ? item[f.id]
+            : '';
+        row[f.spreadsheetKey] = value;
+      });
+      return row;
+    });
   }
 
+  // 根据字段 Schema 构建 Notion CSV 的行数据。
+  // 数据从 item[f.id] 读取，写入行键 f.notionKey（如 id='title' → key='Name'）。
+  // 对于 Schema 中不存在于 item 的字段，输出空字符串。
   function buildNotionRows(items) {
-    return items.map(
-      (item) => ({
-        Name:
-          item.title,
-        'Media Type':
-          item.media,
-        Status:
-          item.status,
-        Creator:
-          item.creators,
-        Author:
-          item.author,
-        'Country / Region':
-          item.countryOrRegion,
-        'Archive Sort Creator':
-          item.creators,
-        'Archive Sort Country':
-          item.countryOrRegion,
-        'Archive Sort Year':
-          item.year,
-        'Douban Rating':
-          item.doubanRating,
-        'My Rating':
-          item.myRating,
-        'Marked At':
-          item.markedAt,
-        'Release / Publish Date':
-          item.dateText,
-        Year:
-          item.year,
-        'Publisher / Studio / Label':
-          item.publisherOrStudio,
-        Identifier:
-          item.identifier,
-        Price:
-          item.price,
-        Genre:
-          item.genre,
-        Comment:
-          item.comment,
-        Summary:
-          item.summary,
-        'Cover URL':
-          item.cover,
-        'Douban URL':
-          item.link,
-        'Subject ID':
-          item.subjectId,
-        'Raw Info':
-          JSON.stringify(
-            item.rawInfo ||
-            {},
-          ),
-      }),
-    );
+    return items.map((item) => {
+      const row = {};
+      FIELD_SCHEMA.forEach((f) => {
+        const value =
+          item[f.id] !== undefined && item[f.id] !== null
+            ? item[f.id]
+            : '';
+        row[f.notionKey] = value;
+      });
+      return row;
+    });
   }
 
-  const SPREADSHEET_HEADERS = [
-    { key: 'mediaType', label: '类型' },
-    { key: 'status', label: '标记状态' },
-    { key: 'title', label: '标题' },
-    { key: 'creators', label: '创作者' },
-    { key: 'author', label: '作者' },
-    { key: 'countryOrRegion', label: '国家/地区' },
-    { key: 'doubanRating', label: '豆瓣评分' },
-    { key: 'myRating', label: '我的评分' },
-    { key: 'markedAt', label: '标记日期' },
-    { key: 'dateText', label: '发行/出版日期' },
-    { key: 'year', label: '年份' },
-    { key: 'publisherOrStudio', label: '出版社/片源地区/厂牌' },
-    { key: 'identifier', label: 'ISBN/条形码/IMDb' },
-    { key: 'price', label: '定价' },
-    { key: 'genre', label: '流派/类型' },
-    { key: 'comment', label: '简评' },
-    { key: 'summary', label: '摘要' },
-    { key: 'cover', label: '封面链接' },
-    { key: 'link', label: '条目链接' },
-    { key: 'subjectId', label: '条目ID' },
-    { key: 'fetchStatus', label: '抓取状态' },
-    { key: 'fetchError', label: '抓取错误' },
-    { key: 'rawInfo', label: '原始信息' },
+  // 统一字段 Schema：每个字段在通用表格 CSV 和 Notion CSV 中的键名映射。
+  // requiredForNotion 为 true 的字段（如 Name/标题）不可被用户取消勾选，
+  // 防止导出的 Notion CSV 丢失关键列。
+  const FIELD_SCHEMA = [
+    { id: 'title', label: '标题 / Name', spreadsheetKey: 'title', notionKey: 'Name', requiredForNotion: true },
+    { id: 'mediaType', label: '类型 / Media Type', spreadsheetKey: 'mediaType', notionKey: 'Media Type' },
+    { id: 'status', label: '标记状态 / Status', spreadsheetKey: 'status', notionKey: 'Status' },
+    { id: 'creators', label: '创作者 / Creator', spreadsheetKey: 'creators', notionKey: 'Creator' },
+    { id: 'author', label: '作者 / Author', spreadsheetKey: 'author', notionKey: 'Author' },
+    { id: 'countryOrRegion', label: '国家/地区 / Country / Region', spreadsheetKey: 'countryOrRegion', notionKey: 'Country / Region' },
+    { id: 'doubanRating', label: '豆瓣评分 / Douban Rating', spreadsheetKey: 'doubanRating', notionKey: 'Douban Rating' },
+    { id: 'myRating', label: '我的评分 / My Rating', spreadsheetKey: 'myRating', notionKey: 'My Rating' },
+    { id: 'markedAt', label: '标记日期 / Marked At', spreadsheetKey: 'markedAt', notionKey: 'Marked At' },
+    { id: 'dateText', label: '发行/出版日期 / Release / Publish Date', spreadsheetKey: 'dateText', notionKey: 'Release / Publish Date' },
+    { id: 'year', label: '年份 / Year', spreadsheetKey: 'year', notionKey: 'Year' },
+    { id: 'publisherOrStudio', label: '出版社/片源地区/厂牌 / Publisher / Studio / Label', spreadsheetKey: 'publisherOrStudio', notionKey: 'Publisher / Studio / Label' },
+    { id: 'identifier', label: 'ISBN/条形码/IMDb / Identifier', spreadsheetKey: 'identifier', notionKey: 'Identifier' },
+    { id: 'price', label: '定价 / Price', spreadsheetKey: 'price', notionKey: 'Price' },
+    { id: 'genre', label: '流派/类型 / Genre', spreadsheetKey: 'genre', notionKey: 'Genre' },
+    { id: 'comment', label: '简评 / Comment', spreadsheetKey: 'comment', notionKey: 'Comment' },
+    { id: 'summary', label: '摘要 / Summary', spreadsheetKey: 'summary', notionKey: 'Summary' },
+    { id: 'cover', label: '封面链接 / Cover URL', spreadsheetKey: 'cover', notionKey: 'Cover URL' },
+    { id: 'link', label: '条目链接 / Douban URL', spreadsheetKey: 'link', notionKey: 'Douban URL' },
+    { id: 'subjectId', label: '条目ID / Subject ID', spreadsheetKey: 'subjectId', notionKey: 'Subject ID' },
+    { id: 'rawInfo', label: '原始信息 / Raw Info', spreadsheetKey: 'rawInfo', notionKey: 'Raw Info' },
+    { id: 'fetchStatus', label: '抓取状态 / Fetch Status', spreadsheetKey: 'fetchStatus', notionKey: 'Fetch Status' },
+    { id: 'fetchError', label: '抓取错误 / Fetch Error', spreadsheetKey: 'fetchError', notionKey: 'Fetch Error' },
   ];
 
-  const NOTION_HEADERS = [
-    { key: 'Name', label: 'Name' },
-    { key: 'Media Type', label: 'Media Type' },
-    { key: 'Status', label: 'Status' },
-    { key: 'Creator', label: 'Creator' },
-    { key: 'Author', label: 'Author' },
-    { key: 'Country / Region', label: 'Country / Region' },
-    { key: 'Archive Sort Creator', label: 'Archive Sort Creator' },
-    { key: 'Archive Sort Country', label: 'Archive Sort Country' },
-    { key: 'Archive Sort Year', label: 'Archive Sort Year' },
-    { key: 'Douban Rating', label: 'Douban Rating' },
-    { key: 'My Rating', label: 'My Rating' },
-    { key: 'Marked At', label: 'Marked At' },
-    { key: 'Release / Publish Date', label: 'Release / Publish Date' },
-    { key: 'Year', label: 'Year' },
-    { key: 'Publisher / Studio / Label', label: 'Publisher / Studio / Label' },
-    { key: 'Identifier', label: 'Identifier' },
-    { key: 'Price', label: 'Price' },
-    { key: 'Genre', label: 'Genre' },
-    { key: 'Comment', label: 'Comment' },
-    { key: 'Summary', label: 'Summary' },
-    { key: 'Cover URL', label: 'Cover URL' },
-    { key: 'Douban URL', label: 'Douban URL' },
-    { key: 'Subject ID', label: 'Subject ID' },
-    { key: 'Raw Info', label: 'Raw Info' },
-  ];
+  const REQUIRED_FIELD_IDS = new Set(
+    FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id),
+  );
 
-  function filterHeaders(
-    headers,
-    selectedFields,
-  ) {
+  // 根据选中的字段 ID 集合，返回通用表格 CSV 的表头列表。
+  function getSpreadsheetHeaders(selectedFields) {
+    return FIELD_SCHEMA.filter(
+      (f) => !selectedFields || selectedFields.has(f.id),
+    ).map((f) => ({
+      key: f.spreadsheetKey,
+      label: f.label,
+    }));
+  }
+
+  // 根据选中的字段 ID 集合，返回 Notion CSV 的表头列表。
+  // Notion 必须始终包含 Name 列，因此 requiredForNotion 字段会被强制保留。
+  function getNotionHeaders(selectedFields) {
+    const effectiveFields =
+      selectedFields ||
+      new Set(FIELD_SCHEMA.map((f) => f.id));
+
+    // 强制保留 Notion 必需列
+    REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
+
+    return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
+      key: f.notionKey,
+      label: f.label,
+    }));
+  }
+
+  // 验证选中的字段集合。全部取消时返回错误提示；必需字段被自动补回。
+  function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
-      return headers;
+      return {
+        valid: false,
+        error:
+          '至少需要选择一个字段才能导出。请勾选至少一个字段后再试。',
+      };
     }
 
-    return headers.filter(
-      (h) => selectedFields.has(h.key),
-    );
+    return { valid: true };
   }
 
   function createDownloads(
@@ -2189,6 +2207,13 @@
     mode,
     selectedFields,
   ) {
+    const validation =
+      validateSelectedFields(selectedFields);
+
+    if (!validation.valid) {
+      throw new Error(validation.error);
+    }
+
     const sortedItems =
       sortItemsForArchive(items);
 
@@ -2202,16 +2227,10 @@
       `douban-${selectedMedia}-${mode}-${datePart}`;
 
     const spreadsheetHeaders =
-      filterHeaders(
-        SPREADSHEET_HEADERS,
-        selectedFields,
-      );
+      getSpreadsheetHeaders(selectedFields);
 
     const notionHeaders =
-      filterHeaders(
-        NOTION_HEADERS,
-        selectedFields,
-      );
+      getNotionHeaders(selectedFields);
 
     const spreadsheetCsv =
       createCsvText(
@@ -2269,27 +2288,13 @@
     };
   }
 
-  // 合并两套表头，去重 key，用于字段选择界面展示
+  // 从统一字段 Schema 收集字段选择选项，用于展示在模态框中。
   function collectFieldOptions() {
-    const seen = new Set();
-    const options = [];
-
-    const add = (headers) => {
-      headers.forEach((h) => {
-        if (!seen.has(h.key)) {
-          seen.add(h.key);
-          options.push({
-            key: h.key,
-            label: h.label,
-          });
-        }
-      });
-    };
-
-    add(SPREADSHEET_HEADERS);
-    add(NOTION_HEADERS);
-
-    return options;
+    return FIELD_SCHEMA.map((f) => ({
+      key: f.id,
+      label: f.label,
+      required: f.requiredForNotion,
+    }));
   }
 
   // 显示字段预选模态框，用户勾选后返回选中的 key 集合；取消则返回 null
@@ -2317,9 +2322,9 @@
 
       const hint = document.createElement('p');
       hint.textContent =
-        '取消勾选不需要的字段，可让导出的 CSV 更简洁。未勾选的字段将不出现在表格中。';
+        '取消勾选不需要的字段，可让导出的 CSV 更简洁。带 "必需" 标记的字段（如标题/Name）不可取消，否则 Notion 导入会缺少关键列。';
       hint.style.cssText =
-        'margin:0 0 16px 0;font-size:13px;color:#666;';
+        'margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;';
       modal.appendChild(hint);
 
       const list = document.createElement('div');
@@ -2340,9 +2345,18 @@
         cb.value = opt.key;
         cb.style.cssText = 'margin:0;';
 
+        if (opt.required) {
+          cb.disabled = true;
+          cb.title = '必需字段，不可取消';
+        }
+
         const span = document.createElement('span');
         span.textContent = opt.label;
         span.title = opt.key;
+        if (opt.required) {
+          span.textContent += ' (必需)';
+          span.style.cssText = 'color:#d97706;font-weight:600;';
+        }
 
         label.appendChild(cb);
         label.appendChild(span);
@@ -2442,13 +2456,24 @@
       return;
     }
 
-    const downloads =
-      createDownloads(
-        items,
-        selectedMedia,
-        mode,
-        selectedFields,
+    let downloads;
+    try {
+      downloads =
+        createDownloads(
+          items,
+          selectedMedia,
+          mode,
+          selectedFields,
+        );
+    } catch (error) {
+      setOverlayStatus(
+        `导出被阻止：${String(error?.message || error)}`,
       );
+      alert(
+        String(error?.message || error),
+      );
+      return;
+    }
 
     if (
       format === EXPORT_FORMATS.SPREADSHEET ||
@@ -2694,15 +2719,32 @@
       return;
     }
 
+    // 定义逐条检查点回调：每条条目抓取后立即合并进状态并持久化，
+    // 支持浏览器刷新/意外关闭后恢复，不重复请求已完成条目。
     const enrichedItems =
       await enrichItemsSequentially(
         pageItems,
+        async (currentBatch) => {
+          // 将本批已抓取条目合并进状态（mergeItemsIntoState 去重，可安全多次调用）
+          mergeItemsIntoState(
+            state,
+            currentBatch,
+          );
+
+          saveState(
+            sourceId,
+            selectedMedia,
+            mode,
+            state,
+          );
+        },
       );
 
     state.visitedStarts.push(
       currentStart,
     );
 
+    // 最终再合并一次，确保所有条目都已入状态
     mergeItemsIntoState(
       state,
       enrichedItems,
