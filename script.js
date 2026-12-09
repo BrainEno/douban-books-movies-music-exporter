@@ -75,6 +75,15 @@
       statusWish: '豆列',
       iconColor: '#8a5a2b',
     },
+    note: {
+      key: 'note',
+      host: 'www.douban.com',
+      collectText: '导出我的日记',
+      wishText: '导出我的日记',
+      statusCollect: '日记',
+      statusWish: '日记',
+      iconColor: '#9b59b6',
+    },
   };
 
   const EXPORT_FORMATS = {
@@ -135,8 +144,16 @@
     return location.hostname === 'www.douban.com' && /^\/doulist\/\d+\/?/.test(location.pathname);
   }
 
+  function isNoteListPage() {
+    return location.hostname === 'www.douban.com' && /^\/people\/[^/]+\/notes\/?/.test(location.pathname);
+  }
+
+  function isNotePage() {
+    return location.hostname === 'www.douban.com' && /^\/note\/\d+\/?/.test(location.pathname);
+  }
+
   function isSupportedExportPage() {
-    return isMediaListPage() || isDoulistPage();
+    return isMediaListPage() || isDoulistPage() || isNoteListPage();
   }
 
   function isExportMode() {
@@ -162,11 +179,13 @@
     if (location.hostname.startsWith('book.')) return 'book';
     if (location.hostname.startsWith('movie.')) return 'movie';
     if (location.hostname.startsWith('music.')) return 'music';
+    if (isNoteListPage() || isNotePage()) return 'note';
     return 'mixed';
   }
 
   function getListModeFromUrl() {
     if (isDoulistPage()) return 'doulist';
+    if (isNoteListPage() || isNotePage()) return 'note';
     return location.pathname.includes('/wish') ? 'wish' : 'collect';
   }
 
@@ -566,6 +585,34 @@
 
       buttonsWrap.appendChild(btn);
     });
+
+    // 日记导出按钮（个人主页入口）
+    const noteConf = MEDIA.note;
+    const noteBtn = document.createElement('button');
+    noteBtn.type = 'button';
+    noteBtn.style.cssText = `
+      border:none;
+      background:${noteConf.iconColor};
+      color:#fff;
+      padding:8px 10px;
+      border-radius:6px;
+      cursor:pointer;
+      margin-top:4px;
+    `;
+    noteBtn.textContent = noteConf.collectText;
+    noteBtn.addEventListener('click', () => {
+      const format = select?.value || EXPORT_FORMATS.ALL;
+      const people = getPeopleIdFromUrl();
+      const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/notes`);
+      url.searchParams.set('start', '0');
+      url.searchParams.set('mode', 'note');
+      url.searchParams.set(EXPORT_FLAG, '1');
+      url.searchParams.set('source_id', people);
+      url.searchParams.set('media', 'note');
+      url.searchParams.set('format', format);
+      location.href = url.toString();
+    });
+    buttonsWrap.appendChild(noteBtn);
   }
 
   function injectDoulistLinks() {
@@ -607,6 +654,54 @@
     button?.addEventListener('click', () => {
       const format = select?.value || EXPORT_FORMATS.ALL;
       location.href = buildDoulistExportLink(format);
+    });
+  }
+
+  function injectNoteLinks() {
+    const people = getPeopleIdFromUrl();
+    if (!people) return;
+
+    const panel = createFloatingPanel();
+    const panelTitle = qs('#douban-media-export-panel-title', panel);
+    const panelBody = qs('#douban-media-export-panel-body', panel);
+
+    if (panelTitle) panelTitle.textContent = '豆瓣日记导出';
+    if (!panelBody) return;
+
+    panelBody.innerHTML = `
+      <div style="color:#666;margin-bottom:10px;">
+        导出你的豆瓣日记。<br>日记内容将以 Markdown / JSON 形式保存。
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
+      <select id="douban-media-export-format"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
+        <option value="all" selected>全部导出（表格 CSV + Notion CSV + Obsidian Markdown + JSON）</option>
+        <option value="spreadsheet">只导出通用表格 CSV</option>
+        <option value="notion">只导出 Notion CSV</option>
+        <option value="obsidian">只导出 Obsidian Markdown</option>
+        <option value="json">只导出原始 JSON</option>
+      </select>
+
+      <button id="douban-note-export-button"
+              style="width:100%;border:none;background:#9b59b6;color:#fff;padding:9px 10px;border-radius:6px;cursor:pointer;">
+        导出我的日记
+      </button>
+    `;
+
+    const select = qs('#douban-media-export-format', panelBody);
+    const button = qs('#douban-note-export-button', panelBody);
+
+    button?.addEventListener('click', () => {
+      const format = select?.value || EXPORT_FORMATS.ALL;
+      const url = new URL(location.href);
+      url.searchParams.set('start', '0');
+      url.searchParams.set('mode', 'note');
+      url.searchParams.set(EXPORT_FLAG, '1');
+      url.searchParams.set('source_id', people);
+      url.searchParams.set('media', 'note');
+      url.searchParams.set('format', format);
+      location.href = url.toString();
     });
   }
 
@@ -789,6 +884,120 @@
     });
 
     return items;
+  }
+
+  // 解析日记列表页条目。豆瓣日记页面结构与书影音不同，此函数独立维护，
+  // 不影响书影音/豆列导出。若页面结构改版，返回空数组并让 runExport 提示用户。
+  function parseNoteItems(mode) {
+    const items = [];
+    const seen = new Set();
+
+    // 尝试多种常见的日记条目容器选择器
+    const containers = qsa(
+      '.note-item, .note-list-item, .note, article.note, .notes-list .item',
+    );
+
+    for (const node of containers) {
+      // 日记标题链接：/note/<id>/
+      const anchor = qsa('a[href*="/note/"]', node).find((el) => {
+        const href = el.getAttribute('href') || '';
+        return /\/note\/\d+\/?/.test(href);
+      });
+
+      if (!anchor) continue;
+
+      const href = anchor.getAttribute('href') || '';
+      const match = href.match(/\/note\/(\d+)\/?/);
+      if (!match) continue;
+
+      const noteId = match[1];
+      const link = `https://www.douban.com/note/${noteId}/`;
+      if (seen.has(noteId)) continue;
+      seen.add(noteId);
+
+      const title =
+        normalizeText(anchor.textContent) ||
+        normalizeText(anchor.getAttribute('title')) ||
+        '';
+
+      if (!title) continue;
+
+      // 尝试提取发布时间
+      let markedAt = '';
+      const dateEl =
+        qs('.date, .note-date, .pub-date', node) ||
+        qs('time', node);
+      if (dateEl) {
+        markedAt = normalizeText(dateEl.textContent);
+      }
+
+      // 尝试提取摘要/正文预览
+      let summary = '';
+      const introEl =
+        qs('.note-summary, .note-abstract, .summary, .abstract, .content', node);
+      if (introEl) {
+        summary = normalizeText(introEl.textContent);
+      }
+
+      // 尝试提取标签
+      let genre = '';
+      const tagsEl = qs('.tags, .note-tags', node);
+      if (tagsEl) {
+        genre = normalizeText(tagsEl.textContent);
+      }
+
+      const item = buildEmptyItem(
+        'note',
+        mode,
+        '日记',
+        {
+          title,
+          link,
+          subjectId: noteId,
+          mediaType: 'note',
+          status: '日记',
+          markedAt,
+          summary,
+          genre,
+          cover: '',
+          creators: '',
+          author: '',
+        },
+      );
+
+      items.push(item);
+    }
+
+    return items;
+  }
+
+  // 解析单篇日记详情页。与 parseDetailByMedia 分离，独立维护。
+  function parseNoteDetail(doc, item) {
+    // 标题
+    const titleEl = qs('h1, .note-title, .title', doc);
+    if (titleEl && !item.title) {
+      item.title = normalizeText(titleEl.textContent);
+    }
+
+    // 发布时间
+    const dateEl = qs('.date, .note-date, .pub-date, time', doc);
+    if (dateEl && !item.markedAt) {
+      item.markedAt = normalizeText(dateEl.textContent);
+    }
+
+    // 正文
+    const contentEl = qs('.note-content, .note-body, .content, #link-report', doc);
+    if (contentEl) {
+      item.summary = normalizeText(contentEl.textContent);
+    }
+
+    // 标签
+    const tagsEl = qs('.tags, .note-tags', doc);
+    if (tagsEl) {
+      item.genre = normalizeText(tagsEl.textContent);
+    }
+
+    return item;
   }
 
   // 反爬虫伪装：使用浏览器-like 的 User-Agent，降低被豆瓣识别为脚本的风险。
@@ -2670,6 +2879,129 @@
     });
   }
 
+  // 显示导出格式选择模态框，用户勾选后返回选中的格式数组；
+  // 取消则返回 null。此对话框与字段选择对话框分离，独立维护，
+  // 不影响旧的字段预选逻辑。
+  function promptFormatSelection(defaultFormat) {
+    return new Promise((resolve) => {
+      const formatOptions = [
+        { value: EXPORT_FORMATS.SPREADSHEET, label: '通用表格 CSV' },
+        { value: EXPORT_FORMATS.NOTION, label: 'Notion CSV' },
+        { value: EXPORT_FORMATS.OBSIDIAN, label: 'Obsidian Markdown' },
+        { value: EXPORT_FORMATS.JSON, label: '原始 JSON 备份' },
+      ];
+
+      const defaultSet = new Set(
+        defaultFormat === EXPORT_FORMATS.ALL
+          ? formatOptions.map((o) => o.value)
+          : [defaultFormat],
+      );
+
+      const overlay = document.createElement('div');
+      overlay.style.cssText =
+        'position:fixed;top:0;left:0;width:100vw;height:100vh;' +
+        'background:rgba(0,0,0,0.6);display:flex;' +
+        'align-items:center;justify-content:center;z-index:2147483647;';
+
+      const modal = document.createElement('div');
+      modal.style.cssText =
+        'background:#fff;border-radius:8px;padding:20px;' +
+        'max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);' +
+        'font-family:sans-serif;';
+
+      const title = document.createElement('h3');
+      title.textContent = '选择要导出的文件格式';
+      title.style.cssText =
+        'margin:0 0 12px 0;font-size:16px;color:#333;';
+      modal.appendChild(title);
+
+      const hint = document.createElement('p');
+      hint.textContent =
+        '可勾选一个或多个格式，导出时会按顺序下载选中的文件。';
+      hint.style.cssText =
+        'margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;';
+      modal.appendChild(hint);
+
+      const list = document.createElement('div');
+      list.style.cssText =
+        'display:flex;flex-direction:column;gap:8px;';
+      modal.appendChild(list);
+
+      const checkboxes = [];
+      formatOptions.forEach((opt) => {
+        const label = document.createElement('label');
+        label.style.cssText =
+          'display:flex;align-items:center;gap:10px;' +
+          'font-size:14px;cursor:pointer;padding:6px 8px;' +
+          'border:1px solid #eee;border-radius:6px;' +
+          'transition:background .15s,border-color .15s;';
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = defaultSet.has(opt.value);
+        cb.value = opt.value;
+        cb.style.cssText = 'margin:0;width:16px;height:16px;';
+
+        const span = document.createElement('span');
+        span.textContent = opt.label;
+
+        label.appendChild(cb);
+        label.appendChild(span);
+        list.appendChild(label);
+        checkboxes.push(cb);
+      });
+
+      const btns = document.createElement('div');
+      btns.style.cssText =
+        'display:flex;justify-content:flex-end;gap:10px;margin-top:16px;';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = '取消导出';
+      cancelBtn.style.cssText =
+        'padding:6px 14px;font-size:13px;border:1px solid #ccc;' +
+        'border-radius:4px;background:#fff;cursor:pointer;';
+
+      const okBtn = document.createElement('button');
+      okBtn.textContent = '确认导出';
+      okBtn.style.cssText =
+        'padding:6px 14px;font-size:13px;border:none;' +
+        'border-radius:4px;background:#111;color:#fff;cursor:pointer;';
+
+      btns.appendChild(cancelBtn);
+      btns.appendChild(okBtn);
+      modal.appendChild(btns);
+      overlay.appendChild(modal);
+      document.body.appendChild(overlay);
+
+      const cleanup = () => {
+        document.body.removeChild(overlay);
+      };
+
+      cancelBtn.addEventListener('click', () => {
+        cleanup();
+        resolve(null);
+      });
+
+      okBtn.addEventListener('click', () => {
+        const selected = new Set(
+          checkboxes
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value),
+        );
+        cleanup();
+        resolve(selected.size > 0 ? selected : null);
+      });
+
+      // 点击遮罩层空白处取消
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) {
+          cleanup();
+          resolve(null);
+        }
+      });
+    });
+  }
+
   // 询问用户是恢复已有任务还是重新开始。
   // 返回 'resume' 或 'restart'。
   function promptResumeOrRestart(state) {
@@ -2798,6 +3130,16 @@
       return;
     }
 
+    // 格式预选：导出前让用户勾选要生成的文件格式。
+    // 与字段选择对话框分离，独立维护，不影响旧的字段预选逻辑。
+    const selectedFormats =
+      await promptFormatSelection(format);
+
+    if (selectedFormats === null) {
+      setOverlayStatus('已取消导出。');
+      return;
+    }
+
     let downloads;
     try {
       downloads =
@@ -2817,50 +3159,41 @@
       return;
     }
 
-    if (
-      format === EXPORT_FORMATS.SPREADSHEET ||
-      format === EXPORT_FORMATS.ALL
-    ) {
-      triggerDownload(
-        downloads.spreadsheet.url,
-        downloads.spreadsheet.fileName,
-      );
+    // 根据用户勾选的格式按顺序下载文件。
+    const downloadOrder = [
+      EXPORT_FORMATS.SPREADSHEET,
+      EXPORT_FORMATS.NOTION,
+      EXPORT_FORMATS.OBSIDIAN,
+      EXPORT_FORMATS.JSON,
+    ];
 
-      await sleep(1200);
-    }
+    for (const fmt of downloadOrder) {
+      if (!selectedFormats.has(fmt)) continue;
 
-    if (
-      format === EXPORT_FORMATS.NOTION ||
-      format === EXPORT_FORMATS.ALL
-    ) {
-      triggerDownload(
-        downloads.notion.url,
-        downloads.notion.fileName,
-      );
-
-      await sleep(1200);
-    }
-
-    if (
-      format === EXPORT_FORMATS.OBSIDIAN ||
-      format === EXPORT_FORMATS.ALL
-    ) {
-      triggerDownload(
-        downloads.obsidian.url,
-        downloads.obsidian.fileName,
-      );
-
-      await sleep(1200);
-    }
-
-    if (
-      format === EXPORT_FORMATS.JSON ||
-      format === EXPORT_FORMATS.ALL
-    ) {
-      triggerDownload(
-        downloads.json.url,
-        downloads.json.fileName,
-      );
+      if (fmt === EXPORT_FORMATS.SPREADSHEET) {
+        triggerDownload(
+          downloads.spreadsheet.url,
+          downloads.spreadsheet.fileName,
+        );
+        await sleep(1200);
+      } else if (fmt === EXPORT_FORMATS.NOTION) {
+        triggerDownload(
+          downloads.notion.url,
+          downloads.notion.fileName,
+        );
+        await sleep(1200);
+      } else if (fmt === EXPORT_FORMATS.OBSIDIAN) {
+        triggerDownload(
+          downloads.obsidian.url,
+          downloads.obsidian.fileName,
+        );
+        await sleep(1200);
+      } else if (fmt === EXPORT_FORMATS.JSON) {
+        triggerDownload(
+          downloads.json.url,
+          downloads.json.fileName,
+        );
+      }
     }
 
     setOverlayStatus(
@@ -3058,10 +3391,12 @@
     );
 
     const pageItems =
-      parseCurrentPageItems(
-        selectedMedia,
-        mode,
-      );
+      selectedMedia === 'note'
+        ? parseNoteItems(mode)
+        : parseCurrentPageItems(
+            selectedMedia,
+            mode,
+          );
 
     if (!pageItems.length) {
       if (
@@ -3217,6 +3552,13 @@
     !isExportMode()
   ) {
     injectDoulistLinks();
+  }
+
+  if (
+    isNoteListPage() &&
+    !isExportMode()
+  ) {
+    injectNoteLinks();
   }
 
   if (
