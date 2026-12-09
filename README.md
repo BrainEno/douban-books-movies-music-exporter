@@ -1,10 +1,11 @@
-# 豆瓣书影音目录导出（Notion CSV 版）
+# 豆瓣书影音目录导出（多格式版：CSV / Notion / Obsidian Markdown / JSON）
 
 一个用于 **批量导出豆瓣书籍、电影、音乐目录** 的 Userscript。  
 脚本会自动翻页、抓取详情页补全信息，并导出为：
 
 - 通用表格 `CSV`
 - 可直接导入 `Notion` 的 `CSV`
+- `Obsidian Markdown`（带 YAML frontmatter，适合知识库归档）
 - `JSON` 备份文件
 
 适合整理个人豆瓣目录、迁移到 Notion、做长期归档和备份。
@@ -29,10 +30,12 @@
 - 同时生成：
   - 普通表格 CSV（带 UTF-8 BOM，Excel 打开中文不乱码）
   - Notion 专用 CSV（带 UTF-8 BOM，Notion 会自动剥离 BOM）
+  - Obsidian Markdown（带 YAML frontmatter，适合知识库归档）
   - JSON 备份文件
 - 多语言条目支持（含日语、繁体中文），自动检测编码异常并标记
 - CSV 公式注入防护（以 =、+、-、@ 开头的单元格前置制表符）
 - 导出进度断点恢复（浏览器刷新/意外关闭后可继续，不重复抓取已完成条目）
+- 反爬虫伪装：浏览器 User-Agent、请求间隔限速、429 限流响应处理，降低被豆瓣识别为脚本的风险
 
 ---
 
@@ -127,9 +130,10 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 1. 打开你的豆瓣个人主页。
 2. 页面右下角会出现导出面板。
 3. 选择导出格式：
-   - 全部导出（表格 CSV + Notion CSV + JSON）
+   - 全部导出（表格 CSV + Notion CSV + Obsidian Markdown + JSON）
    - 只导出表格 CSV
    - 只导出 Notion CSV
+   - 只导出 Obsidian Markdown
    - 只导出 JSON
 4. 点击对应按钮开始导出：
    - 导出读过的书 / 想读

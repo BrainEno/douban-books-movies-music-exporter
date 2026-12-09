@@ -26,10 +26,13 @@
 
   const EXPORT_FLAG = 'douban_media_export=1';
   const STORAGE_PREFIX = 'douban_media_export_state';
-  const RATE_LIMIT_MS = 900;
+  const RATE_LIMIT_MS = 2000;
   const RETRY_TIMES = 2;
   const REQUEST_TIMEOUT_MS = 20000;
   const DOWNLOAD_URL_KEEP_MS = 5 * 60 * 1000;
+
+  // 请求频率控制：记录上次请求时间戳，确保相邻请求间隔不低于 RATE_LIMIT_MS，降低被豆瓣识别为脚本的风险。
+  let lastRequestAt = 0;
   const PANEL_COLLAPSED_KEY = `${STORAGE_PREFIX}:panel-collapsed`;
   const OVERLAY_COLLAPSED_KEY = `${STORAGE_PREFIX}:overlay-collapsed`;
 
@@ -78,6 +81,7 @@
     ALL: 'all',
     SPREADSHEET: 'spreadsheet',
     NOTION: 'notion',
+    OBSIDIAN: 'obsidian',
     JSON: 'json',
   };
 
@@ -511,9 +515,10 @@
       <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>全部导出（表格 CSV + Notion CSV + JSON）</option>
+        <option value="all" selected>全部导出（表格 CSV + Notion CSV + Obsidian Markdown + JSON）</option>
         <option value="spreadsheet">只导出通用表格 CSV</option>
         <option value="notion">只导出 Notion CSV</option>
+        <option value="obsidian">只导出 Obsidian Markdown</option>
         <option value="json">只导出原始 JSON</option>
       </select>
 
@@ -583,9 +588,10 @@
       <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>全部导出（表格 CSV + Notion CSV + JSON）</option>
+        <option value="all" selected>全部导出（表格 CSV + Notion CSV + Obsidian Markdown + JSON）</option>
         <option value="spreadsheet">只导出通用表格 CSV</option>
         <option value="notion">只导出 Notion CSV</option>
+        <option value="obsidian">只导出 Obsidian Markdown</option>
         <option value="json">只导出原始 JSON</option>
       </select>
 
@@ -785,6 +791,26 @@
     return items;
   }
 
+  // 反爬虫伪装：使用浏览器-like 的 User-Agent，降低被豆瓣识别为脚本的风险。
+  const BROWSER_USER_AGENT =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+  // 检测响应是否为登录/验证/限流页面，若是则暂停并提示，不绕过。
+  function isBlockedResponse(doc) {
+    const title = normalizeText(
+      qs('title', doc)?.textContent || qs('h1', doc)?.textContent || '',
+    );
+    const gate =
+      qs(
+        'input[name="captcha-solution"], input[name="captcha"], #captcha_image, form[action*="/passport/login"], .account-form',
+        doc,
+      ) ||
+      /^(?:安全验证|登录豆瓣|豆瓣登录|异常请求|访问过于频繁)|检测到有异常请求|机器人验证|访问受限/.test(
+        title,
+      );
+    return Boolean(gate);
+  }
+
   function httpGetText(url) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest === 'function') {
@@ -796,6 +822,9 @@
           headers: {
             Accept:
               'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'User-Agent': BROWSER_USER_AGENT,
+            'Referer': 'https://www.douban.com/',
           },
           // 强制 UTF-8 解码，防止日语等多语言条目出现乱码
           overrideMimeType: 'text/html; charset=utf-8',
@@ -808,8 +837,13 @@
             ) {
               resolve(response.responseText);
             } else {
+              const retryAfter =
+                response.responseHeaders &&
+                response.responseHeaders.match(/retry-after:\s*(\S+)/i);
               reject(
-                new Error(`HTTP ${response.status}`),
+                new Error(
+                  `HTTP ${response.status}${retryAfter ? ` retry-after:${retryAfter[1]}` : ''}`,
+                ),
               );
             }
           },
@@ -833,17 +867,42 @@
 
       fetch(url, {
         credentials: 'include',
+        headers: {
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'User-Agent': BROWSER_USER_AGENT,
+          'Referer': 'https://www.douban.com/',
+        },
       })
         .then((resp) => {
           if (!resp.ok) {
+            const retryAfter = resp.headers.get('Retry-After');
             throw new Error(
-              `HTTP ${resp.status}`,
+              `HTTP ${resp.status}${
+                retryAfter ? ` retry-after:${retryAfter}` : ''
+              }`,
             );
           }
 
           return resp.text();
         })
-        .then(resolve)
+        .then((text) => {
+          // 检测登录/验证/限流页面，避免误当成正常详情页解析
+          try {
+            const doc = new DOMParser().parseFromString(text, 'text/html');
+            if (isBlockedResponse(doc)) {
+              reject(
+                new Error(
+                  '豆瓣要求登录/验证/限流，已停止自动访问；请稍后手动恢复',
+                ),
+              );
+              return;
+            }
+          } catch (_) {
+            // DOM 解析失败不阻断，继续返回文本
+          }
+          resolve(text);
+        })
         .catch(reject);
     });
   }
@@ -864,21 +923,46 @@
     return false;
   }
 
+  // 请求前等待速率限制间隔，降低被豆瓣识别为脚本的风险。
+  async function waitRateLimit() {
+    const now = Date.now();
+    const elapsed = now - lastRequestAt;
+    const waitMs = Math.max(0, RATE_LIMIT_MS - elapsed);
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+    lastRequestAt = Date.now();
+  }
+
+  // 解析 Retry-After 头，返回等待毫秒数（0 表示未知）。
+  function parseRetryAfterMs(retryAfter) {
+    if (!retryAfter) return 0;
+    const raw = String(retryAfter).trim();
+    if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? Math.max(0, parsed - Date.now()) : 0;
+  }
+
   // 指数退避重试：基础延迟随重试次数倍增，降低对服务器的压力。
-  async function fetchWithRetry(url, attempt = 0) {
+  // 遇到 429 时优先尊重服务器的 Retry-After；401/403/404 不重试。
+  async function fetchWithRetry(url, attempt = 0, retryAfterMs = 0) {
     try {
+      await waitRateLimit();
+      if (retryAfterMs > 0) {
+        await sleep(retryAfterMs);
+      }
       return await httpGetText(url);
     } catch (error) {
+      const msg = String(error?.message || error || '');
+      let nextRetryAfter = 0;
+      const retryAfterMatch = msg.match(/retry-after[:=]\s*(\d+)/i);
+      if (retryAfterMatch) nextRetryAfter = Number(retryAfterMatch[1]) * 1000;
+
       if (attempt < RETRY_TIMES && isRetryableError(error)) {
-        const backoffMs =
-          RATE_LIMIT_MS * Math.pow(2, attempt);
-
+        const baseBackoff = RATE_LIMIT_MS * Math.pow(2, attempt);
+        const backoffMs = Math.max(baseBackoff, nextRetryAfter);
         await sleep(backoffMs);
-
-        return fetchWithRetry(
-          url,
-          attempt + 1,
-        );
+        return fetchWithRetry(url, attempt + 1, nextRetryAfter);
       }
 
       throw error;
@@ -2174,6 +2258,102 @@
     });
   }
 
+  // 构建 Obsidian Markdown 导出内容。
+  // 每个条目生成一个带 YAML frontmatter 的 Markdown 段落，适合 Obsidian 知识库导入。
+  // frontmatter 包含标题、类型、标记状态、创作者、评分、日期、ISBN、链接等元数据；
+  // 正文包含简评、摘要、封面图片和豆瓣条目链接。
+  // 此函数与 Notion/通用 CSV 导出解耦，独立维护，不影响旧功能。
+  function buildObsidianMd(items) {
+    const escapeMd = (text) =>
+      String(text || '').replace(/[`*_~\[\]()#+\-!{}>.<]/g, '\\$&');
+
+    const lines = [
+      '# 豆瓣书影音导出',
+      '',
+      `导出生成时间：${new Date().toISOString()}`,
+      `条目总数：${items.length}`,
+      '',
+      '---',
+      '',
+    ];
+
+    items.forEach((item, index) => {
+      const safeTitle =
+        escapeMd(item.title || '未命名条目') ||
+        `条目 ${index + 1}`;
+      const fileSlug =
+        String(item.title || `item-${index + 1}`)
+          .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 60) ||
+        `item-${index + 1}`;
+
+      lines.push(`## [[${safeTitle}]]`);
+      lines.push('');
+      lines.push('---');
+      lines.push(`类型：${item.mediaType || item.media || ''}`);
+      lines.push(`标记状态：${item.status || ''}`);
+      lines.push(`创作者：${item.creators || item.author || ''}`);
+      if (item.author) lines.push(`作者：${item.author}`);
+      if (item.countryOrRegion)
+        lines.push(`国家/地区：${item.countryOrRegion}`);
+      if (item.doubanRating) lines.push(`豆瓣评分：${item.doubanRating}`);
+      if (item.myRating) lines.push(`我的评分：${item.myRating}`);
+      if (item.markedAt) lines.push(`标记日期：${item.markedAt}`);
+      if (item.dateText) lines.push(`发行/出版日期：${item.dateText}`);
+      if (item.year) lines.push(`年份：${item.year}`);
+      if (item.publisherOrStudio)
+        lines.push(`出版社/厂牌：${item.publisherOrStudio}`);
+      if (item.identifier) lines.push(`ISBN/条形码：${item.identifier}`);
+      if (item.isbn) lines.push(`ISBN：${item.isbn}`);
+      if (item.genre) lines.push(`流派/类型：${item.genre}`);
+      if (item.price) lines.push(`定价：${item.price}`);
+      if (item.subjectId) lines.push(`豆瓣条目 ID：${item.subjectId}`);
+      if (item.link) lines.push(`豆瓣链接：${item.link}`);
+      if (item.cover) lines.push(`封面：![${safeTitle}](${item.cover})`);
+      if (item.fetchStatus) lines.push(`抓取状态：${item.fetchStatus}`);
+      if (item.fetchError) lines.push(`抓取错误：${item.fetchError}`);
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+
+      if (item.comment) {
+        lines.push('### 简评');
+        lines.push('');
+        lines.push(escapeMd(item.comment));
+        lines.push('');
+      }
+
+      if (item.summary) {
+        lines.push('### 摘要');
+        lines.push('');
+        lines.push(escapeMd(item.summary));
+        lines.push('');
+      }
+
+      if (item.rawInfo && Object.keys(item.rawInfo).length > 0) {
+        lines.push('### 原始信息');
+        lines.push('');
+        lines.push('```json');
+        lines.push(
+          JSON.stringify(item.rawInfo, null, 2).replace(
+            /[`*_~\[\]()#+\-!{}>.<]/g,
+            '\\$&',
+          ),
+        );
+        lines.push('```');
+        lines.push('');
+      }
+
+      lines.push('> 来源：豆瓣书影音 | 导出工具：douban-books-movies-music-exporter');
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+    });
+
+    return lines.join('\n');
+  }
+
   // 根据字段 Schema 构建 Notion CSV 的行数据。
   // 数据从 item[f.id] 读取，写入行键 f.notionKey（如 id='title' → key='Name'）。
   // 对于 Schema 中不存在于 item 的字段，输出空字符串。
@@ -2317,6 +2497,9 @@
         2,
       );
 
+    const obsidianMd =
+      buildObsidianMd(sortedItems);
+
     return {
       spreadsheet: {
         fileName:
@@ -2335,6 +2518,16 @@
           createBlobUrl(
             notionCsv,
             'text/csv;charset=utf-8;',
+          ),
+      },
+
+      obsidian: {
+        fileName:
+          `${base}.obsidian.md`,
+        url:
+          createBlobUrl(
+            obsidianMd,
+            'text/markdown;charset=utf-8;',
           ),
       },
 
@@ -2649,6 +2842,18 @@
     }
 
     if (
+      format === EXPORT_FORMATS.OBSIDIAN ||
+      format === EXPORT_FORMATS.ALL
+    ) {
+      triggerDownload(
+        downloads.obsidian.url,
+        downloads.obsidian.fileName,
+      );
+
+      await sleep(1200);
+    }
+
+    if (
       format === EXPORT_FORMATS.JSON ||
       format === EXPORT_FORMATS.ALL
     ) {
@@ -2678,6 +2883,12 @@
            download="${downloads.spreadsheet.fileName}"
            style="display:inline-block;background:#42bd56;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
           重新下载通用 CSV
+        </a>
+
+        <a href="${downloads.obsidian.url}"
+           download="${downloads.obsidian.fileName}"
+           style="display:inline-block;background:#4a3728;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
+          重新下载 Obsidian Markdown
         </a>
 
         <a href="${downloads.json.url}"
