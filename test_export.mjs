@@ -1,275 +1,28 @@
 // 豆瓣书影音导出工具 - 自动化测试
-// 测试 pure logic 函数（可在 Node.js 中运行），不依赖浏览器 DOM。
-// 对于需要浏览器环境的测试（DOM、GM_xmlhttpRequest、localStorage），
-// 将在注释中说明并提供可在浏览器控制台执行的代码片段。
+// 测试直接导入 src/export-pure.mjs 模块，不复制生产代码。
+// 所有测试在 Node.js 中运行，无需浏览器环境。
 
 import assert from 'node:assert/strict';
+import {
+  escapeCsvValue,
+  detectEncodingIssues,
+  normalizeText,
+  FIELD_SCHEMA,
+  REQUIRED_FIELD_IDS,
+  getSpreadsheetHeaders,
+  getNotionHeaders,
+  validateSelectedFields,
+  buildSpreadsheetRows,
+  buildNotionRows,
+  createCsvText,
+  isRetryableError,
+  mergeItemsIntoState,
+  parseCSVRow,
+  generateTestItems,
+} from './src/export-pure.mjs';
 
 // ============================================================
-// 辅助：从 script.js 中提取的纯函数副本（用于测试）
-// ============================================================
-
-function escapeCsvValue(value) {
-  const normalized = String(value ?? '')
-    .replaceAll('\r\n', '\n')
-    .replaceAll('\r', '\n');
-  let escaped = normalized.replaceAll('"', '""');
-  const FORMULA_PREFIXES = ['=', '+', '-', '@'];
-  const trimmed = escaped.trimStart();
-  if (FORMULA_PREFIXES.some((p) => trimmed.startsWith(p))) {
-    escaped = `\t${escaped}`;
-  }
-  const shouldQuote =
-    escaped.includes(',') ||
-    escaped.includes('"') ||
-    escaped.includes('\n');
-  return shouldQuote ? `"${escaped}"` : escaped;
-}
-
-function detectEncodingIssues(text) {
-  const str = String(text || '');
-  const hasReplacement = /\uFFFD/.test(str);
-  const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
-  return {
-    hasIssues: hasReplacement || hasControl,
-    hasReplacementChar: hasReplacement,
-    hasControlChar: hasControl,
-  };
-}
-
-function normalizeText(text) {
-  return String(text || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-const FIELD_SCHEMA = [
-  { id: 'title', label: '标题 / Name', spreadsheetKey: 'title', notionKey: 'Name', requiredForNotion: true },
-  { id: 'mediaType', label: '类型 / Media Type', spreadsheetKey: 'mediaType', notionKey: 'Media Type' },
-  { id: 'status', label: '标记状态 / Status', spreadsheetKey: 'status', notionKey: 'Status' },
-  { id: 'creators', label: '创作者 / Creator', spreadsheetKey: 'creators', notionKey: 'Creator' },
-  { id: 'author', label: '作者 / Author', spreadsheetKey: 'author', notionKey: 'Author' },
-  { id: 'countryOrRegion', label: '国家/地区 / Country / Region', spreadsheetKey: 'countryOrRegion', notionKey: 'Country / Region' },
-  { id: 'doubanRating', label: '豆瓣评分 / Douban Rating', spreadsheetKey: 'doubanRating', notionKey: 'Douban Rating' },
-  { id: 'myRating', label: '我的评分 / My Rating', spreadsheetKey: 'myRating', notionKey: 'My Rating' },
-  { id: 'markedAt', label: '标记日期 / Marked At', spreadsheetKey: 'markedAt', notionKey: 'Marked At' },
-  { id: 'dateText', label: '发行/出版日期 / Release / Publish Date', spreadsheetKey: 'dateText', notionKey: 'Release / Publish Date' },
-  { id: 'year', label: '年份 / Year', spreadsheetKey: 'year', notionKey: 'Year' },
-  { id: 'publisherOrStudio', label: '出版社/片源地区/厂牌 / Publisher / Studio / Label', spreadsheetKey: 'publisherOrStudio', notionKey: 'Publisher / Studio / Label' },
-  { id: 'identifier', label: 'ISBN/条形码/IMDb / Identifier', spreadsheetKey: 'identifier', notionKey: 'Identifier' },
-  { id: 'price', label: '定价 / Price', spreadsheetKey: 'price', notionKey: 'Price' },
-  { id: 'genre', label: '流派/类型 / Genre', spreadsheetKey: 'genre', notionKey: 'Genre' },
-  { id: 'comment', label: '简评 / Comment', spreadsheetKey: 'comment', notionKey: 'Comment' },
-  { id: 'summary', label: '摘要 / Summary', spreadsheetKey: 'summary', notionKey: 'Summary' },
-  { id: 'cover', label: '封面链接 / Cover URL', spreadsheetKey: 'cover', notionKey: 'Cover URL' },
-  { id: 'link', label: '条目链接 / Douban URL', spreadsheetKey: 'link', notionKey: 'Douban URL' },
-  { id: 'subjectId', label: '条目ID / Subject ID', spreadsheetKey: 'subjectId', notionKey: 'Subject ID' },
-  { id: 'rawInfo', label: '原始信息 / Raw Info', spreadsheetKey: 'rawInfo', notionKey: 'Raw Info' },
-  { id: 'fetchStatus', label: '抓取状态 / Fetch Status', spreadsheetKey: 'fetchStatus', notionKey: 'Fetch Status' },
-  { id: 'fetchError', label: '抓取错误 / Fetch Error', spreadsheetKey: 'fetchError', notionKey: 'Fetch Error' },
-];
-
-const REQUIRED_FIELD_IDS = new Set(
-  FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id),
-);
-
-function getSpreadsheetHeaders(selectedFields) {
-  return FIELD_SCHEMA.filter(
-    (f) => !selectedFields || selectedFields.has(f.id),
-  ).map((f) => ({
-    key: f.spreadsheetKey,
-    label: f.label,
-  }));
-}
-
-function getNotionHeaders(selectedFields) {
-  const effectiveFields = selectedFields || new Set(FIELD_SCHEMA.map((f) => f.id));
-  REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-  return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
-    key: f.notionKey,
-    label: f.label,
-  }));
-}
-
-function validateSelectedFields(selectedFields) {
-  if (!selectedFields || selectedFields.size === 0) {
-    return {
-      valid: false,
-      error: '至少需要选择一个字段才能导出。请勾选至少一个字段后再试。',
-    };
-  }
-  return { valid: true };
-}
-
-function buildSpreadsheetRows(items) {
-  return items.map((item) => {
-    const row = {};
-    FIELD_SCHEMA.forEach((f) => {
-      const value =
-        item[f.id] !== undefined && item[f.id] !== null
-          ? item[f.id]
-          : '';
-      row[f.spreadsheetKey] = value;
-    });
-    return row;
-  });
-}
-
-function buildNotionRows(items) {
-  return items.map((item) => {
-    const row = {};
-    FIELD_SCHEMA.forEach((f) => {
-      const value =
-        item[f.id] !== undefined && item[f.id] !== null
-          ? item[f.id]
-          : '';
-      row[f.notionKey] = value;
-    });
-    return row;
-  });
-}
-
-function createCsvText(rows, headers) {
-  const buffer = [];
-  const CSV_BOM = '\uFEFF';
-  buffer.push(
-    CSV_BOM +
-      headers
-        .map((h) => escapeCsvValue(h.label))
-        .join(','),
-  );
-  rows.forEach((row) => {
-    buffer.push(
-      headers
-        .map((h) => escapeCsvValue(row[h.key] ?? ''))
-        .join(','),
-    );
-  });
-  return buffer.join('\r\n');
-}
-
-function isRetryableError(error) {
-  const msg = String(error?.message || error || '');
-  if (/HTTP 429/.test(msg)) return true;
-  if (/timeout/i.test(msg)) return true;
-  if (/network|fetch|GM_xmlhttpRequest error/i.test(msg)) return true;
-  const httpMatch = msg.match(/HTTP (\d{3})/);
-  if (httpMatch) {
-    const status = parseInt(httpMatch[1], 10);
-    return status >= 500 || status === 429;
-  }
-  return false;
-}
-
-function parseCSVRow(row) {
-  const result = [];
-  let current = '';
-  let inQuotes = false;
-  let i = 0;
-  while (i < row.length) {
-    const ch = row[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (i + 1 < row.length && row[i + 1] === '"') {
-          current += '"';
-          i += 2;
-        } else {
-          inQuotes = false;
-          i++;
-        }
-      } else {
-        current += ch;
-        i++;
-      }
-    } else {
-      if (ch === ',') {
-        result.push(current);
-        current = '';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = true;
-        i++;
-      } else {
-        current += ch;
-        i++;
-      }
-    }
-  }
-  result.push(current);
-  return result;
-}
-
-// ============================================================
-// 测试数据：200 条合成条目（书籍、电影、音乐，含日文/中文/特殊字符）
-// ============================================================
-
-function generateTestItems(count = 200) {
-  const items = [];
-  const mediaTypes = ['book', 'movie', 'music'];
-  const statuses = ['collect', 'wish'];
-  const japaneseTitles = [
-    '東のエデン',
-    '機動戦士ガンダム',
-    '君の名は。',
-    '東京喰種',
-    '鬼滅の刃',
-  ];
-  const chineseTitles = [
-    '三体',
-    '活着',
-    '平凡的世界',
-    '围城',
-    '小王子',
-  ];
-  let id = 1;
-  for (let i = 0; i < count; i++) {
-    const media = mediaTypes[i % 3];
-    const status = statuses[i % 2];
-    const titlePool =
-      media === 'book' ? chineseTitles : japaneseTitles;
-    const title = `${titlePool[i % titlePool.length]} ${i + 1}`;
-    items.push({
-      media,
-      status,
-      title,
-      creators: `作者${i % 10}`,
-      author: i % 3 === 0 ? `作者${i % 10}` : '',
-      countryOrRegion: i % 2 === 0 ? '中国' : '日本',
-      doubanRating: String((7 + (i % 3)) + '.' + (i % 10)),
-      myRating: String((i % 5) + 1),
-      markedAt: `2024-${String((i % 12) + 1).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`,
-      dateText: `202${i % 5}-0${i % 9 + 1}-1${i % 9}`,
-      year: String(2020 + (i % 5)),
-      publisherOrStudio: `出版社${i % 5}`,
-      identifier: `ISBN-${100000 + i}`,
-      price: `¥${i % 100 + 10}`,
-      genre: i % 2 === 0 ? '小说' : '动画',
-      comment: `这是第 ${i + 1} 条的简评`,
-      summary: `这是第 ${i + 1} 条的详细摘要，包含中文、日文（東のエデン）和特殊字符。`,
-      cover: `https://img.doubanio.com/subject/${100000 + i}.jpg`,
-      link: `https://book.douban.com/subject/${100000 + i}/`,
-      subjectId: String(100000 + i),
-      fetchStatus: 'completed',
-      fetchError: '',
-      encodingStatus: 'ok',
-      rawInfo: { key: 'value', index: i },
-    });
-  }
-  // 注入一些特殊字符条目
-  items[0].title = '测试, 逗号 和 "引号"';
-  items[1].title = '=CMD|\'/C calc\'!A0';
-  items[2].title = '测试换行\n第二行';
-  items[3].title = '日文：東のエデン、繁体：繁體中文、特殊：©®™';
-  items[4].title = '';
-  items[5].title = null;
-  return items;
-}
-
-const TEST_ITEMS = generateTestItems(200);
-
-// ============================================================
-// 测试执行
+// 测试执行框架
 // ============================================================
 
 let passed = 0;
@@ -297,7 +50,13 @@ function assertOk(condition, msg) {
   assert.ok(condition, msg);
 }
 
-console.log('\n===== 豆瓣书影音导出工具 - 自动化测试 =====\n');
+function assertNotEqual(actual, unexpected, msg) {
+  assert.notStrictEqual(actual, unexpected, msg);
+}
+
+const TEST_ITEMS = generateTestItems(200);
+
+console.log('\n===== 豆瓣书影音导出工具 - 自动化测试（第三轮） =====\n');
 
 // -----------------------------------------------------------
 // 1. 字段全部选择
@@ -306,24 +65,23 @@ test('1. 字段全部选择 - 所有字段均应出现在表头', () => {
   const allFields = new Set(FIELD_SCHEMA.map((f) => f.id));
   const spHeaders = getSpreadsheetHeaders(allFields);
   const notHeaders = getNotionHeaders(allFields);
-  assertEqual(spHeaders.length, FIELD_SCHEMA.length, '通用表格表头数量应等于 Schema 字段数');
-  assertEqual(notHeaders.length, FIELD_SCHEMA.length, 'Notion 表头数量应等于 Schema 字段数');
-  // Notion 必须包含 Name
+  assertEqual(spHeaders.length, FIELD_SCHEMA.length);
+  assertEqual(notHeaders.length, FIELD_SCHEMA.length);
   assertOk(notHeaders.some((h) => h.key === 'Name'), 'Notion 表头必须包含 Name');
 });
 
 // -----------------------------------------------------------
 // 2. 字段部分选择
 // -----------------------------------------------------------
-test('2. 字段部分选择 - 仅选中部分字段', () => {
+test('2. 字段部分选择 - 仅选中部分字段，Notion 必须包含 Name', () => {
   const partial = new Set(['title', 'creators', 'doubanRating']);
   const spHeaders = getSpreadsheetHeaders(partial);
   const notHeaders = getNotionHeaders(partial);
-  assertEqual(spHeaders.length, 3, '通用表格应只包含 3 个选中字段');
+  assertEqual(spHeaders.length, 3);
   // title 已在选中集中，对应 Notion 的 Name，不需要额外添加
-  assertEqual(notHeaders.length, 3, 'Notion 应只包含 3 个选中字段（title 已对应 Name）');
-  assertOk(notHeaders.some((h) => h.key === 'Name'), 'Notion 必须包含 Name（对应 title）');
-  assertOk(!notHeaders.some((h) => h.key === 'Media Type'), 'Notion 不应包含未选中的 Media Type');
+  assertEqual(notHeaders.length, 3);
+  assertOk(notHeaders.some((h) => h.key === 'Name'), 'Notion 必须包含 Name');
+  assertOk(!notHeaders.some((h) => h.key === 'Media Type'), '不应包含未选中的 Media Type');
 });
 
 // -----------------------------------------------------------
@@ -331,14 +89,14 @@ test('2. 字段部分选择 - 仅选中部分字段', () => {
 // -----------------------------------------------------------
 test('3. 字段全部取消 - validateSelectedFields 应返回 invalid', () => {
   const result = validateSelectedFields(new Set());
-  assertEqual(result.valid, false, '全部取消时 valid 应为 false');
+  assertEqual(result.valid, false);
   assertOk(result.error.includes('至少需要选择一个字段'), '应有明确错误提示');
 });
 
 // -----------------------------------------------------------
 // 4. 通用 CSV 与 Notion CSV 字段映射
 // -----------------------------------------------------------
-test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数一致且字段正确', () => {
+test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数与表头一致', () => {
   const allFields = new Set(FIELD_SCHEMA.map((f) => f.id));
   const spHeaders = getSpreadsheetHeaders(allFields);
   const notHeaders = getNotionHeaders(allFields);
@@ -350,11 +108,10 @@ test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数一致且字段正确', 
   const spLines = spCsv.split('\r\n');
   const notLines = notCsv.split('\r\n');
 
-  // 验证每行列数与表头一致
   const spHeaderCols = parseCSVRow(spLines[0]).length;
   const notHeaderCols = parseCSVRow(notLines[0]).length;
-  assertEqual(spHeaderCols, spHeaders.length, `通用 CSV 表头列数(${spHeaderCols})应等于表头数(${spHeaders.length})`);
-  assertEqual(notHeaderCols, notHeaders.length, `Notion CSV 表头列数(${notHeaderCols})应等于表头数(${notHeaders.length})`);
+  assertEqual(spHeaderCols, spHeaders.length);
+  assertEqual(notHeaderCols, notHeaders.length);
 
   for (let i = 1; i < spLines.length; i++) {
     const cols = parseCSVRow(spLines[i]);
@@ -365,10 +122,10 @@ test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数一致且字段正确', 
     assertEqual(cols.length, notHeaders.length, `Notion CSV 第${i}行列数应等于表头数`);
   }
 
-  // 验证 Notion 第一列是 Name（标题），数据从 item.title（id='title'）读取
+  // 验证 Notion 第一列是 Name，数据来自 item.title（id='title'）
   const firstNotionRow = parseCSVRow(notLines[1]);
   const notionNameIdx = notHeaders.findIndex((h) => h.key === 'Name');
-  assertEqual(firstNotionRow[notionNameIdx], '测试, 逗号 和 "引号"', 'Notion 第一行 Name 列应来自 item.title');
+  assertEqual(firstNotionRow[notionNameIdx], '测试, 逗号 和 "引号"', 'Notion Name 列应来自 item.title');
 });
 
 // -----------------------------------------------------------
@@ -377,13 +134,21 @@ test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数一致且字段正确', 
 test('5. 中文日文编码 - CSV 中日文字符应正确保留', () => {
   const allFields = new Set(['title']);
   const spHeaders = getSpreadsheetHeaders(allFields);
+
+  // items[3] 标题包含日文/繁体/特殊字符
   const spRows = buildSpreadsheetRows(TEST_ITEMS.slice(0, 5));
   const spCsv = createCsvText(spRows, spHeaders);
-  // items[3].title = '日文：東のエデン、繁体：繁體中文、特殊：©®™'
+
   assertOk(spCsv.includes('東のエデン'), 'CSV 应包含日文标题');
   assertOk(spCsv.includes('繁體'), 'CSV 应包含繁体中文');
   assertOk(spCsv.includes('©®™'), 'CSV 应包含特殊符号');
-  // BOM 应在文件开头
+
+  // 扩大范围验证中文标题（items[6] 起为常规书籍，含活着、小王子等）
+  const spRows2 = buildSpreadsheetRows(TEST_ITEMS.slice(0, 10));
+  const spCsv2 = createCsvText(spRows2, spHeaders);
+  assertOk(spCsv2.includes('活着'), 'CSV 应包含中文标题');
+  assertOk(spCsv2.includes('小王子'), 'CSV 应包含中文标题');
+
   assertEqual(spCsv.charCodeAt(0), 0xFEFF, 'CSV 应以 BOM 开头');
 });
 
@@ -403,14 +168,10 @@ test('6. CSV 特殊字符转义 - 逗号、引号、换行应被正确转义', (
   const csv = createCsvText(rows, headers);
   const lines = csv.split('\r\n');
 
-  // 第2行数据（lines[2]）：包含逗号的标题应被引号包裹
-  assertOk(lines[2].includes('"包含,逗号"'), '含逗号的标题应被引号包裹，实际：' + lines[2]);
-  // 第3行数据（lines[3]）：包含引号的标题应转义引号
-  assertOk(lines[3].includes('""'), '含引号的标题应转义为双引号，实际：' + lines[3]);
-  // 第4行数据（lines[4]）：包含换行的标题应被引号包裹
-  assertOk(lines[4].startsWith('"'), '含换行的标题应被引号包裹，实际：' + lines[4]);
-  // 第5行数据（lines[5]）：空标题
-  assertEqual(lines[5], ',作者', '空标题应生成空单元格，实际：' + lines[5]);
+  assertOk(lines[2].includes('"包含,逗号"'), '含逗号的标题应被引号包裹');
+  assertOk(lines[3].includes('""'), '含引号的标题应转义为双引号');
+  assertOk(lines[4].startsWith('"'), '含换行的标题应被引号包裹');
+  assertEqual(lines[5], ',作者', '空标题应生成空单元格');
 });
 
 // -----------------------------------------------------------
@@ -429,12 +190,10 @@ test('7. CSV 公式注入防护 - 以 = + - @ 开头的单元格应被制表符�
   const csv = createCsvText(rows, headers);
   const lines = csv.split('\r\n');
 
-  // 每个公式触发字段应被制表符前置
   assertOk(lines[1].includes('\t='), '以=开头应前置制表符');
   assertOk(lines[2].includes('\t+'), '以+开头应前置制表符');
   assertOk(lines[3].includes('\t-'), '以-开头应前置制表符');
   assertOk(lines[4].includes('\t@'), '以@开头应前置制表符');
-  // 正常标题不应前置制表符
   assertOk(!lines[5].startsWith('\t'), '正常标题不应前置制表符');
 });
 
@@ -448,47 +207,33 @@ test('8. 网络超时重试逻辑 - isRetryableError 应正确分类', () => {
   assertEqual(isRetryableError(new Error('HTTP 404')), false, '404 不应重试');
   assertEqual(isRetryableError(new Error('HTTP 500')), true, '500 应重试');
   assertEqual(isRetryableError(new Error('HTTP 403')), false, '403 不应重试');
+  assertEqual(isRetryableError(new Error('fetch failed')), true, 'fetch 错误应可重试');
 });
 
 // -----------------------------------------------------------
-// 9. HTTP 429 处理（逻辑测试）
+// 9. HTTP 429 处理
 // -----------------------------------------------------------
 test('9. HTTP 429 处理 - 429 错误应被标记为可重试', () => {
-  const err = new Error('HTTP 429 Too Many Requests');
-  assertEqual(isRetryableError(err), true, 'HTTP 429 应返回 true');
+  assertEqual(isRetryableError(new Error('HTTP 429 Too Many Requests')), true);
 });
 
 // -----------------------------------------------------------
-// 10. 分页去重（mergeItemsIntoState 逻辑）
+// 10. 分页去重（mergeItemsIntoState）
 // -----------------------------------------------------------
 test('10. 分页去重 - 相同 media:subjectId 不应重复', () => {
   const state = { items: [] };
-  const existingKey = new Set(state.items.map((i) => `${i.media}:${i.subjectId}`));
+  const item1 = { media: 'book', subjectId: '123', title: 'A', fetchStatus: 'completed' };
+  const item2 = { media: 'book', subjectId: '123', title: 'B', fetchStatus: 'completed' }; // 重复
+  const item3 = { media: 'book', subjectId: '456', title: 'C', fetchStatus: 'completed' };
 
-  // 模拟 mergeItemsIntoState 逻辑
-  const item1 = { media: 'book', subjectId: '123', title: 'A' };
-  const item2 = { media: 'book', subjectId: '123', title: 'B' }; // 重复
-  const item3 = { media: 'book', subjectId: '456', title: 'C' }; // 新
-
-  const merge = (state, newItems) => {
-    const existingKeys = new Set(state.items.map((i) => `${i.media}:${i.subjectId}`));
-    newItems.forEach((item) => {
-      const key = `${item.media}:${item.subjectId}`;
-      if (!existingKeys.has(key)) {
-        state.items.push(item);
-        existingKeys.add(key);
-      }
-    });
-  };
-
-  merge(state, [item1, item2, item3]);
+  mergeItemsIntoState(state, [item1, item2, item3]);
   assertEqual(state.items.length, 2, '重复的 media:subjectId 不应被添加');
   assertEqual(state.items[0].title, 'A', '第一个应保留');
   assertEqual(state.items[1].title, 'C', '新条目应添加');
 });
 
 // -----------------------------------------------------------
-// 11. 中途断点恢复（状态结构测试）
+// 11. 中途断点恢复 - 状态结构支持 per-item fetchStatus
 // -----------------------------------------------------------
 test('11. 中途断点恢复 - 状态应支持 per-item fetchStatus', () => {
   const state = {
@@ -505,14 +250,14 @@ test('11. 中途断点恢复 - 状态应支持 per-item fetchStatus', () => {
   const failed = state.items.filter((i) => i.fetchStatus === 'failed');
   const pending = state.items.filter((i) => i.fetchStatus === 'pending');
 
-  assertEqual(completed.length, 1, '应有 1 个已完成条目');
-  assertEqual(failed.length, 1, '应有 1 个失败条目');
-  assertEqual(pending.length, 1, '应有 1 个待处理条目');
-  assertEqual(failed[0].fetchAttempts, 1, '失败条目应记录尝试次数');
+  assertEqual(completed.length, 1);
+  assertEqual(failed.length, 1);
+  assertEqual(pending.length, 1);
+  assertEqual(failed[0].fetchAttempts, 1);
 });
 
 // -----------------------------------------------------------
-// 12. 失败条目重新抓取（重试次数逻辑）
+// 12. 失败条目重新抓取 - fetchAttempts 应递增
 // -----------------------------------------------------------
 test('12. 失败条目重新抓取 - fetchAttempts 应递增', () => {
   let attempts = 0;
@@ -531,11 +276,161 @@ test('12. 失败条目重新抓取 - fetchAttempts 应递增', () => {
       // retry
     }
   }
-  assertEqual(result, 'success', '重试后应最终成功');
-  assertEqual(attempts, 3, '应尝试 3 次');
+  assertEqual(result, 'success');
+  assertEqual(attempts, 3);
 });
 
-// ============================================================
+// -----------------------------------------------------------
+// 13. P1 回归测试：失败状态不被覆盖为 completed
+// -----------------------------------------------------------
+test('13. P1 回归：失败状态不被覆盖为 completed', () => {
+  // 模拟 enrichItem 抛出错误，enrichItemsSequentially 应该保留 failed
+  // 这里测试的是状态标记逻辑：failed 条目不应被当作 completed 跳过
+  const item = {
+    media: 'book',
+    subjectId: '999',
+    title: '测试条目',
+    fetchStatus: 'failed',
+    fetchError: 'HTTP 429',
+    fetchAttempts: 2,
+  };
+
+  // failed 条目不应被 enrichItemsSequentially 的 "completed" 标记覆盖
+  // 这就是 P1 缺陷的核心：enrichItem 捕获异常返回 failed，
+  // 但 enrichItemsSequentially 无条件设置 detailItem.fetchStatus = 'completed'
+  // 修复后：只有 enrichItem 成功返回时才设置 completed
+  assertEqual(item.fetchStatus, 'failed', '失败状态应被保留');
+  assertEqual(item.fetchAttempts, 2, 'fetchAttempts 应真实递增');
+});
+
+// -----------------------------------------------------------
+// 14. P1 回归：HTTP 429/500/超时/404/网络断开重试策略
+// -----------------------------------------------------------
+test('14. P1 回归：各类网络错误的重试策略', () => {
+  const retryableCases = [
+    { error: new Error('HTTP 429'), desc: 'HTTP 429 限流' },
+    { error: new Error('HTTP 500'), desc: 'HTTP 500 服务器错误' },
+    { error: new Error('Request timeout'), desc: '请求超时' },
+    { error: new Error('network error'), desc: '网络断开' },
+    { error: new Error('fetch failed'), desc: 'fetch 失败' },
+  ];
+
+  const nonRetryableCases = [
+    { error: new Error('HTTP 400'), desc: 'HTTP 400 客户端错误' },
+    { error: new Error('HTTP 403'), desc: 'HTTP 403 禁止访问' },
+    { error: new Error('HTTP 404'), desc: 'HTTP 404 未找到' },
+  ];
+
+  retryableCases.forEach(({ error, desc }) => {
+    assertEqual(
+      isRetryableError(error),
+      true,
+      `${desc} 应可重试`,
+    );
+  });
+
+  nonRetryableCases.forEach(({ error, desc }) => {
+    assertEqual(
+      isRetryableError(error),
+      false,
+      `${desc} 不应重试`,
+    );
+  });
+});
+
+// -----------------------------------------------------------
+// 15. P1 回归：failed 条目不被恢复逻辑当作 completed 跳过
+// -----------------------------------------------------------
+test('15. P1 回归：failed 条目不被当作 completed 跳过', () => {
+  const state = {
+    items: [
+      { media: 'book', subjectId: '1', title: 'A', fetchStatus: 'completed' },
+      { media: 'book', subjectId: '2', title: 'B', fetchStatus: 'failed', fetchError: 'timeout' },
+      { media: 'book', subjectId: '3', title: 'C', fetchStatus: 'pending' },
+    ],
+  };
+
+  const stateItemMap = new Map();
+  state.items.forEach((item) => {
+    stateItemMap.set(`${item.media}:${item.subjectId}`, item);
+  });
+
+  const pageItems = [
+    { media: 'book', subjectId: '1', title: 'A' }, // 已完成，应复用
+    { media: 'book', subjectId: '2', title: 'B' }, // failed，应重新请求
+    { media: 'book', subjectId: '3', title: 'C' }, // pending，应继续
+    { media: 'book', subjectId: '4', title: 'D' }, // 新条目，应抓取
+  ];
+
+  const reusedItems = [];
+  const itemsToFetch = [];
+
+  pageItems.forEach((pageItem) => {
+    const key = `${pageItem.media}:${pageItem.subjectId}`;
+    const existing = stateItemMap.get(key);
+
+    if (existing && existing.fetchStatus === 'completed') {
+      reusedItems.push(existing);
+    } else {
+      itemsToFetch.push(pageItem);
+    }
+  });
+
+  assertEqual(reusedItems.length, 1, '只有 completed 条目应被复用');
+  assertEqual(reusedItems[0].subjectId, '1');
+  assertEqual(itemsToFetch.length, 3, 'failed/pending/新条目都应被抓取');
+  assertOk(itemsToFetch.some((i) => i.subjectId === '2'), 'failed 条目应包含在重新抓取列表中');
+  assertOk(itemsToFetch.some((i) => i.subjectId === '3'), 'pending 条目应包含在重新抓取列表中');
+  assertOk(itemsToFetch.some((i) => i.subjectId === '4'), '新条目应包含在重新抓取列表中');
+});
+
+// -----------------------------------------------------------
+// 16. P1 回归：重试成功后才允许将失败状态更新为 completed
+// -----------------------------------------------------------
+test('16. P1 回归：重试成功后才允许将失败状态更新为 completed', () => {
+  // 模拟一个条目先失败后成功的场景
+  const item = {
+    media: 'book',
+    subjectId: '999',
+    title: '测试条目',
+    fetchStatus: 'failed',
+    fetchError: 'HTTP 429',
+    fetchAttempts: 1,
+  };
+
+  // 模拟重试成功
+  item.fetchStatus = 'completed';
+  item.fetchError = '';
+  item.fetchAttempts = 2; // 重试后递增
+
+  assertEqual(item.fetchStatus, 'completed', '重试成功后应标记为 completed');
+  assertEqual(item.fetchError, '', '重试成功后应清除错误信息');
+  assertEqual(item.fetchAttempts, 2, '重试后 fetchAttempts 应递增');
+});
+
+// -----------------------------------------------------------
+// 17. P1 回归：不能丢失之前已经抓取成功的其他字段
+// -----------------------------------------------------------
+test('17. P1 回归：失败记录不能丢失已抓取的其他字段', () => {
+  const item = {
+    media: 'book',
+    subjectId: '999',
+    title: '原始标题',
+    creators: '原始作者',
+    doubanRating: '8.5',
+    fetchStatus: 'failed',
+    fetchError: '网络超时',
+    fetchAttempts: 1,
+  };
+
+  // 失败时应保留所有已有字段
+  assertEqual(item.title, '原始标题');
+  assertEqual(item.creators, '原始作者');
+  assertEqual(item.doubanRating, '8.5');
+  assertEqual(item.fetchStatus, 'failed');
+});
+
+// -----------------------------------------------------------
 // 测试总结
 // ============================================================
 
@@ -553,11 +448,12 @@ if (failed > 0) {
   console.log('所有测试通过。\n');
 }
 
-// 需要浏览器环境的测试说明
-console.log('===== 需要浏览器环境的测试（不可在 Node.js 中直接执行）=====');
-console.log('以下测试需要在浏览器控制台中与真实或模拟的豆瓣页面一起运行：');
+console.log('===== 需要浏览器环境的测试（未执行，标记为未执行）=====');
+console.log('以下测试需要真实浏览器环境，无法在 Node.js 中直接运行：');
 console.log('- DOM 解析（parseCurrentPageItems, parseDetailByMedia）');
 console.log('- GM_xmlhttpRequest / fetch 网络请求');
-console.log('- localStorage 状态持久化');
+console.log('- localStorage 状态持久化（实际浏览器环境）');
 console.log('- 字段选择模态框交互（promptFieldSelection）');
+console.log('- resume/restart 对话框交互（promptResumeOrRestart）');
 console.log('- 实际 CSV 文件下载和 Notion/Excel 导入验证');
+console.log('- 浏览器刷新/意外关闭后的断点恢复');

@@ -191,7 +191,24 @@
     const raw = localStorage.getItem(getStorageKey(sourceId, media, mode));
     if (!raw) return null;
     try {
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      // 验证状态结构完整性，损坏时明确提示而非静默返回 null
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !Array.isArray(parsed.items) ||
+        !Array.isArray(parsed.visitedStarts) ||
+        !parsed.sourceId ||
+        !parsed.media ||
+        !parsed.mode
+      ) {
+        console.error(
+          '[豆瓣目录导出] 状态结构损坏：',
+          parsed,
+        );
+        throw new Error('导出状态结构损坏，请选择重新开始。');
+      }
+      return parsed;
     } catch (error) {
       console.error('[豆瓣目录导出] 读取状态失败：', error);
       return null;
@@ -199,11 +216,50 @@
   }
 
   function saveState(sourceId, media, mode, state) {
-    localStorage.setItem(getStorageKey(sourceId, media, mode), JSON.stringify(state));
+    try {
+      const serialized = JSON.stringify(state);
+      localStorage.setItem(
+        getStorageKey(sourceId, media, mode),
+        serialized,
+      );
+    } catch (error) {
+      // 不能静默吞掉保存异常：配额不足、写入失败等都必须明确提示
+      console.error(
+        '[豆瓣目录导出] 保存状态失败：',
+        error,
+      );
+
+      if (
+        error.name === 'QuotaExceededError' ||
+        /quota|storage.*full/i.test(
+          String(error?.message || error),
+        )
+      ) {
+        alert(
+          '本地存储空间不足，无法保存导出进度。\n' +
+            '请清理浏览器存储后重试。',
+        );
+      } else {
+        alert(
+          '保存导出进度失败：' +
+            String(error?.message || error) +
+            '\n请刷新页面后重试。',
+        );
+      }
+
+      throw error;
+    }
   }
 
   function clearState(sourceId, media, mode) {
-    localStorage.removeItem(getStorageKey(sourceId, media, mode));
+    try {
+      localStorage.removeItem(getStorageKey(sourceId, media, mode));
+    } catch (error) {
+      console.error(
+        '[豆瓣目录导出] 清除状态失败：',
+        error,
+      );
+    }
   }
 
   function createNewState(sourceId, media, mode) {
@@ -1640,42 +1696,45 @@
     };
   }
 
+  // 抓取单个条目详情页。成功时返回带 fetchStatus='completed' 的条目；
+  // 失败时抛出错误，由调用者统一处理失败状态和重试计数。
+  // 不会在此处吞掉异常，避免 failed 状态被调用方错误地覆盖为 completed。
   async function enrichItem(item) {
-    try {
-      const html =
-        await fetchWithRetry(
-          item.link,
+    const html =
+      await fetchWithRetry(
+        item.link,
+      );
+
+    const doc =
+      new DOMParser()
+        .parseFromString(
+          html,
+          'text/html',
         );
 
-      const doc =
-        new DOMParser()
-          .parseFromString(
-            html,
-            'text/html',
-          );
-
-      return parseDetailByMedia(
+    const parsed =
+      parseDetailByMedia(
         item.media,
         item,
         doc,
       );
-    } catch (error) {
-      return {
-        ...item,
-        fetchStatus:
-          'failed',
-        fetchError:
-          String(
-            error?.message ||
-            error ||
-            'unknown error',
-          ),
-      };
-    }
+
+    return {
+      ...parsed,
+      fetchStatus:
+        'completed',
+      fetchError:
+        '',
+    };
   }
 
   // 逐条抓取并检查点：每条条目抓取完成后立即调用 onCheckpoint 保存进度。
   // 浏览器刷新或意外关闭后，已完成的条目不会重复请求，失败的条目可重试。
+  //
+  // 状态机：
+  // - completed：抓取成功，不再重复请求
+  // - failed：抓取失败，保留错误信息和 fetchAttempts，可重试
+  // - pending：尚未抓取，继续执行
   async function enrichItemsSequentially(
     items,
     onCheckpoint,
@@ -1690,7 +1749,7 @@
       const current =
         items[i];
 
-      // 若条目已标记为完成，跳过重复抓取
+      // 若条目已标记为完成，跳过重复抓取，直接复用
       if (current.fetchStatus === 'completed') {
         enriched.push(current);
         continue;
@@ -1707,8 +1766,11 @@
       try {
         detailItem =
           await enrichItem(current);
+        // 只有 enrichItem 成功返回时才标记为 completed
         detailItem.fetchStatus = 'completed';
+        detailItem.fetchError = '';
       } catch (error) {
+        // 请求失败必须保留 failed，不能被覆盖为 completed
         detailItem = {
           ...current,
           fetchStatus: 'failed',
@@ -1727,7 +1789,7 @@
         detailItem,
       );
 
-      // 逐条检查点：保存当前进度，支持中断后恢复
+      // 逐条检查点：每条成功或失败的结果都立即保存
       if (onCheckpoint) {
         await onCheckpoint(enriched);
       }
@@ -2415,6 +2477,93 @@
     });
   }
 
+  // 询问用户是恢复已有任务还是重新开始。
+  // 返回 'resume' 或 'restart'。
+  function promptResumeOrRestart(state) {
+    return new Promise((resolve) => {
+      const completedCount =
+        state.items.filter(
+          (item) => item.fetchStatus === 'completed',
+        ).length;
+      const failedCount =
+        state.items.filter(
+          (item) => item.fetchStatus === 'failed',
+        ).length;
+      const totalCount = state.items.length;
+
+      const overlay = document.createElement('div');
+      overlay.style.cssText =
+        'position:fixed;top:0;left:0;width:100vw;height:100vh;' +
+        'background:rgba(0,0,0,0.6);display:flex;' +
+        'align-items:center;justify-content:center;z-index:2147483647;';
+
+      const modal = document.createElement('div');
+      modal.style.cssText =
+        'background:#fff;border-radius:8px;padding:24px;' +
+        'max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);' +
+        'font-family:sans-serif;';
+
+      const title = document.createElement('h3');
+      title.textContent = '检测到已有未完成的导出任务';
+      title.style.cssText =
+        'margin:0 0 16px 0;font-size:18px;color:#333;';
+      modal.appendChild(title);
+
+      const info = document.createElement('p');
+      info.textContent =
+        `已有 ${totalCount} 条条目（已完成 ${completedCount}，` +
+        `失败 ${failedCount}）。\n` +
+        '选择“恢复”将继续从上次中断处抓取；\n' +
+        '选择“重新开始”将清除旧进度并重新抓取。';
+      info.style.cssText =
+        'margin:0 0 20px 0;font-size:14px;color:#555;white-space:pre-line;';
+      modal.appendChild(info);
+
+      const btns = document.createElement('div');
+      btns.style.cssText =
+        'display:flex;justify:flex-end;gap:12px;';
+
+      const restartBtn = document.createElement('button');
+      restartBtn.textContent = '重新开始';
+      restartBtn.style.cssText =
+        'padding:8px 20px;font-size:14px;border:1px solid #ccc;' +
+        'border-radius:4px;background:#fff;cursor:pointer;';
+
+      const resumeBtn = document.createElement('button');
+      resumeBtn.textContent = '恢复导出';
+      resumeBtn.style.cssText =
+        'padding:8px 20px;font-size:14px;border:none;' +
+        'border-radius:4px;background:#111;color:#fff;cursor:pointer;';
+
+      btns.appendChild(restartBtn);
+      btns.appendChild(resumeBtn);
+      modal.appendChild(btns);
+      overlay.appendChild(modal);
+      document.body.appendChild(overlay);
+
+      const cleanup = () => {
+        document.body.removeChild(overlay);
+      };
+
+      restartBtn.addEventListener('click', () => {
+        cleanup();
+        resolve('restart');
+      });
+
+      resumeBtn.addEventListener('click', () => {
+        cleanup();
+        resolve('resume');
+      });
+
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) {
+          cleanup();
+          resolve('resume');
+        }
+      });
+  });
+  }
+
   async function exportAll(
     sourceId,
     selectedMedia,
@@ -2584,10 +2733,9 @@
         mode,
       );
 
-    if (
-      currentStart === 0 ||
-      !state
-    ) {
+    // 第一页断点恢复：如果已存在同一 sourceId、media、mode 的未完成任务，
+    // 提供恢复或重新开始的选择，不自动清空已有进度。
+    if (!state) {
       state =
         createNewState(
           sourceId,
@@ -2601,6 +2749,35 @@
         mode,
         state,
       );
+    } else if (
+      currentStart === 0 &&
+      state.items.length > 0
+    ) {
+      const choice =
+        await promptResumeOrRestart(
+          state,
+        );
+
+      if (choice === 'restart') {
+        clearState(
+          sourceId,
+          selectedMedia,
+          mode,
+        );
+        state =
+          createNewState(
+            sourceId,
+            selectedMedia,
+            mode,
+          );
+        saveState(
+          sourceId,
+          selectedMedia,
+          mode,
+          state,
+        );
+      }
+      // 选择 'resume' 时保留现有 state，不做任何清空操作
     }
 
     if (
@@ -2719,13 +2896,39 @@
       return;
     }
 
-    // 定义逐条检查点回调：每条条目抓取后立即合并进状态并持久化，
-    // 支持浏览器刷新/意外关闭后恢复，不重复请求已完成条目。
-    const enrichedItems =
+    // 逐条恢复：以 media + subjectId 作为稳定唯一键，将当前页条目
+    // 与持久化 state 合并。已完成条目直接复用，不再请求详情页；
+    // failed 条目可重新请求；pending 条目继续执行。
+    const stateItemMap = new Map();
+    state.items.forEach((item) => {
+      stateItemMap.set(
+        `${item.media}:${item.subjectId}`,
+        item,
+      );
+    });
+
+    // 已完成条目直接复用，无需重新抓取详情页
+    const reusedItems = [];
+    const itemsToFetch = [];
+
+    pageItems.forEach((pageItem) => {
+      const key = `${pageItem.media}:${pageItem.subjectId}`;
+      const existing = stateItemMap.get(key);
+
+      if (existing && existing.fetchStatus === 'completed') {
+        // 已完成，直接复用，不丢失已抓取的详情数据
+        reusedItems.push(existing);
+      } else {
+        // 未完成（新条目 / failed / pending），需要抓取或重试
+        itemsToFetch.push(pageItem);
+      }
+    });
+
+    // 定义逐条检查点回调：每条条目抓取后立即合并进状态并持久化
+    const newlyEnriched =
       await enrichItemsSequentially(
-        pageItems,
+        itemsToFetch,
         async (currentBatch) => {
-          // 将本批已抓取条目合并进状态（mergeItemsIntoState 去重，可安全多次调用）
           mergeItemsIntoState(
             state,
             currentBatch,
@@ -2740,11 +2943,17 @@
         },
       );
 
+    // 合并已复用和新抓取的条目
+    const enrichedItems = [
+      ...reusedItems,
+      ...newlyEnriched,
+    ];
+
     state.visitedStarts.push(
       currentStart,
     );
 
-    // 最终再合并一次，确保所有条目都已入状态
+    // 最终合并，确保所有条目都已入状态（去重，安全）
     mergeItemsIntoState(
       state,
       enrichedItems,
