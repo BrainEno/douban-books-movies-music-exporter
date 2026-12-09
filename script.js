@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         豆瓣书影音目录导出（系统导入 + Notion CSV + 豆列支持）
+// @name         豆瓣书影音目录导出（Notion CSV 版）
 // @namespace    https://chat.openai.com/
-// @version      1.3.1
-// @description  批量导出豆瓣书籍、电影、音乐目录；支持豆列/书单；支持浮窗折叠；额外生成与 Flutter 图书管理系统 ProductModel 对齐的导入 JSON/CSV，并修复作者识别
+// @version      2.0.0
+// @description  批量导出豆瓣书籍、电影、音乐目录；自动翻页并抓取详情页；导出通用表格 CSV、Notion 专用 CSV、JSON 备份；支持多语言条目（含日语）与字段预选
 // @author       OpenAI
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -34,9 +34,6 @@
   const OVERLAY_COLLAPSED_KEY = `${STORAGE_PREFIX}:overlay-collapsed`;
 
   const DEFAULT_OPTION = '不区分';
-  const DEFAULT_OPERATOR = 'douban-import-script';
-  const DEFAULT_STOCK_UNIT = '册';
-  const DEFAULT_AUTHOR = '不详';
 
   const MEDIA = {
     book: {
@@ -82,7 +79,6 @@
     SPREADSHEET: 'spreadsheet',
     NOTION: 'notion',
     JSON: 'json',
-    PRODUCT_IMPORT: 'product-import',
   };
 
   const ACTIVE_OBJECT_URLS = [];
@@ -96,7 +92,13 @@
   }
 
   function normalizeText(text) {
-    return String(text || '').replace(/\s+/g, ' ').trim();
+    return String(text || '')
+      // 清理 Unicode 替换字符（乱码标记）
+      .replace(/\uFFFD/g, '')
+      // 清理控制字符（除了常见空白）
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   function sleep(ms) {
@@ -432,15 +434,13 @@
     panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;">
         导出书籍、电影、音乐目录。
-        <br>图书管理系统请用 <b>*.product-import.json</b>。
         <br>Notion 请用 <b>*.notion.csv</b>。
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>全部导出</option>
-        <option value="product-import">只导出图书管理系统导入文件（书籍 JSON + CSV）</option>
+        <option value="all" selected>全部导出（表格 CSV + Notion CSV + JSON）</option>
         <option value="spreadsheet">只导出通用表格 CSV</option>
         <option value="notion">只导出 Notion CSV</option>
         <option value="json">只导出原始 JSON</option>
@@ -507,14 +507,12 @@
       <div style="color:#666;margin-bottom:10px;">
         当前豆列 ID：${doulistId}
         <br>会抓取当前豆列里的书/电影/音乐条目。
-        <br>你的图书管理系统只会使用其中的书籍条目。
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>全部导出</option>
-        <option value="product-import">只导出图书管理系统导入文件（只含书籍 JSON + CSV）</option>
+        <option value="all" selected>全部导出（表格 CSV + Notion CSV + JSON）</option>
         <option value="spreadsheet">只导出通用表格 CSV</option>
         <option value="notion">只导出 Notion CSV</option>
         <option value="json">只导出原始 JSON</option>
@@ -728,6 +726,8 @@
             Accept:
               'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           },
+          // 强制 UTF-8 解码，防止日语等多语言条目出现乱码
+          overrideMimeType: 'text/html; charset=utf-8',
 
           onload(response) {
             if (
@@ -1244,6 +1244,11 @@
         )?.textContent ||
         qs(
           'h1',
+          doc,
+        )?.textContent ||
+        // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
+        qs(
+          'h1 a',
           doc,
         )?.textContent ||
         item.title,
@@ -1823,7 +1828,7 @@
     const buffer = [];
 
     buffer.push(
-      '\uFEFF' +
+      // 已移除 BOM（\uFEFF），防止 Notion 将首列表头粘连导致所有字段挤在一列
       headers
         .map(
           (h) =>
@@ -1998,223 +2003,6 @@
       });
   }
 
-  function normalizeAsciiSegment(text) {
-    return String(text || '')
-      .toLowerCase()
-      .replace(
-        /[\'"`’‘]/g,
-        '',
-      )
-      .replace(
-        /[^a-z0-9]+/g,
-        '-',
-      )
-      .replace(
-        /-+/g,
-        '-',
-      )
-      .replace(
-        /^-|-$/g,
-        '',
-      );
-  }
-
-  function buildBaseSelfEncoding(
-    title,
-    subjectId,
-  ) {
-    const ascii =
-      normalizeAsciiSegment(
-        title,
-      );
-
-    if (
-      ascii &&
-      /[a-z]/.test(ascii)
-    ) {
-      return ascii;
-    }
-
-    return `DB-${subjectId || 'UNKNOWN'}`;
-  }
-
-  function ensureUniqueSuffix(
-    base,
-    usedSet,
-  ) {
-    let candidate = base;
-    let index = 2;
-
-    while (
-      usedSet.has(candidate)
-    ) {
-      candidate =
-        `${base}-${index}`;
-
-      index += 1;
-    }
-
-    usedSet.add(candidate);
-
-    return candidate;
-  }
-
-  function toProductImportObjects(
-    items,
-  ) {
-    const bookItems =
-      items.filter(
-        (item) =>
-          item.media === 'book',
-      );
-
-    const usedProductIds =
-      new Set();
-
-    const usedSelfEncodings =
-      new Set();
-
-    return bookItems.map(
-      (item) => {
-        const isbn =
-          normalizeText(
-            item.isbn ||
-            item.identifier,
-          ) ||
-          null;
-
-        const subjectId =
-          normalizeText(
-            item.subjectId,
-          );
-
-        const priceNumber =
-          parsePriceNumber(
-            item.priceValue ||
-            item.price,
-          );
-
-        const doubanRating =
-          parseDoubanRating(
-            item.doubanRating,
-          );
-
-        const productIdBase =
-          isbn ||
-          `DB-${subjectId || 'UNKNOWN'}`;
-
-        const productId =
-          ensureUniqueSuffix(
-            productIdBase,
-            usedProductIds,
-          );
-
-        const selfEncodingBase =
-          buildBaseSelfEncoding(
-            item.title,
-            subjectId,
-          );
-
-        const selfEncoding =
-          ensureUniqueSuffix(
-            selfEncodingBase,
-            usedSelfEncodings,
-          );
-
-        const author =
-          normalizeText(
-            item.author ||
-            item.creators,
-          ) ||
-          DEFAULT_AUTHOR;
-
-        return {
-          id: 0,
-          productId,
-          title:
-            normalizeText(
-              item.title,
-            ),
-          author,
-          isbn,
-          price:
-            priceNumber,
-          category:
-            DEFAULT_OPTION,
-          categoryId:
-            null,
-          publisher:
-            normalizeText(
-              item.publisher,
-            ) ||
-            DEFAULT_OPTION,
-          publisherId:
-            null,
-          selfEncoding,
-          internalPricing:
-            null,
-          purchasePrice:
-            priceNumber ||
-            null,
-          publicationYear:
-            normalizeText(
-              item.dateText,
-            ) ||
-            null,
-          edition:
-            normalizeText(
-              item.edition,
-            ) ||
-            null,
-          binding:
-            normalizeText(
-              item.binding,
-            ) ||
-            DEFAULT_OPTION,
-          doubanRating,
-          retailDiscount:
-            null,
-          wholesaleDiscount:
-            null,
-          wholesalePrice:
-            null,
-          memberDiscount:
-            null,
-          purchaseSaleMode:
-            DEFAULT_OPTION,
-          purchaseSaleModeId:
-            null,
-          bookmark:
-            null,
-          packaging:
-            DEFAULT_OPTION,
-          property:
-            DEFAULT_OPTION,
-          statisticalClass:
-            DEFAULT_OPTION,
-          status:
-            1,
-          stockUnit:
-            DEFAULT_STOCK_UNIT,
-          stockLowerLimitQty:
-            null,
-          stockUpperLimitQty:
-            null,
-          createdBy:
-            null,
-          updatedBy:
-            null,
-          operator:
-            DEFAULT_OPERATOR,
-          createdAt:
-            null,
-          updatedAt:
-            null,
-        };
-      },
-    );
-  }
-
   function buildSpreadsheetRows(items) {
     return items.map(
       (item) => ({
@@ -2329,55 +2117,6 @@
     );
   }
 
-  function buildProductImportCsvRows(
-    productItems,
-  ) {
-    return productItems.map(
-      (item) => ({
-        title:
-          item.title,
-        productId:
-          item.productId,
-        author:
-          item.author,
-        isbn:
-          item.isbn ||
-          '',
-        price:
-          item.price,
-        publisher:
-          item.publisher,
-        publicationYear:
-          item.publicationYear ||
-          '',
-        binding:
-          item.binding,
-        doubanRating:
-          item.doubanRating ??
-          '',
-        selfEncoding:
-          item.selfEncoding,
-        category:
-          item.category,
-        purchasePrice:
-          item.purchasePrice ??
-          '',
-        purchaseSaleMode:
-          item.purchaseSaleMode,
-        packaging:
-          item.packaging,
-        property:
-          item.property,
-        statisticalClass:
-          item.statisticalClass,
-        stockUnit:
-          item.stockUnit,
-        operator:
-          item.operator,
-      }),
-    );
-  }
-
   const SPREADSHEET_HEADERS = [
     { key: 'mediaType', label: '类型' },
     { key: 'status', label: '标记状态' },
@@ -2431,31 +2170,24 @@
     { key: 'Raw Info', label: 'Raw Info' },
   ];
 
-  const PRODUCT_IMPORT_HEADERS = [
-    { key: 'title', label: '书名' },
-    { key: 'productId', label: '商品编码' },
-    { key: 'author', label: '作者' },
-    { key: 'isbn', label: 'ISBN' },
-    { key: 'price', label: '售价' },
-    { key: 'publisher', label: '出版社' },
-    { key: 'publicationYear', label: '出版年' },
-    { key: 'binding', label: '装帧' },
-    { key: 'doubanRating', label: '豆瓣评分' },
-    { key: 'selfEncoding', label: '自编码' },
-    { key: 'category', label: '商品类别' },
-    { key: 'purchasePrice', label: '进货价' },
-    { key: 'purchaseSaleMode', label: '购销方式' },
-    { key: 'packaging', label: '包装' },
-    { key: 'property', label: '商品属性' },
-    { key: 'statisticalClass', label: '统计分类' },
-    { key: 'stockUnit', label: '库存单位' },
-    { key: 'operator', label: '操作人员' },
-  ];
+  function filterHeaders(
+    headers,
+    selectedFields,
+  ) {
+    if (!selectedFields || selectedFields.size === 0) {
+      return headers;
+    }
+
+    return headers.filter(
+      (h) => selectedFields.has(h.key),
+    );
+  }
 
   function createDownloads(
     items,
     selectedMedia,
     mode,
+    selectedFields,
   ) {
     const sortedItems =
       sortItemsForArchive(items);
@@ -2469,9 +2201,16 @@
     const base =
       `douban-${selectedMedia}-${mode}-${datePart}`;
 
-    const productItems =
-      toProductImportObjects(
-        sortedItems,
+    const spreadsheetHeaders =
+      filterHeaders(
+        SPREADSHEET_HEADERS,
+        selectedFields,
+      );
+
+    const notionHeaders =
+      filterHeaders(
+        NOTION_HEADERS,
+        selectedFields,
       );
 
     const spreadsheetCsv =
@@ -2479,7 +2218,7 @@
         buildSpreadsheetRows(
           sortedItems,
         ),
-        SPREADSHEET_HEADERS,
+        spreadsheetHeaders,
       );
 
     const notionCsv =
@@ -2487,7 +2226,7 @@
         buildNotionRows(
           sortedItems,
         ),
-        NOTION_HEADERS,
+        notionHeaders,
       );
 
     const rawJsonText =
@@ -2495,21 +2234,6 @@
         sortedItems,
         null,
         2,
-      );
-
-    const productJsonText =
-      JSON.stringify(
-        productItems,
-        null,
-        2,
-      );
-
-    const productCsv =
-      createCsvText(
-        buildProductImportCsvRows(
-          productItems,
-        ),
-        PRODUCT_IMPORT_HEADERS,
       );
 
     return {
@@ -2542,30 +2266,139 @@
             'application/json;charset=utf-8;',
           ),
       },
-
-      productJson: {
-        fileName:
-          `${base}.product-import.json`,
-        url:
-          createBlobUrl(
-            productJsonText,
-            'application/json;charset=utf-8;',
-          ),
-      },
-
-      productCsv: {
-        fileName:
-          `${base}.product-import.csv`,
-        url:
-          createBlobUrl(
-            productCsv,
-            'text/csv;charset=utf-8;',
-          ),
-      },
-
-      productCount:
-        productItems.length,
     };
+  }
+
+  // 合并两套表头，去重 key，用于字段选择界面展示
+  function collectFieldOptions() {
+    const seen = new Set();
+    const options = [];
+
+    const add = (headers) => {
+      headers.forEach((h) => {
+        if (!seen.has(h.key)) {
+          seen.add(h.key);
+          options.push({
+            key: h.key,
+            label: h.label,
+          });
+        }
+      });
+    };
+
+    add(SPREADSHEET_HEADERS);
+    add(NOTION_HEADERS);
+
+    return options;
+  }
+
+  // 显示字段预选模态框，用户勾选后返回选中的 key 集合；取消则返回 null
+  function promptFieldSelection() {
+    return new Promise((resolve) => {
+      const options = collectFieldOptions();
+
+      const overlay = document.createElement('div');
+      overlay.style.cssText =
+        'position:fixed;top:0;left:0;width:100vw;height:100vh;' +
+        'background:rgba(0,0,0,0.6);display:flex;' +
+        'align-items:center;justify-content:center;z-index:2147483647;';
+
+      const modal = document.createElement('div');
+      modal.style.cssText =
+        'background:#fff;border-radius:8px;padding:20px;' +
+        'max-width:600px;max-height:80vh;overflow:auto;' +
+        'box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;';
+
+      const title = document.createElement('h3');
+      title.textContent = '选择要导出的字段';
+      title.style.cssText =
+        'margin:0 0 12px 0;font-size:16px;color:#333;';
+      modal.appendChild(title);
+
+      const hint = document.createElement('p');
+      hint.textContent =
+        '取消勾选不需要的字段，可让导出的 CSV 更简洁。未勾选的字段将不出现在表格中。';
+      hint.style.cssText =
+        'margin:0 0 16px 0;font-size:13px;color:#666;';
+      modal.appendChild(hint);
+
+      const list = document.createElement('div');
+      list.style.cssText =
+        'display:flex;flex-direction:column;gap:6px;max-height:40vh;overflow:auto;';
+      modal.appendChild(list);
+
+      const checkboxes = [];
+      options.forEach((opt) => {
+        const label = document.createElement('label');
+        label.style.cssText =
+          'display:flex;align-items:center;gap:8px;' +
+          'font-size:13px;cursor:pointer;';
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = true;
+        cb.value = opt.key;
+        cb.style.cssText = 'margin:0;';
+
+        const span = document.createElement('span');
+        span.textContent = opt.label;
+        span.title = opt.key;
+
+        label.appendChild(cb);
+        label.appendChild(span);
+        list.appendChild(label);
+        checkboxes.push(cb);
+      });
+
+      const btns = document.createElement('div');
+      btns.style.cssText =
+        'display:flex;justify-content:flex-end;gap:10px;margin-top:16px;';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = '取消导出';
+      cancelBtn.style.cssText =
+        'padding:6px 14px;font-size:13px;border:1px solid #ccc;' +
+        'border-radius:4px;background:#fff;cursor:pointer;';
+
+      const okBtn = document.createElement('button');
+      okBtn.textContent = '确认导出';
+      okBtn.style.cssText =
+        'padding:6px 14px;font-size:13px;border:none;' +
+        'border-radius:4px;background:#111;color:#fff;cursor:pointer;';
+
+      btns.appendChild(cancelBtn);
+      btns.appendChild(okBtn);
+      modal.appendChild(btns);
+      overlay.appendChild(modal);
+      document.body.appendChild(overlay);
+
+      const cleanup = () => {
+        document.body.removeChild(overlay);
+      };
+
+      cancelBtn.addEventListener('click', () => {
+        cleanup();
+        resolve(null);
+      });
+
+      okBtn.addEventListener('click', () => {
+        const selected = new Set(
+          checkboxes
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value),
+        );
+        cleanup();
+        resolve(selected);
+      });
+
+      // 点击遮罩层空白处取消
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) {
+          cleanup();
+          resolve(null);
+        }
+      });
+    });
   }
 
   async function exportAll(
@@ -2600,31 +2433,22 @@
       return;
     }
 
+    // 字段预选：导出前让用户勾选要保留的字段
+    const selectedFields =
+      await promptFieldSelection();
+
+    if (selectedFields === null) {
+      setOverlayStatus('已取消导出。');
+      return;
+    }
+
     const downloads =
       createDownloads(
         items,
         selectedMedia,
         mode,
+        selectedFields,
       );
-
-    if (
-      format === EXPORT_FORMATS.PRODUCT_IMPORT ||
-      format === EXPORT_FORMATS.ALL
-    ) {
-      triggerDownload(
-        downloads.productJson.url,
-        downloads.productJson.fileName,
-      );
-
-      await sleep(1200);
-
-      triggerDownload(
-        downloads.productCsv.url,
-        downloads.productCsv.fileName,
-      );
-
-      await sleep(1200);
-    }
 
     if (
       format === EXPORT_FORMATS.SPREADSHEET ||
@@ -2665,25 +2489,11 @@
       `来源：${sourceId}\n` +
       `类型：${selectedMedia}\n` +
       `状态：${mode}\n` +
-      `原始条目数：${items.length}\n` +
-      `图书管理系统商品数：${downloads.productCount}\n` +
-      `系统导入请优先使用 *.product-import.json。`,
+      `原始条目数：${items.length}\n`,
     );
 
     setOverlayActions(`
       <div style="display:flex;flex-direction:column;gap:8px;">
-        <a href="${downloads.productJson.url}"
-           download="${downloads.productJson.fileName}"
-           style="display:inline-block;background:#8a5a2b;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          重新下载系统导入 JSON
-        </a>
-
-        <a href="${downloads.productCsv.url}"
-           download="${downloads.productCsv.fileName}"
-           style="display:inline-block;background:#a66f38;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          重新下载系统导入 CSV
-        </a>
-
         <a href="${downloads.notion.url}"
            download="${downloads.notion.fileName}"
            style="display:inline-block;background:#111;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
