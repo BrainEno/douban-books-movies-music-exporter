@@ -39,15 +39,22 @@ jobs:
 
       - name: 构建产物一致性检查
         run: |
-          # 验证入口文件导入所有生产模块（入口自身不导入自身）
-          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder export-pure"
+          # 验证入口文件导入所有直接依赖的生产模块（入口自身不导入自身）
+          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder"
           for mod in $EXPECTED_IMPORTS; do
             if ! grep -q "$mod" src/userscript-entry.js; then
               echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
               exit 1
             fi
           done
-          echo "验证通过：src/userscript-entry.js 导入所有生产模块"
+          echo "验证通过：src/userscript-entry.js 导入所有直接依赖的生产模块"
+
+          # 验证 export-builder 导入 export-pure（传递依赖链完整性）
+          if ! grep -q "export-pure" src/export-builder.mjs; then
+            echo "错误：src/export-builder.mjs 未导入生产模块 export-pure"
+            exit 1
+          fi
+          echo "验证通过：src/export-builder.mjs 导入 export-pure"
 
           # 验证构建入口存在且可被 esbuild 打包
           if [ ! -f src/userscript-entry.js ]; then
