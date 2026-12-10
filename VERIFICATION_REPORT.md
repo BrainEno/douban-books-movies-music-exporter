@@ -115,8 +115,8 @@
 
 **GitHub Actions CI 已在第十二轮最新提交上真实通过**：
 
-- **Run URL**: https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48536065992
-- **Commit**: `fdd1f273015476a5a3af3280008f668c24a39494`
+- **Run URL**: https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48536532149
+- **Commit**: `c32b94d5e04b24c5cea6d4de8e0f8cf993ecdd5f`
 - **所有步骤全部通过**：
   1. 检出代码 ✅
   2. 安装 Node.js ✅
@@ -300,14 +300,14 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 | 真实浏览器测试 | 需要浏览器环境 | ❌ 未执行 |
 | 真实豆瓣页面测试 | 需要真实登录态 | ❌ 未执行 |
 | Notion/Obsidian/Excel 实际导入 | 需要目标应用 | ❌ 未执行 |
-| GitHub Actions CI | 需推送到 GitHub 触发 | ✅ 已执行（Run #19，所有步骤通过） |
+| GitHub Actions CI | 需推送到 GitHub 触发 | ✅ 已执行（Run #21，所有步骤通过） |
 
 ## 11. 已知限制
 
 1. **无真实豆瓣页面验证**：HTML 样本基于历史豆瓣页面结构脱敏构建，当前豆瓣页面结构可能已变更。
 2. **无真实浏览器环境**：所有 DOM 解析测试在 Node.js + jsdom 中运行，不是真实浏览器。
 3. **无 Notion/Obsidian/Excel 实际导入验证**：无法验证生成文件在目标应用中的表现。
-4. **GitHub Actions CI 已在远程运行**：最新提交 `fdd1f27` 的 Run #19 所有步骤全部通过。
+4. **GitHub Actions CI 已在远程运行**：最新提交 `c32b94d` 的 Run #21 所有步骤全部通过。
 5. **npm audit 高危漏洞未修复**：`xlsx@0.18.5` 有 1 个 high severity 漏洞，上游无可用修复版本。该包仅用于开发测试，不随 Userscript 发布。
 6. **本地存储持久化未在真实浏览器中验证**：代码逻辑已加错误处理，但未在浏览器中实际测试刷新后恢复。
 
@@ -340,15 +340,15 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 
 - 17 项书影音导出单元测试（17/17）
 - 7 项模拟验收场景（7/7）
-- 28 项日记导出测试（28/28）
+- 33 项日记导出测试（33/33）
 - 19 项 XLSX 真实解析测试（19/19）
 - 12 项集成测试（12/12）
 - 13 项 YAML Frontmatter 真正 YAML Parser 测试（13/13）
 - `node --check script.js` 语法检查通过
 - `node build.mjs` 构建成功，无 ESM import
 
-总计：**96 个测试全部通过**。
+总计：**101 个测试全部通过**。
 
 未发现 `product-import` 残留代码。所有修改在分支 `arena/dc76fe76-douban-books-movies-music-expo` 上进行。
 
-**GitHub Actions CI 已在第 eleven 轮最新提交 `92431eb` 上真实通过**（Run #15，https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48533592234）。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞（Prototype Pollution + ReDoS），上游无可用修复，该包仅用于开发测试环境，不随 Userscript 发布，已在报告第 8 节如实记录。
+**GitHub Actions CI 已在第十二轮最新提交 `c32b94d` 上真实通过**（Run #21，https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48536532149）。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞（Prototype Pollution + ReDoS），上游无可用修复，该包仅用于开发测试环境，不随 Userscript 发布，已在报告第 8 节如实记录。
