@@ -206,8 +206,20 @@ var doubanExporter = (() => {
     if (arr.length === 0) return "[]";
     return "[" + arr.map((item) => yamlSerializeString(String(item))).join(", ") + "]";
   }
+  var PARSE_STATUS = {
+    OK: "ok",
+    EMPTY: "empty",
+    STRUCTURE_MISMATCH: "structure-mismatch",
+    BLOCKED: "blocked"
+  };
   function parseNoteItems(doc, mode) {
-    if (!doc) return [];
+    if (!doc) {
+      return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
+    }
+    const bodyText = normalizeText(doc.body?.textContent || "");
+    if (/登录|登录豆瓣|账号密码|captcha|验证码|403|429|异常|请先登录/.test(bodyText)) {
+      return { items: [], status: PARSE_STATUS.BLOCKED };
+    }
     const items = [];
     const seen = /* @__PURE__ */ new Set();
     const containers = qsa(
@@ -215,8 +227,9 @@ var doubanExporter = (() => {
       doc
     );
     if (containers.length === 0) {
-      return items;
+      return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
     }
+    let extractedAny = false;
     for (const node of containers) {
       let noteId = "";
       const containerId = node.getAttribute("id") || "";
@@ -290,7 +303,10 @@ var doubanExporter = (() => {
         fetchError: ""
       });
     }
-    return items;
+    if (items.length > 0) {
+      return { items, status: PARSE_STATUS.OK };
+    }
+    return { items, status: PARSE_STATUS.EMPTY };
   }
   function parseNoteDetail(doc, item) {
     if (!doc) throw new Error("\u65E5\u8BB0\u8BE6\u60C5\u9875\u6587\u6863\u4E3A\u7A7A");
@@ -3490,10 +3506,33 @@ var doubanExporter = (() => {
 \u72B6\u6001\uFF1A${mode}
 \u5F53\u524D start=${currentStart}`
       );
-      const pageItems = selectedMedia === "note" ? parseNoteItems(mode) : parseCurrentPageItems(
-        selectedMedia,
-        mode
-      );
+      let pageItems;
+      let noteParseStatus = null;
+      if (selectedMedia === "note") {
+        const result = parseNoteItems(document, mode);
+        pageItems = result.items;
+        noteParseStatus = result.status;
+      } else {
+        pageItems = parseCurrentPageItems(selectedMedia, mode);
+      }
+      if (noteParseStatus === PARSE_STATUS_BLOCKED) {
+        setOverlayStatus(
+          "\u9875\u9762\u88AB\u9632\u6B62\u3002\u53EF\u80FD\u9700\u8981\u767B\u5F55\u6216\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
+        );
+        alert(
+          "\u68C0\u6D4B\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\u9875\u9762\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\u8BF7\u7A0D\u540E\u624B\u52A8\u6062\u590D\u3002"
+        );
+        return;
+      }
+      if (noteParseStatus === PARSE_STATUS_STRUCTURE_MISMATCH) {
+        setOverlayStatus(
+          "\u672A\u8BC6\u522B\u5230\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9002\u914D\u5668\u5931\u6548\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
+        );
+        alert(
+          "\u672A\u8BC6\u522B\u5230\u5F53\u524D\u9875\u9762\u7684\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u53EF\u80FD\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9700\u8981\u767B\u5F55\u3002\u5DF2\u505C\u6B62\u5BFC\u51FA\uFF0C\u8BF7\u68C0\u67E5\u9875\u9762\u540E\u91CD\u8BD5\u3002"
+        );
+        return;
+      }
       if (!pageItems.length) {
         if (currentStart === 0) {
           setOverlayStatus(

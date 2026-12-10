@@ -39,7 +39,8 @@ jobs:
 
       - name: 构建产物一致性检查
         run: |
-          EXPECTED_IMPORTS="userscript-entry note-parser export-builder xlsx-builder export-pure"
+          # 验证入口文件导入所有生产模块（入口自身不导入自身）
+          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder export-pure"
           for mod in $EXPECTED_IMPORTS; do
             if ! grep -q "$mod" src/userscript-entry.js; then
               echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
@@ -48,17 +49,19 @@ jobs:
           done
           echo "验证通过：src/userscript-entry.js 导入所有生产模块"
 
-      - name: 书影音导出单元测试
-        run: node test_export.mjs
+          # 验证构建入口存在且可被 esbuild 打包
+          if [ ! -f src/userscript-entry.js ]; then
+            echo "错误：构建入口 src/userscript-entry.js 不存在"
+            exit 1
+          fi
+          echo "验证通过：构建入口存在"
 
-      - name: 模拟分页验收测试
-        run: node test_simulation.mjs
+          # 验证构建产物与源代码一致（构建产物不应含未打包的 ESM import）
+          if grep -qE '^import |^export ' script.js; then
+            echo "错误：构建产物包含未打包的 ESM import/export 语句"
+            exit 1
+          fi
+          echo "验证通过：构建产物不包含未打包的 ESM 语句"
 
-      - name: 日记导出自动化测试
-        run: node test_notes.mjs
-
-      - name: XLSX 真实解析测试
-        run: node test_xlsx.mjs
-
-      - name: 集成测试（直接导入生产代码）
-        run: node test_integration.mjs
+      - name: 运行完整测试套件
+        run: npm test

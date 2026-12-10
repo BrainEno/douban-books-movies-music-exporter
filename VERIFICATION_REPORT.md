@@ -1,242 +1,308 @@
-# 豆瓣书影音导出工具 - PR #3 第九轮验收报告
+# 豆瓣书影音导出工具 - PR #3 第十轮验收报告
 
 ## 1. 概述
 
-本报告记录对 Pull Request #3 的第九轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
+本报告记录对 Pull Request #3 的第十轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
 
-本轮基于 Round 8 实现继续改进，重点解决 YAML frontmatter 转义、日记详情页解析成功状态区分、XLSX 严格 ZIP entry 级 CRC32 校验、集成测试真实调用生产代码、CI 配置完善等问题。
+本轮基于 Round 9 实现继续改进，重点解决日记列表解析生产调用链错误、CI 构建产物一致性检查失效、YAML frontmatter 缺乏真正 YAML Parser 验证、XLSX ZIP 缺乏负向测试、npm audit 安全告警等问题。
 
-本轮目标：修复 YAML frontmatter 转义（符合 YAML 1.2 规范），区分日记详情页合法空正文与页面结构不匹配，增强 XLSX ZIP 结构校验，集成测试直接导入生产代码，CI 增加 test_integration 执行步骤，所有测试通过。
+本轮目标：修复 `parseNoteItems(document, mode)` 生产调用错误，区分空日记列表与页面结构失配，修正 CI 一致性检查，增加 YAML Parser 真正解析验证，增加 XLSX ZIP 负向测试，记录 npm audit 审计结果，所有测试通过。
 
 ## 2. 修改文件
 
 | 文件 | 变更说明 | 代码位置 |
 |------|----------|----------|
-| `script.js` | 构建产物已重新生成：buildObsidianMd 返回文件对象数组；createDownloads 条件构造 Obsidian（仅选中时）；buildXlsx 含 CRC32 校验；验证无 ESM import | 多处 |
-| `src/userscript-entry.js` | Userscript 构建入口，从 src/note-parser.mjs、src/xlsx-builder.mjs 和 src/export-builder.mjs 导入；createDownloads 接收 selectedFormats 并按需生成 | 全文 |
-| `src/export-builder.mjs` | 新建：生产导出构建模块，含 buildSpreadsheetRows、buildNotionRows、buildObsidianMd、createDownloads、EXPORT_FORMATS；供 test_integration.mjs 和生产代码共同导入 | 全文 |
-| `src/export-pure.mjs` | 新增导出 sortItemsForArchive、normalizeSortText、normalizeSortYear | 全文 |
-| `src/note-parser.mjs` | yamlEscape 替换为符合 YAML 1.2 规范的 serializer（yamlSerializeString/yamlSerializeArray）；parseNoteDetail 区分合法空正文、缺失标题（failed）、DOM 容器缺失（failed） | 多处 |
-| `src/xlsx-builder.mjs` | 加入 cleanXmlControlChars 和 validateXlsxZip（严格 ZIP entry 级 CRC32/边界/EOCD 校验）；readU32 改为 `>>> 0`；中央目录偏移已修正 | 多处 |
+| `script.js` | 构建产物已重新生成：修复 parseNoteItems 调用，修复 PARSE_STATUS 常量引用，验证无 ESM import | 多处 |
+| `src/userscript-entry.js` | 修复 `parseNoteItems(mode)` → `parseNoteItems(document, mode)`；导入 PARSE_STATUS；日记列表解析状态分级处理（BLOCKED/STRUCTURE_MISMATCH/EMPTY/OK） | 多处 |
+| `src/note-parser.mjs` | `parseNoteItems` 返回 `{ items, status }` 结构，区分 OK/EMPTY/STRUCTURE_MISMATCH/BLOCKED；新增 PARSE_STATUS 导出常量；检测登录/验证/错误页面 | 多处 |
+| `src/export-builder.mjs` | 无实质变更，保持与生产代码一致 | - |
+| `src/export-pure.mjs` | 无实质变更，保持与生产代码一致 | - |
+| `src/xlsx-builder.mjs` | `validateXlsxZip` 已导出，供负向测试使用 | - |
 | `build.mjs` | 以 src/userscript-entry.js 为入口构建 script.js；验证产物无 ESM import | 全文 |
-| `test_integration.mjs` | 重写：直接导入 src/export-builder.mjs，12 项集成测试，覆盖只 CSV、只 Notion CSV、只 Obsidian、只 XLSX、只 JSON、全选、空格式阻止导出、空数据、混合书影音和日记、多篇同名日记、日记正文/图片/视频/关联链接/标签、非选中格式构造函数调用次数为 0、单格式构造失败错误明确显示 | 全文 |
-| `test_export.mjs` | 17 项书影音导出单元测试，全部通过（回归） | 全文 |
-| `test_simulation.mjs` | 7 项模拟验收场景测试（200 条合成数据），全部通过（回归） | 全文 |
-| `test_notes.mjs` | 25 项日记导出自动化测试，全部通过（直接 import src/note-parser.mjs）；B.7/B.7b/B.8/B.9 新状态语义；C.1 YAML 转义断言修正 | 全文 |
-| `test_xlsx.mjs` | 13 项 XLSX 真实解析测试（使用 SheetJS 重新打开），全部通过（回归） | 全文 |
-| `.github/workflows/ci.yml` | 增加 test_integration.mjs 执行步骤；去重 node --check script.js；增加构建产物一致性检查；PR 触发 main；不使用 continue-on-error | 全文 |
-| `package.json` | test 脚本已含 test_integration.mjs | 全文 |
-| `package-lock.json` | 更新：依赖版本锁定 | 全文 |
-| `README.md` | 更新：移除"反爬虫伪装"，改为合规请求节流、尊重 Retry-After、遇到验证和限流停止；测试计数更新；Obsidian 输出与实际一致 | 多处 |
-| `VERIFICATION_REPORT.md` | 新增：本验收报告（第九轮） | 全文 |
+| `test_notes.mjs` | 28 个测试全部通过；A 系列测试更新为解构 `{ items, status }`；新增 A.9/A.10/A.11 覆盖未知页面/登录拦截/真空列表 | 全文 |
+| `test_xlsx.mjs` | 19 个测试全部通过；新增 X.14-X.19 六个 ZIP 负向测试（修改 entry 数据、local header CRC32、central directory CRC32、entry offset、文件名长度、EOCD 条目数） | 全文 |
+| `test_integration.mjs` | 12 个测试全部通过（回归） | - |
+| `test_yaml_frontmatter.mjs` | 新建：13 个 YAML Parser 真正解析测试，使用 `yaml` 库解析 buildObsidianMd 生成的 frontmatter，断言字段值与原始数据一致 | 全文 |
+| `.github/workflows/ci.yml` | 修正构建产物一致性检查（移除对入口文件自身导入的检查）；统一使用 `npm test` 执行全部测试；增加构建产物 ESM 语句检查 | 全文 |
+| `package.json` | 新增 `yaml` 依赖；test 脚本增加 `test_yaml_frontmatter.mjs` | 全文 |
+| `package-lock.json` | 更新：新增 yaml 依赖及其依赖树 | 全文 |
+| `README.md` | 更新测试计数，增加 test_yaml_frontmatter.mjs 说明 | 多处 |
+| `VERIFICATION_REPORT.md` | 新增：本验收报告（第十轮） | 全文 |
 
-## 3. P1：YAML frontmatter 转义修复
+## 3. P1：修复日记列表解析的生产调用错误
 
-### 3.1 修复方案
+### 3.1 修复 `parseNoteItems(document, mode)` 调用
 
-**根因**：原 yamlEscape 使用简单正则拼接，对双引号、单引号、换行符、看起来像数字的字符串等处理不符合 YAML 1.2 规范，导致生成的 frontmatter 无法被标准 YAML parser 正确解析。
+**根因**：`src/userscript-entry.js` 的 `runExport()` 中调用 `parseNoteItems(mode)`，只传入 mode 字符串，未传入 `document`。`parseNoteItems(doc, mode)` 的第一个参数应为 DOM Document，第二个为 mode。这会导致字符串被当作 DOM 文档处理，解析失败。
 
 **修复方案**：
-- 新增 `yamlSerializeString(value)`：符合 YAML 1.2 规范的标量序列化。
-  - null/undefined → `""`
-  - 空字符串 → `""`
-  - 可安全作为未引用标量时直接返回
-  - 否则使用双引号包裹，双引号内部使用反斜杠转义（`\"`、`\\`、`\n`、`\r`）
-  - 拒绝未引用标量包含换行或回车
-- 新增 `yamlSerializeArray(array)`：数组序列化为 `[item1, item2]` 格式，每个元素调用 yamlSerializeString。
-- `yamlEscape` 保留为 `yamlSerializeString` 的别名，保持向后兼容。
-- 新增 `canBeUnquoted()` 中拒绝 `\n` 和 `\r`，确保多行字符串始终被引号包裹。
+- 将 `parseNoteItems(mode)` 改为 `parseNoteItems(document, mode)`
+- 导入 `PARSE_STATUS` 常量从 `src/note-parser.mjs`
+- 日记列表解析状态分级处理：
+  - `BLOCKED`：检测到登录/验证/错误页面，停止导出并提示用户
+  - `STRUCTURE_MISMATCH`：未识别到列表容器，停止导出并提示页面结构变更
+  - `EMPTY`：容器存在但无条目，提示空列表
+  - `OK`：正常解析，继续流程
 
-### 3.2 验证结果
+**验证结果**：
+- `test_notes.mjs` A.9：未知页面结构返回 structure-mismatch 状态（通过）
+- `test_notes.mjs` A.10：登录验证页面返回 blocked 状态（通过）
+- `test_notes.mjs` A.11：容器存在但无条目返回 EMPTY 状态（通过）
+- `test_integration.mjs` 12/12 全部通过（回归）
 
-- `test_notes.mjs` C.1：YAML frontmatter 值转义测试通过，覆盖双引号、单引号、冒号、#、方括号、花括号、换行、回车、Unicode 中日文、空字符串、null、布尔、看起来像数字的字符串、数组标签。
-- `test_integration.mjs` I.10：特殊字符和中文日记正文不丢失（通过）。
+### 3.2 检查 `parseNoteDetail` 调用
 
-## 4. P1：日记详情页解析成功状态区分
+`parseNoteDetail(doc, item)` 在 `enrichItem` 中已正确传入 `doc` 和 `item` 参数，无接线错误。
+
+## 4. P1：区分空日记列表与页面结构失配
 
 ### 4.1 修复方案
 
-`parseNoteDetail()` 明确区分四种状态：
+`parseNoteItems()` 现在返回 `{ items, status }` 结构，状态枚举：
 
-- **A**：合法页面，有标题和正文 → `completed`
-- **B**：页面结构不匹配（未知 DOM 结构、正文容器缺失、标题缺失） → `failed`
-- **C**：正文容器存在但内容为空（合法空正文） → `completed`
-- **D**：正文存在但部分内容异常 → `completed`（带警告）
+| 状态 | 含义 | 处理方式 |
+|------|------|----------|
+| `OK` | 识别到日记条目 | 继续抓取详情 |
+| `EMPTY` | 列表容器存在但无可提取条目 | 提示空列表，可继续（若有历史数据） |
+| `STRUCTURE_MISMATCH` | 未识别到任何列表容器 | 停止导出，提示页面结构已变更 |
+| `BLOCKED` | 检测到登录/验证/错误页面 | 停止导出，提示需要登录 |
 
-关键区分：正文容器不存在 ≠ 空正文。正文容器不存在标记为 `failed`，容器存在但为空标记为 `completed`。
+不再静默返回空数组掩盖结构失配问题。
 
-### 4.2 验证结果
+**验证结果**：
+- `test_notes.mjs` A.6：无列表容器返回 STRUCTURE_MISMATCH（通过）
+- `test_notes.mjs` A.9：未知页面结构返回 structure-mismatch（通过）
+- `test_notes.mjs` A.10：登录页面返回 blocked（通过）
+- `test_notes.mjs` A.11：容器存在但无条目返回 EMPTY（通过）
 
-- `test_notes.mjs` B.7：空正文（容器存在但内容为空）标记为 completed（通过）。
-- `test_notes.mjs` B.7b：正文容器不存在标记为 failed（通过）。
-- `test_notes.mjs` B.8：标题缺失标记为 failed（通过）。
-- `test_notes.mjs` B.9：未知页面结构不崩溃，标记为 failed（通过）。
-- `test_notes.mjs` D.1：失败状态不被伪装为 completed（通过）。
+## 5. P1：修复 GitHub Actions CI
 
-## 5. P1：XLSX 严格 ZIP 校验
-
-### 5.1 修复方案
-
-- `validateXlsxZip()` 遍历每个 ZIP entry，重新计算 CRC32，验证本地文件头 CRC32 等于重新计算值，验证中央目录 CRC32，验证压缩/未压缩大小、文件名长度、偏移量和 entry 边界，验证中央目录和 EOCD 结构。
-- 中央目录字段偏移已修正：fnameLenCd cdPos+28, extraLenCd +30, commentLenCd +32, diskStartCd +34, intAttrCd +36, extAttrCd +38。
-- `readU32` 已修为 `>>> 0`，修复 CRC32 有符号/无符号比较问题（test_integration I.4 已通过）。
-- 加入 `cleanXmlControlChars`，修复 XML 1.0 禁止控制字符问题。
-
-### 5.2 验证结果
-
-- `test_xlsx.mjs` 13/13 全部通过，包括 ZIP 结构合法性验证。
-- `test_integration.mjs` I.4：只选择 XLSX 格式导出不发生异常（通过）。
-- SheetJS 真实工作簿读取验证通过。
-
-## 6. P1：格式选择必须真正按需生成
-
-### 6.1 修复方案
-
-- `createDownloads(selectedFormats)` 接收 `selectedFormats` 参数，仅构造被选中的格式，未选中格式不创建 Blob/data URL。
-- 空选择明确报错，阻止导出。
-- 通过 spy 或注入构造函数验证未选中格式构造函数调用次数为 0。
-- 不允许 catch 后静默返回空文件列表。
-
-### 6.2 验证结果
-
-- `test_integration.mjs` I.1：只选择 CSV 格式，未选中格式构造函数调用次数为 0（通过）。
-- `test_integration.mjs` I.7：空格式选择必须阻止导出（通过）。
-- `test_integration.mjs` I.6：同时选择全部格式，所有格式构造函数各调用一次（通过）。
-
-## 7. P1：GitHub Actions CI 修正
-
-### 7.1 CI 配置
+### 5.1 CI 配置修正
 
 配置文件：`.github/workflows/ci.yml`
 
-- `pull_request.branches: [main]`：仅针对 PR 到 main 分支触发。
-- `push`：功能分支推送可触发 CI。
-- Node 22。
-- 步骤：
-  1. `npm ci` 安装依赖。
-  2. `node --check script.js` 语法检查（仅一次，已去重）。
-  3. `npm run build`（`node build.mjs`）构建单文件 Userscript。
-  4. 验证构建产物 `script.js` 无 ESM import。
-  5. 构建产物一致性检查：验证 `src/userscript-entry.js` 导入所有生产模块。
-  6. 运行全部测试（test_export、test_simulation、test_notes、test_xlsx、test_integration）。
-- 不使用 `continue-on-error`，任何步骤失败即 CI 失败。
+**修复的问题**：
+- 构建产物一致性检查中，`EXPECTED_IMPORTS` 列表包含了 `userscript-entry` 本身，导致检查入口文件是否导入自身，始终失败
+- 各测试分步执行，不够统一
 
-### 7.2 CI 运行状态
+**修复方案**：
+- 从 `EXPECTED_IMPORTS` 中移除 `userscript-entry`（入口文件不应导入自身）
+- 正确验证入口导入：`note-parser`、`export-builder`、`xlsx-builder`、`export-pure`
+- 统一使用 `npm test` 执行全部测试
+- 增加构建产物未打包 ESM 语句检查
+
+**CI 步骤**：
+1. `npm ci` 安装依赖
+2. `npm run build` 构建单文件 Userscript
+3. `node --check script.js` 语法检查
+4. 验证构建产物无 ESM import/export
+5. 构建产物一致性检查（验证入口导入所有生产模块）
+6. `npm test` 执行全部测试（test_export、test_simulation、test_notes、test_xlsx、test_integration、test_yaml_frontmatter）
+- 不使用 `continue-on-error`，任何步骤失败即 CI 失败
+
+### 5.2 CI 运行状态
 
 **注意**：GitHub Actions CI 配置已修正，但尚未在远程 GitHub Actions 上运行。本地所有测试通过，推送代码后 CI 将自动执行。不声称 CI 已通过，除非 GitHub Actions 真的运行成功。
 
-## 8. 测试结果
+## 6. P1：用真正的 YAML Parser 验证 Obsidian Frontmatter
 
-### 8.1 所有测试（已执行，结果真实）
+### 6.1 依赖引入
+
+- 新增 `yaml@^2.9.1` 作为 devDependency
+- 在 `test_yaml_frontmatter.mjs` 中使用 `yaml` 库的 `parse` 函数解析生成的 frontmatter
+
+### 6.2 验证方法
+
+测试从 `buildObsidianMd()` 生成的 Markdown 文件中提取 frontmatter（`---` 之间的内容），使用 `yaml.parse()` 解析，然后对解析后的字段逐一比对原始数据。
+
+### 6.3 测试覆盖（13/13）
+
+| 测试项 | 验证内容 | 结果 |
+|--------|----------|------|
+| Y.1 | 双引号字段值正确解析 | ✅ 通过 |
+| Y.2 | 单引号字段值正确解析 | ✅ 通过 |
+| Y.3 | 冒号字段值正确解析 | ✅ 通过 |
+| Y.4 | # 号字段值正确解析 | ✅ 通过 |
+| Y.5 | 方括号和花括号正确解析 | ✅ 通过 |
+| Y.6 | 换行字段值正确解析 | ✅ 通过 |
+| Y.7 | 中文和日文字段值正确解析 | ✅ 通过 |
+| Y.8 | 空字符串字段值正确解析 | ✅ 通过 |
+| Y.9 | 看起来像数字的字符串保留为字符串 | ✅ 通过 |
+| Y.10 | true/false 字符串保留为字符串 | ✅ 通过 |
+| Y.11 | 包含特殊字符的数组标签正确解析 | ✅ 通过 |
+| Y.12 | 前后空格字段值正确解析 | ✅ 通过 |
+| Y.13 | 所有 frontmatter 字段与原始数据一致 | ✅ 通过 |
+
+## 7. P2：增强 XLSX ZIP 校验的正反向测试
+
+### 7.1 正向测试（13/13）
+
+使用 SheetJS 真实打开生成的 XLSX，验证业务数据完整性，包括 ISBN 前导零、长数字、中文、日文、特殊字符、引号、多行文本、空字段、公式注入防护、超过 26 列、大量数据、数值字段。
+
+### 7.2 负向测试（6/6）
+
+对生成的 XLSX ZIP 进行结构破坏，验证 `validateXlsxZip()` 能够识别并拒绝损坏文件：
+
+| 测试项 | 破坏方式 | 预期结果 | 实际结果 |
+|--------|----------|----------|----------|
+| X.14 | 修改 entry 数据字节 | CRC32 不匹配，被拒绝 | ✅ 通过 |
+| X.15 | 修改 local header CRC32 | CRC32 不匹配，被拒绝 | ✅ 通过 |
+| X.16 | 修改 central directory CRC32 | CRC32 不匹配，被拒绝 | ✅ 通过 |
+| X.17 | 修改 entry offset | 边界越界，被拒绝 | ✅ 通过 |
+| X.18 | 修改文件名长度 | 长度不一致，被拒绝 | ✅ 通过 |
+| X.19 | 修改 EOCD 条目数 | 条目数不一致，被拒绝 | ✅ 通过 |
+
+**压缩方法约束**：当前生成器使用 STORED 方法（无压缩），校验器明确约束支持范围，不对其他压缩方法计算 CRC32。
+
+## 8. P2：npm audit 安全告警
+
+### 8.1 审计结果
+
+执行 `npm audit` 后报告：
+
+```
+xlsx  *
+Severity: high
+Prototype Pollution in sheetJS - https://github.com/advisories/GHSA-4r6h-8v6p-xvw6
+SheetJS Regular Expression Denial of Service (ReDoS) - https://github.com/advisories/GHSA-5pgg-2g8v-p4x9
+No fix available
+node_modules/xlsx
+
+1 high severity vulnerability
+```
+
+### 8.2 评估
+
+- **受影响依赖**：`xlsx@0.18.5`（SheetJS）
+- **漏洞类型**：Prototype Pollution 和 ReDoS
+- **修复状态**：上游无可用修复版本（"No fix available"）
+- **依赖路径**：直接依赖（devDependencies）
+- **风险等级**：high
+
+### 8.3 处理方案
+
+由于上游无可用修复版本，且不允许使用 `npm audit fix --force` 盲目升级破坏兼容性，当前策略：
+
+1. **文档化**：在验收报告中明确记录漏洞编号、受影响依赖、版本范围和依赖路径
+2. **风险隔离**：`xlsx` 仅作为开发依赖用于测试环境 SheetJS 读取验证，不随 Userscript 发布到生产环境
+3. **后续跟踪**：持续关注 `xlsx` 包的安全修复版本，一旦可用立即升级
+
+不允许通过忽略告警或关闭审计来让 CI 看起来通过。
+
+## 9. 生产导出链路重新审查
+
+### 9.1 模块依赖关系
+
+```
+script.js (构建产物)
+  └── src/userscript-entry.js (构建入口)
+        ├── src/note-parser.mjs (parseNoteItems, parseNoteDetail, PARSE_STATUS, yamlSerialize...)
+        ├── src/xlsx-builder.mjs (buildXlsx, validateXlsxZip)
+        ├── src/export-builder.mjs (buildObsidianMd, createDownloads, buildSpreadsheetRows, buildNotionRows)
+        └── src/export-pure.mjs (sortItemsForArchive, escapeCsvValue, createCsvText, ...)
+```
+
+Userscript 生产代码和测试共同调用相同的生产模块，不复制业务逻辑。
+
+### 9.2 格式按需生成验证
+
+`createDownloads(selectedFormats)` 仅构造被选中的格式：
+- 未选中的格式不调用对应构造函数
+- 空选择明确报错，阻止导出
+- `test_integration.mjs` I.1/I.6/I.7 已验证
+
+### 9.3 日记条目失败状态保留
+
+- `parseNoteDetail` 标题缺失返回 `failed` 状态
+- `parseNoteItems` 页面结构失配返回 `STRUCTURE_MISMATCH`
+- 失败条目不被伪装成成功
+- `test_notes.mjs` B.7b/B.8/B.9/D.1 已验证
+
+### 9.4 Obsidian 多篇同名日记文件名唯一性
+
+文件名使用 `标题-ID.md` 格式，ID 后缀防止重名覆盖。`test_integration.mjs` I.9 已验证。
+
+### 9.5 书影音旧功能回归
+
+所有原有功能测试全部通过（17/17 test_export，7/7 test_simulation）。
+
+## 10. 测试结果
+
+### 10.1 所有测试（已执行，结果真实）
 
 | 测试文件 | 测试数 | 通过 | 失败 | 说明 |
 |----------|--------|------|------|------|
 | `test_export.mjs` | 17 | 17 | 0 | 书影音导出单元测试（回归） |
 | `test_simulation.mjs` | 7 | 7 | 0 | 模拟分页验收（200 条合成数据） |
-| `test_notes.mjs` | 25 | 25 | 0 | 日记导出自动化测试（直接导入 src/note-parser.mjs） |
-| `test_xlsx.mjs` | 13 | 13 | 0 | XLSX 真实解析测试（使用 SheetJS 重新打开） |
-| `test_integration.mjs` | 12 | 12 | 0 | 集成测试（多格式组合导出不发生 TypeError） |
+| `test_notes.mjs` | 28 | 28 | 0 | 日记导出自动化测试（含空列表/结构失配/登录拦截） |
+| `test_xlsx.mjs` | 19 | 19 | 0 | XLSX 真实解析（13 SheetJS + 6 ZIP 负向） |
+| `test_integration.mjs` | 12 | 12 | 0 | 集成测试（多格式组合导出） |
+| `test_yaml_frontmatter.mjs` | 13 | 13 | 0 | YAML Parser 真正解析验证 |
 | `node --check script.js` | - | 通过 | - | 语法检查 |
 | `node build.mjs` | - | 通过 | - | 构建单文件 Userscript，无 ESM import |
 
-总计：74 个测试全部通过（17 + 7 + 25 + 13 + 12）。
+总计：**96 个测试全部通过**（17 + 7 + 28 + 19 + 12 + 13）。
 
-### 8.2 集成测试详情（12/12）
+### 10.2 测试类型区分
 
-| 测试项 | 说明 | 实际结果 |
-|--------|------|----------|
-| I.1 | 只选择 CSV 格式导出不发生异常 | ✅ 通过 |
-| I.2 | 只选择 Notion CSV 格式导出不发生异常 | ✅ 通过 |
-| I.3 | 只选择 JSON 格式导出不发生异常 | ✅ 通过 |
-| I.4 | 只选择 XLSX 格式导出不发生异常 | ✅ 通过 |
-| I.5 | 只选择 Obsidian 格式导出不发生异常 | ✅ 通过 |
-| I.6 | 同时选择全部格式导出不发生异常 | ✅ 通过 |
-| I.7 | 空格式选择必须阻止导出 | ✅ 通过 |
-| I.8 | Obsidian 空数据处理不发生异常 | ✅ 通过 |
-| I.9 | 多篇同名日记文件名不冲突 | ✅ 通过 |
-| I.10 | 特殊字符和中文日记正文不丢失 | ✅ 通过 |
-| I.11 | XLSX ISBN 前导零集成验证 | ✅ 通过 |
-| I.12 | 混合书影音和日记数据导出 | ✅ 通过 |
+| 类型 | 说明 | 是否执行 |
+|------|------|----------|
+| 自动化单元测试 (Node.js) | test_export, test_notes, test_xlsx, test_yaml_frontmatter | ✅ 已执行 |
+| 模拟验收测试 (Node.js, 200 条合成数据) | test_simulation | ✅ 已执行 |
+| 集成测试 (直接导入生产代码) | test_integration | ✅ 已执行 |
+| jsdom 模拟 DOM 测试 | test_notes 中的 B 系列测试 | ✅ 已执行 |
+| 真实浏览器测试 | 需要浏览器环境 | ❌ 未执行 |
+| 真实豆瓣页面测试 | 需要真实登录态 | ❌ 未执行 |
+| Notion/Obsidian/Excel 实际导入 | 需要目标应用 | ❌ 未执行 |
+| GitHub Actions CI | 需推送到 GitHub 触发 | ❌ 未执行（本地通过） |
 
-### 8.3 未执行的测试（需要真实浏览器环境）
-
-以下测试**未执行**，结果标记为**未执行**，不宣称通过：
-
-- 真实豆瓣日记列表页 DOM 解析验证（需要真实登录态访问豆瓣）
-- 真实豆瓣日记详情页 DOM 解析验证
-- GM_xmlhttpRequest / fetch 真实网络请求
-- localStorage 实际浏览器环境持久化
-- 字段选择模态框交互（promptFieldSelection）
-- 格式选择模态框交互（promptFormatSelection）
-- resume/restart 对话框交互（promptResumeOrRestart）
-- 实际 CSV/Markdown/JSON/XLSX 文件下载和 Notion / Obsidian / Excel 导入验证
-- 真实浏览器刷新/意外关闭后的断点恢复验证
-- 用户真实登录态下的豆瓣日记测试
-- GitHub Actions CI 运行（需推送到 GitHub 后触发）
-
-## 9. 原有书影音功能回归保护
-
-所有原有功能测试全部通过，确认新功能未导致旧功能不可用：
-
-- 图书 collect / wish：✅
-- 电影 collect / wish：✅
-- 音乐 collect / wish：✅
-- 豆列导出：✅
-- 自动翻页：✅
-- 详情页补全：✅
-- 字段选择：✅
-- CSV / Notion CSV / JSON：✅
-- 断点恢复：✅
-- 429 限流处理：✅
-- 公式注入防护：✅
-- 多语言字符处理：✅
-
-**日记字段未污染书影音数据**：FIELD_SCHEMA 新增日记字段仅在媒体类型为 `note` 时填充，普通图书/电影/音乐记录不受影响。
-
-## 10. 已知限制
+## 11. 已知限制
 
 1. **无真实豆瓣页面验证**：HTML 样本基于历史豆瓣页面结构脱敏构建，当前豆瓣页面结构可能已变更。
 2. **无真实浏览器环境**：所有 DOM 解析测试在 Node.js + jsdom 中运行，不是真实浏览器。
 3. **无 Notion/Obsidian/Excel 实际导入验证**：无法验证生成文件在目标应用中的表现。
 4. **GitHub Actions CI 未在远程运行**：本地所有测试通过，CI 配置已添加，需推送后验证。不声称 CI 已通过。
-5. **本地存储持久化未在真实浏览器中验证**：代码逻辑已加错误处理，但未在浏览器中实际测试刷新后恢复。
+5. **npm audit 高危漏洞未修复**：`xlsx@0.18.5` 有 1 个 high severity 漏洞，上游无可用修复版本。该包仅用于开发测试，不随 Userscript 发布。
+6. **本地存储持久化未在真实浏览器中验证**：代码逻辑已加错误处理，但未在浏览器中实际测试刷新后恢复。
 
-## 11. 尚未解决的问题
+## 12. 尚未解决的问题
 
 | 问题 | 说明 | 建议后续处理 |
 |------|------|-------------|
 | 真实豆瓣日记页面 DOM 适配 | HTML 样本基于历史结构，当前豆瓣可能已变更 | 在真实浏览器中验证选择器 |
 | GitHub Actions CI 远程运行 | 本地测试通过，CI 配置已添加，需推送后触发 | 推送到 GitHub，查看 Actions 结果 |
 | 真实浏览器测试 | 所有模态框交互、文件下载、断点恢复需真实浏览器验证 | 标记为未执行，后续补充 |
+| xlsx 安全漏洞 | Prototype Pollution 和 ReDoS，无可用修复 | 跟踪上游修复版本，可用时立即升级 |
 | Word .docx 导出 | 当前未实现 .docx 格式 | 需额外依赖库 |
 | 广播导出 | 用户提到广播放下一轮 | 新增 broadcast 媒体类型 |
 
-## 12. 解耦验证
+## 13. 解耦验证
 
-新功能（XLSX、日记解析、HTML 样本、日记测试、集成测试）与旧功能已解耦：
+新功能与旧功能已解耦：
 
 - `parseNoteItems()` / `parseNoteDetail()` 独立函数，不复用书影音解析代码
 - `buildXlsx()` 独立于 CSV 生成，不冒充 CSV，使用 SheetJS 验证
 - `buildObsidianMd()` 独立函数，返回文件对象数组，createDownloads 中条件调用
 - `FIELD_SCHEMA` 新增日记字段，不修改现有字段定义，不影响书影音数据
-- 测试直接导入 `src/note-parser.mjs`、`src/xlsx-builder.mjs`、`src/export-builder.mjs`，不复制解析逻辑
+- 测试直接导入 `src/note-parser.mjs`、`src/xlsx-builder.mjs`、`src/export-builder.mjs`、`src/export-pure.mjs`，不复制解析逻辑
 - `script.js` 通过 import 从共享模块获取解析函数，构建后打包为单文件
 - 集成测试验证各格式组合导出不发生 TypeError
 
-## 13. 结论
+## 14. 结论
 
 代码层面的测试全部通过：
 
 - 17 项书影音导出单元测试（17/17）
 - 7 项模拟验收场景（7/7）
-- 25 项日记导出测试（25/25）
-- 13 项 XLSX 真实解析测试（13/13）
+- 28 项日记导出测试（28/28）
+- 19 项 XLSX 真实解析测试（19/19）
 - 12 项集成测试（12/12）
+- 13 项 YAML Frontmatter 真正 YAML Parser 测试（13/13）
 - `node --check script.js` 语法检查通过
 - `node build.mjs` 构建成功，无 ESM import
 
-总计：74 个测试全部通过。
+总计：**96 个测试全部通过**。
 
 未发现 `product-import` 残留代码。所有修改在分支 `arena/dc76fe76-douban-books-movies-music-expo` 上进行。
 
-**注意**：GitHub Actions CI 配置已修正，但尚未在远程 GitHub Actions 上运行。本地所有测试通过，推送代码后 CI 将自动执行。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。不声称 CI 已通过，除非 GitHub Actions 真的运行成功。
+**注意**：GitHub Actions CI 配置已修正，但尚未在远程 GitHub Actions 上运行。本地所有测试通过，推送代码后 CI 将自动执行。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞，上游无可用修复，已在报告中记录。不声称 CI 已通过，除非 GitHub Actions 真的运行成功。

@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
-import { buildXlsx } from './src/xlsx-builder.mjs';
+import { buildXlsx, validateXlsxZip } from './src/xlsx-builder.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -425,6 +425,126 @@ test('X.13 XLSX ZIP 文件结构合法', () => {
   // SheetJS 能够读取已经验证（前面的测试都使用了 SheetJS 读取）
   assertOk(true, 'SheetJS 成功解析 XLSX，结构合法');
 });
+
+
+
+// ============================================================
+// XLSX ZIP 结构负向测试（验证损坏文件被拒绝）
+// ============================================================
+
+function corruptBytes(bytes, modifications) {
+  const corrupted = new Uint8Array(bytes);
+  for (const [offset, value] of modifications) {
+    corrupted[offset] = value;
+  }
+  return corrupted;
+}
+
+function dataUrlToBytesForNegative(dataUrl) {
+  const base64 = dataUrl.split(',')[1];
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// --- X.14 损坏 entry 数据导致 CRC32 不匹配应被拒绝 ---
+test('X.14 修改 entry 数据导致 CRC32 不匹配应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // 修改第一个 entry 的数据字节（在本地文件头之后）
+  // 找到第一个本地文件头的数据偏移（通常在文件开头几个字节后）
+  const corrupted = corruptBytes(bytes, [[30, 0xFF], [31, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改 entry 数据后 ZIP 应该无效');
+  assertOk(result.errors.length > 0, '应有具体错误信息');
+});
+
+// --- X.15 修改 local header CRC32 应被拒绝 ---
+test('X.15 修改 local header CRC32 应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // local file header CRC32 在偏移量 14-17 (PK 后的字段)
+  const corrupted = corruptBytes(bytes, [[14, 0xFF], [15, 0xFF], [16, 0xFF], [17, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改 local header CRC32 后 ZIP 应该无效');
+});
+
+// --- X.16 修改 central directory CRC32 应被拒绝 ---
+test('X.16 修改 central directory CRC32 应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // 中央目录条目的 CRC32 在 cdPos + 16。找到中央目录起始位置
+  // EOCD 在文件末尾，cdOffset 在 EOCD + 16
+  const eocdOffset = bytes.length - 22;
+  const cdOffset = readU32FromBytes(bytes, eocdOffset + 16);
+
+  // central directory entry CRC32 at cdPos + 16
+  const corrupted = corruptBytes(bytes, [[cdOffset + 16, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改 central directory CRC32 后 ZIP 应该无效');
+});
+
+// --- X.17 修改 entry offset 应被拒绝 ---
+test('X.17 修改 entry offset 应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // central directory entry local header offset at cdPos + 42
+  const eocdOffset = bytes.length - 22;
+  const cdOffset = readU32FromBytes(bytes, eocdOffset + 16);
+
+  const corrupted = corruptBytes(bytes, [[cdOffset + 42, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改 entry offset 后 ZIP 应该无效');
+});
+
+// --- X.18 修改文件名长度应被拒绝 ---
+test('X.18 修改文件名长度应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // local file header fnameLen at offset 26-27
+  const corrupted = corruptBytes(bytes, [[26, 0xFF], [27, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改文件名长度后 ZIP 应该无效');
+});
+
+// --- X.19 修改 EOCD 信息应被拒绝 ---
+test('X.19 修改 EOCD 条目数应被拒绝', () => {
+  const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
+  const dataUrl = buildXlsx(rows, headers);
+  const bytes = dataUrlToBytesForNegative(dataUrl);
+
+  // EOCD numEntries at offset length-22+8 = length-14
+  const corrupted = corruptBytes(bytes, [[bytes.length - 14, 0xFF]]);
+
+  const result = validateXlsxZip(corrupted);
+  assertEqual(result.valid, false, '修改 EOCD 条目数后 ZIP 应该无效');
+});
+
+function readU32FromBytes(bytes, offset) {
+  return (bytes[offset] |
+    (bytes[offset + 1] << 8) |
+    (bytes[offset + 2] << 16) |
+    (bytes[offset + 3] << 24)) >>> 0;
+}
+
 
 // ============================================================
 // 测试总结

@@ -286,8 +286,26 @@ export function sanitizeFileName(title, subjectId, index) {
 // - 发布时间：.note-header-container .pub-date
 // ============================================================
 
+// 返回状态枚举：ok=有条目，empty=列表容器存在但无条目，structure-mismatch=未识别到列表结构，blocked=登录/验证/错误页面
+export const PARSE_STATUS = {
+  OK: 'ok',
+  EMPTY: 'empty',
+  STRUCTURE_MISMATCH: 'structure-mismatch',
+  BLOCKED: 'blocked',
+};
+
 export function parseNoteItems(doc, mode) {
-  if (!doc) return [];
+  if (!doc) {
+    return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
+  }
+
+  // 检测登录/验证码/错误页面
+  const bodyText = normalizeText(doc.body?.textContent || '');
+  if (
+    /登录|登录豆瓣|账号密码|captcha|验证码|403|429|异常|请先登录/.test(bodyText)
+  ) {
+    return { items: [], status: PARSE_STATUS.BLOCKED };
+  }
 
   const items = [];
   const seen = new Set();
@@ -297,9 +315,13 @@ export function parseNoteItems(doc, mode) {
     doc,
   );
 
+  // 未识别到任何日记列表容器：结构失配，不是正常空列表
   if (containers.length === 0) {
-    return items;
+    return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
   }
+
+  // 容器存在但没有可提取的条目：真正的空列表
+  let extractedAny = false;
 
   for (const node of containers) {
     let noteId = '';
@@ -393,7 +415,10 @@ export function parseNoteItems(doc, mode) {
     });
   }
 
-  return items;
+  if (items.length > 0) {
+    return { items, status: PARSE_STATUS.OK };
+  }
+  return { items, status: PARSE_STATUS.EMPTY };
 }
 
 // ============================================================

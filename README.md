@@ -262,9 +262,10 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
-- `test_notes.mjs`：日记导出自动化测试（25 个测试，调用 src/note-parser.mjs）
-- `test_xlsx.mjs`：XLSX 真实解析测试（13 个测试，使用 SheetJS 重新打开）
+- `test_notes.mjs`：日记导出自动化测试（28 个测试，调用 src/note-parser.mjs，含空列表/结构失配/登录拦截状态区分）
+- `test_xlsx.mjs`：XLSX 真实解析测试（19 个测试，含 13 个 SheetJS 读取测试 + 6 个 ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
+- `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
 

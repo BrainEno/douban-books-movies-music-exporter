@@ -19,6 +19,7 @@ import {
   parseNoteItems,
   parseNoteDetail,
   isBlockedResponse,
+  PARSE_STATUS,
 } from './src/note-parser.mjs';
 
 // ============================================================
@@ -99,14 +100,15 @@ console.log('\n===== 豆瓣日记导出 - 自动化测试（调用生产代码 s
 // --- A.1 列表解析能识别所有样本条目 ---
 test('A.1 列表解析能识别所有样本条目', () => {
   const doc = parseHTML(noteListHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(status, PARSE_STATUS.OK, '状态应为 OK');
   assertEqual(items.length, 3, '应识别 3 篇日记');
 });
 
 // --- A.2 每篇日记的 ID 唯一且正确 ---
 test('A.2 每篇日记的 ID 唯一且正确', () => {
   const doc = parseHTML(noteListHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   const ids = items.map((i) => i.subjectId);
   assertEqual(ids.includes('1001'), true, '应包含 ID 1001');
   assertEqual(ids.includes('1002'), true, '应包含 ID 1002');
@@ -118,7 +120,7 @@ test('A.2 每篇日记的 ID 唯一且正确', () => {
 // --- A.3 日期解析正确 ---
 test('A.3 日期解析正确', () => {
   const doc = parseHTML(noteListHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   const item1001 = items.find((i) => i.subjectId === '1001');
   assertEqual(item1001.markedAt, '2024-03-15', '1001 发布日期应正确');
   const item1002 = items.find((i) => i.subjectId === '1002');
@@ -128,7 +130,7 @@ test('A.3 日期解析正确', () => {
 // --- A.4 标题和发布时间分别提取，不混淆 ---
 test('A.4 标题和发布时间分别提取', () => {
   const doc = parseHTML(noteListHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   const item1001 = items.find((i) => i.subjectId === '1001');
   assertEqual(item1001.title, '春天的日记', '标题应为 春天的日记');
   assertEqual(item1001.markedAt, '2024-03-15', '日期应为 2024-03-15');
@@ -138,7 +140,7 @@ test('A.4 标题和发布时间分别提取', () => {
 // --- A.5 兼容没有摘要、没有标签的日记 ---
 test('A.5 兼容没有摘要、没有标签的日记', () => {
   const doc = parseHTML(noteListHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   const item1003 = items.find((i) => i.subjectId === '1003');
   assertEqual(item1003.title, '无标题日记', '标题应被提取');
   assertEqual(item1003.summary, '', '无摘要时应为空字符串');
@@ -146,10 +148,11 @@ test('A.5 兼容没有摘要、没有标签的日记', () => {
 });
 
 // --- A.6 空列表返回空数组 ---
-test('A.6 空列表返回空数组', () => {
+test('A.6 真正的空列表（无列表容器）应返回空结果和 EMPTY 状态', () => {
   const emptyDoc = parseHTML('<html><body></body></html>');
-  const items = parseNoteItems(emptyDoc, 'note');
+  const { items, status } = parseNoteItems(emptyDoc, 'note');
   assertEqual(items.length, 0, '空列表应返回空数组');
+  assertEqual(status, PARSE_STATUS.STRUCTURE_MISMATCH, '无列表容器应为结构失配');
 });
 
 // --- A.7 重复 ID 去重 ---
@@ -170,7 +173,7 @@ test('A.7 重复 ID 去重', () => {
       </div>
     </body></html>`;
   const doc = parseHTML(dupHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   assertEqual(items.length, 1, '重复 ID 应被去重');
   assertEqual(items[0].title, '重复日记 A', '第一个出现的应保留');
 });
@@ -186,10 +189,39 @@ test('A.8 不同 URL 格式正确解析', () => {
       </div>
     </body></html>`;
   const doc = parseHTML(urlHTML);
-  const items = parseNoteItems(doc, 'note');
+  const { items } = parseNoteItems(doc, 'note');
   assertEqual(items.length, 1);
   assertEqual(items[0].subjectId, '2001');
   assertEqual(items[0].link, 'https://www.douban.com/note/2001/');
+});
+
+
+// --- A.9 未知页面结构（无列表容器）应返回 structure-mismatch ---
+test('A.9 未知页面结构应返回 structure-mismatch 状态', () => {
+  const unknownDoc = parseHTML('<html><body><div>未知页面内容</div></body></html>');
+  const { items, status } = parseNoteItems(unknownDoc, 'note');
+  assertEqual(items.length, 0, '未知页面应返回空数组');
+  assertEqual(status, PARSE_STATUS.STRUCTURE_MISMATCH, '未知页面结构应标记为 structure-mismatch');
+});
+
+// --- A.10 登录/验证页面应返回 blocked 状态 ---
+test('A.10 登录验证页面应返回 blocked 状态', () => {
+  const blockedDoc = parseHTML('<html><body><div>请先登录豆瓣账号</div></body></html>');
+  const { items, status } = parseNoteItems(blockedDoc, 'note');
+  assertEqual(items.length, 0, '登录页面应返回空数组');
+  assertEqual(status, PARSE_STATUS.BLOCKED, '登录页面应标记为 blocked');
+});
+
+// --- A.11 容器存在但无条目（真正的空列表）应返回 EMPTY 状态 ---
+test('A.11 容器存在但无条目应返回 EMPTY 状态', () => {
+  const emptyListHTML = `
+    <html><body>
+      <div class="note-container" id="note-9999"></div>
+    </body></html>`;
+  const doc = parseHTML(emptyListHTML);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(items.length, 0, '无有效条目时应返回空数组');
+  assertEqual(status, PARSE_STATUS.EMPTY, '容器存在但无条目应标记为 EMPTY');
 });
 
 // ============================================================
