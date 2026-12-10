@@ -318,3 +318,72 @@ export function generateTestItems(count = 200) {
   items[5].title = null;
   return items;
 }
+
+// ============================================================
+// 排序辅助函数（从 script.js IIFE 提取，供 export-builder.mjs 使用）
+// ============================================================
+
+export function normalizeSortText(value) {
+  return normalizeText(value).toLowerCase();
+}
+
+export function normalizeSortYear(value) {
+  const year = Number(
+    (String(value || '').match(/\d{4}/) || ['0'])[0]
+  );
+  return Number.isFinite(year) ? year : 0;
+}
+
+export function sortItemsForArchive(items) {
+  return [...items].sort((a, b) => {
+    const mediaCompare = normalizeSortText(
+      a.media
+    ).localeCompare(
+      normalizeSortText(
+        b.media
+      ),
+      'zh'
+    );
+    if (mediaCompare !== 0) {
+      return mediaCompare;
+    }
+    const creatorCompare = normalizeSortText(
+      a.creators
+    ).localeCompare(
+      normalizeSortText(
+        b.creators
+      ),
+      'zh'
+    );
+    if (creatorCompare !== 0) {
+      return creatorCompare;
+    }
+    const countryCompare = normalizeSortText(
+      a.countryOrRegion
+    ).localeCompare(
+      normalizeSortText(
+        b.countryOrRegion
+      ),
+      'zh'
+    );
+    if (countryCompare !== 0) {
+      return countryCompare;
+    }
+    const yearCompare = normalizeSortYear(
+      a.year
+    ) - normalizeSortYear(
+      b.year
+    );
+    if (yearCompare !== 0) {
+      return yearCompare;
+    }
+    return normalizeSortText(
+      a.title
+    ).localeCompare(
+      normalizeSortText(
+        b.title
+      ),
+      'zh'
+    );
+  });
+}

@@ -31,7 +31,7 @@
 - 多语言条目支持（含日语、繁体中文），自动检测编码异常并标记
 - CSV 公式注入防护（以 =、+、-、@ 开头的单元格前置制表符）
 - 导出进度断点恢复（浏览器刷新/意外关闭后可继续，不重复抓取已完成条目）
-- 反爬虫伪装：浏览器 User-Agent、请求间隔限速、429 限流响应处理，降低被豆瓣识别为脚本的风险
+- 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止，避免给豆瓣服务器造成负担
 
 ---
 
@@ -262,9 +262,9 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
-- `test_notes.mjs`：日记导出自动化测试（24 个测试，调用 src/note-parser.mjs）
+- `test_notes.mjs`：日记导出自动化测试（25 个测试，调用 src/note-parser.mjs）
 - `test_xlsx.mjs`：XLSX 真实解析测试（13 个测试，使用 SheetJS 重新打开）
-- `test_integration.mjs`：集成测试（10 个测试，验证多格式组合导出不发生 TypeError）
+- `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
 
@@ -279,7 +279,7 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - 支持 Obsidian Markdown 导出（日记每篇独立文件，带 YAML frontmatter）
 - CSV 公式注入防护
 - 导出进度断点恢复
-- 反爬虫伪装
+- 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止
 - 构建流程：esbuild 打包源代码为单文件 Userscript，无 ESM import
 - CI：GitHub Actions 自动执行构建、语法检查和全部测试
 

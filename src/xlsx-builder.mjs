@@ -20,6 +20,235 @@ function crc32(data) {
 }
 
 // ============================================================
+// XML 1.0 非法控制字符清理
+// XML 1.0 禁止以下字符：
+//   U+0000 - U+0008, U+000B, U+000C, U+000E - U+001F
+//   U+007F - U+009F
+// 保留合法字符：制表符 (U+0009)、换行 (U+000A)、回车 (U+000D)
+// 以及 U+0020 及以上的字符
+// ============================================================
+const XML_ILLEGAL_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+
+export function cleanXmlControlChars(text) {
+  if (text === null || text === undefined) return '';
+  return String(text).replace(XML_ILLEGAL_CONTROL_RE, '');
+}
+
+// ============================================================
+// 严格 ZIP 结构校验
+// 遍历每个 ZIP entry，验证本地文件头、中央目录条目、EOCD，
+// 重新计算 CRC32 并与记录值比对。
+// ============================================================
+
+function readU16(buf, off) {
+  return buf[off] | (buf[off + 1] << 8);
+}
+
+function readU32(buf, off) {
+  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+}
+
+// 将 data URL 转换为 Uint8Array
+export function dataUrlToBytes(dataUrl) {
+  const base64 = dataUrl.split(',')[1];
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// 严格验证 XLSX ZIP 文件结构
+export function validateXlsxZip(zipBytes) {
+  const errors = [];
+
+  // 最小 ZIP 大小：EOCD 22 字节
+  if (zipBytes.length < 22) {
+    errors.push('ZIP 文件太小，无法包含 EOCD');
+    return { valid: false, errors };
+  }
+
+  // 验证 EOCD 签名 (PK\x05\x06)
+  const eocdSig = zipBytes.subarray(zipBytes.length - 22, zipBytes.length - 18);
+  if (eocdSig[0] !== 0x50 || eocdSig[1] !== 0x4b || eocdSig[2] !== 0x05 || eocdSig[3] !== 0x06) {
+    errors.push('EOCD 签名无效');
+    return { valid: false, errors };
+  }
+
+  // 解析 EOCD
+  const eocdOffset = zipBytes.length - 22;
+  const diskNum = readU16(zipBytes, eocdOffset + 4);
+  const cdStartDisk = readU16(zipBytes, eocdOffset + 6);
+  const numEntriesDisk = readU16(zipBytes, eocdOffset + 8);
+  const numEntriesTotal = readU16(zipBytes, eocdOffset + 10);
+  const cdSize = readU32(zipBytes, eocdOffset + 12);
+  const cdOffset = readU32(zipBytes, eocdOffset + 16);
+  const commentLen = readU16(zipBytes, eocdOffset + 20);
+
+  if (commentLen !== 0) {
+    errors.push('EOCD 注释长度不应为非零');
+  }
+
+  if (numEntriesDisk !== numEntriesTotal) {
+    errors.push(`当前磁盘条目数(${numEntriesDisk})与总条目数(${numEntriesTotal})不一致`);
+  }
+
+  // 验证中央目录范围
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > eocdOffset) {
+    errors.push('中央目录范围超出 EOCD 位置');
+    return { valid: false, errors };
+  }
+
+  // 遍历中央目录条目
+  let cdPos = cdOffset;
+  const centralEntries = [];
+  for (let i = 0; i < numEntriesTotal; i++) {
+    if (cdPos + 46 > zipBytes.length) {
+      errors.push(`中央目录条目 ${i} 越界`);
+      break;
+    }
+
+    // 验证中央目录签名 (PK\x01\x02)
+    if (zipBytes[cdPos] !== 0x50 || zipBytes[cdPos + 1] !== 0x4b ||
+        zipBytes[cdPos + 2] !== 0x01 || zipBytes[cdPos + 3] !== 0x02) {
+      errors.push(`中央目录条目 ${i} 签名无效`);
+      break;
+    }
+
+    const versionMadeBy = readU16(zipBytes, cdPos + 4);
+    const versionNeeded = readU16(zipBytes, cdPos + 6);
+    const flags = readU16(zipBytes, cdPos + 8);
+    const method = readU16(zipBytes, cdPos + 10);
+    const modTime = readU16(zipBytes, cdPos + 12);
+    const modDate = readU16(zipBytes, cdPos + 14);
+    const crc32Cd = readU32(zipBytes, cdPos + 16);
+    const compSizeCd = readU32(zipBytes, cdPos + 20);
+    const uncompSizeCd = readU32(zipBytes, cdPos + 24);
+    const fnameLenCd = readU16(zipBytes, cdPos + 28);
+    const extraLenCd = readU16(zipBytes, cdPos + 30);
+    const commentLenCd = readU16(zipBytes, cdPos + 32);
+    const diskStartCd = readU16(zipBytes, cdPos + 34);
+    const intAttrCd = readU16(zipBytes, cdPos + 36);
+    const extAttrCd = readU32(zipBytes, cdPos + 38);
+    const localHeaderOffset = readU32(zipBytes, cdPos + 42);
+
+    const fnameStart = cdPos + 46;
+    const fnameEnd = fnameStart + fnameLenCd;
+    if (fnameEnd > zipBytes.length) {
+      errors.push(`中央目录条目 ${i} 文件名越界`);
+      break;
+    }
+
+    const fileName = new TextDecoder().decode(zipBytes.subarray(fnameStart, fnameEnd));
+    cdPos = fnameEnd + extraLenCd + commentLenCd;
+
+    centralEntries.push({
+      index: i,
+      fileName,
+      crc32Cd,
+      compSizeCd,
+      uncompSizeCd,
+      fnameLenCd,
+      localHeaderOffset,
+      method,
+      flags,
+    });
+  }
+
+  // 遍历本地文件头，验证与中央目录一致
+  let localPos = 0;
+  for (const entry of centralEntries) {
+    // 跳到本地文件头偏移
+    localPos = entry.localHeaderOffset;
+
+    if (localPos + 30 > zipBytes.length) {
+      errors.push(`入口 ${entry.fileName} 本地文件头越界`);
+      continue;
+    }
+
+    // 验证本地文件头签名 (PK\x03\x04)
+    if (zipBytes[localPos] !== 0x50 || zipBytes[localPos + 1] !== 0x4b ||
+        zipBytes[localPos + 2] !== 0x03 || zipBytes[localPos + 3] !== 0x04) {
+      errors.push(`入口 ${entry.fileName} 本地文件头签名无效`);
+      continue;
+    }
+
+    const versionNeededL = readU16(zipBytes, localPos + 4);
+    const flagsL = readU16(zipBytes, localPos + 6);
+    const methodL = readU16(zipBytes, localPos + 8);
+    const modTimeL = readU16(zipBytes, localPos + 10);
+    const modDateL = readU16(zipBytes, localPos + 12);
+    const crc32L = readU32(zipBytes, localPos + 14);
+    const compSizeL = readU32(zipBytes, localPos + 18);
+    const uncompSizeL = readU32(zipBytes, localPos + 22);
+    const fnameLenL = readU16(zipBytes, localPos + 26);
+    const extraLenL = readU16(zipBytes, localPos + 28);
+
+    // 验证本地文件头与中央目录一致
+    if (methodL !== entry.method) {
+      errors.push(`入口 ${entry.fileName} 压缩方法不一致：本地 ${methodL} vs 中央 ${entry.method}`);
+    }
+    if (flagsL !== entry.flags) {
+      errors.push(`入口 ${entry.fileName} 标志位不一致：本地 ${flagsL} vs 中央 ${entry.flags}`);
+    }
+    if (fnameLenL !== entry.fnameLenCd) {
+      errors.push(`入口 ${entry.fileName} 文件名长度不一致：本地 ${fnameLenL} vs 中央 ${entry.fnameLenCd}`);
+    }
+    if (crc32L !== entry.crc32Cd) {
+      errors.push(`入口 ${entry.fileName} CRC32 不一致：本地 0x${crc32L.toString(16)} vs 中央 0x${entry.crc32Cd.toString(16)}`);
+    }
+    if (compSizeL !== entry.compSizeCd) {
+      errors.push(`入口 ${entry.fileName} 压缩大小不一致`);
+    }
+    if (uncompSizeL !== entry.uncompSizeCd) {
+      errors.push(`入口 ${entry.fileName} 未压缩大小不一致`);
+    }
+
+    // 验证文件名
+    const fnameStartL = localPos + 30;
+    const fnameEndL = fnameStartL + fnameLenL;
+    if (fnameEndL > zipBytes.length) {
+      errors.push(`入口 ${entry.fileName} 本地文件名越界`);
+      continue;
+    }
+    const localFileName = new TextDecoder().decode(zipBytes.subarray(fnameStartL, fnameEndL));
+    if (localFileName !== entry.fileName) {
+      errors.push(`入口 ${entry.fileName} 本地文件名与中央目录不一致`);
+    }
+
+    // 重新计算 CRC32
+    const dataStart = fnameEndL + extraLenL;
+    const dataEnd = dataStart + compSizeL;
+    if (dataEnd > zipBytes.length) {
+      errors.push(`入口 ${entry.fileName} 数据区域越界`);
+      continue;
+    }
+
+    const fileData = zipBytes.subarray(dataStart, dataEnd);
+    const computedCrc = crc32(fileData);
+    if (computedCrc !== entry.crc32Cd) {
+      errors.push(`入口 ${entry.fileName} CRC32 校验失败：重新计算 0x${computedCrc.toString(16)} vs 记录 0x${entry.crc32Cd.toString(16)}`);
+    }
+
+    // 验证 STORED 方法：压缩大小应等于未压缩大小
+    if (methodL === 0 && compSizeL !== uncompSizeL) {
+      errors.push(`入口 ${entry.fileName} 未压缩但大小不一致`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    entryCount: centralEntries.length,
+    cdOffset,
+    cdSize,
+  };
+}
+
+
+// ============================================================
 
 // 构建真正的 Excel XLSX 二进制文件（非 CSV 伪装）。
 // XLSX 是 ZIP 存档，内含 XML 工作表。本函数生成最小有效 XLSX，
@@ -28,13 +257,14 @@ function crc32(data) {
 
 export function buildXlsx(rows, headers) {
   const escapeXml = (text) =>
-    String(text || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&apos;');
-
+    cleanXmlControlChars(
+      String(text || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\"/g, '&quot;')
+        .replace(/'/g, '&apos;')
+    );
   // 公式注入防护：以 =、+、-、@、\\t 开头的单元格值前加单引号
   const sanitizeCell = (value) => {
     const str = String(value || '');

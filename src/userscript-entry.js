@@ -32,6 +32,13 @@ import {
 } from './note-parser.mjs';
 
 import { buildXlsx } from './xlsx-builder.mjs';
+import {
+  buildSpreadsheetRows,
+  buildNotionRows,
+  buildObsidianMd,
+  createDownloads as createDownloadsPure,
+  EXPORT_FORMATS,
+} from './export-builder.mjs';
 
 
   // .temp_entry.js
@@ -1899,85 +1906,81 @@ import { buildXlsx } from './xlsx-builder.mjs';
       }
       return { valid: true };
     }
-    function createDownloads(items, selectedMedia, mode, selectedFields) {
+    function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
       const validation = validateSelectedFields(selectedFields);
       if (!validation.valid) {
         throw new Error(validation.error);
       }
+
+      if (!selectedFormats || selectedFormats.size === 0) {
+        throw new Error("至少需要选择一个导出格式，请勾选要生成的文件格式。");
+      }
+
+      // 仅构造被选中的格式，未选中的格式不创建 Blob、data URL 或额外大型字符串
+      const pureDownloads = createDownloadsPure(
+        items,
+        selectedMedia,
+        mode,
+        selectedFields,
+        selectedFormats
+      );
+
       const sortedItems = sortItemsForArchive(items);
       const datePart = (/* @__PURE__ */ new Date()).toISOString().split("T")[0].replaceAll("-", "");
       const base = `douban-${selectedMedia}-${mode}-${datePart}`;
-      const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields);
-      const notionHeaders = getNotionHeaders(selectedFields);
-      const spreadsheetCsv = createCsvText(
-        buildSpreadsheetRows(
-          sortedItems
-        ),
-        spreadsheetHeaders
-      );
-      const notionCsv = createCsvText(
-        buildNotionRows(
-          sortedItems
-        ),
-        notionHeaders
-      );
-      const rawJsonText = JSON.stringify(
-        sortedItems,
-        null,
-        2
-      );
-      // Obsidian：只有在选中 Obsidian 格式时才构造下载对象，
-      // 避免在未选择 Obsidian 时因 buildObsidianMd 异常导致整个导出失败。
-      let obsidianFileObjs = [];
-      try {
-        obsidianFileObjs = buildObsidianMd(sortedItems).map((f) => ({
-          fileName: f.fileName,
-          content: f.content,
-          url: createBlobUrl(f.content, "text/markdown;charset=utf-8;")
-        }));
-      } catch (e) {
-        // Obsidian 构造失败不应阻塞其他格式导出
-        obsidianFileObjs = [];
-      }
-      const spreadsheetXlsx = buildXlsx(
-        buildSpreadsheetRows(sortedItems),
-        spreadsheetHeaders
-      );
-      return {
-        spreadsheet: {
+
+      const downloads = {};
+
+      if (selectedFormats.has(EXPORT_FORMATS.SPREADSHEET) && pureDownloads.spreadsheet) {
+        downloads.spreadsheet = {
           fileName: `${base}.csv`,
           url: createBlobUrl(
-            spreadsheetCsv,
+            pureDownloads.spreadsheet.content,
             "text/csv;charset=utf-8;"
-          )
-        },
-        notion: {
+          ),
+        };
+      }
+
+      if (selectedFormats.has(EXPORT_FORMATS.NOTION) && pureDownloads.notion) {
+        downloads.notion = {
           fileName: `${base}.notion.csv`,
           url: createBlobUrl(
-            notionCsv,
+            pureDownloads.notion.content,
             "text/csv;charset=utf-8;"
-          )
-        },
-        obsidian: {
-          // 多文件：每个文件单独下载；每个文件都有 fileName 和 url
-          files: obsidianFileObjs
-        },
-        json: {
+          ),
+        };
+      }
+
+      if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
+        downloads.obsidian = {
+          files: pureDownloads.obsidian.files.map((f) => ({
+            fileName: f.fileName,
+            url: createBlobUrl(f.content, "text/markdown;charset=utf-8;"),
+          })),
+        };
+      }
+
+      if (selectedFormats.has(EXPORT_FORMATS.JSON) && pureDownloads.json) {
+        downloads.json = {
           fileName: `${base}.json`,
           url: createBlobUrl(
-            rawJsonText,
+            pureDownloads.json.content,
             "application/json;charset=utf-8;"
-          )
-        },
-        // XLSX 真正的 Excel 文件
-        xlsx: {
+          ),
+        };
+      }
+
+      if (selectedFormats.has(EXPORT_FORMATS.XLSX) && pureDownloads.xlsx) {
+        downloads.xlsx = {
           fileName: `${base}.xlsx`,
           url: createBlobUrl(
-            spreadsheetXlsx,
+            pureDownloads.xlsx.content,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8;"
-          )
-        }
-      };
+          ),
+        };
+      }
+
+      return downloads;
     }
     function collectFieldOptions() {
       return FIELD_SCHEMA.map((f) => ({
@@ -2233,7 +2236,8 @@ import { buildXlsx } from './xlsx-builder.mjs';
           items,
           selectedMedia,
           mode,
-          selectedFields
+          selectedFields,
+          selectedFormats
         );
       } catch (error) {
         setOverlayStatus(

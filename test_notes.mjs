@@ -13,6 +13,8 @@ import {
   qsa,
   elementToMarkdown,
   yamlEscape,
+  yamlSerializeString,
+  yamlSerializeArray,
   sanitizeFileName,
   parseNoteItems,
   parseNoteDetail,
@@ -278,33 +280,44 @@ test('B.6 登录验证页面被检测并抛出错误', () => {
 });
 
 // --- B.7 空正文处理 ---
-test('B.7 空正文不应导致崩溃', () => {
-  const emptyDoc = parseHTML('<html><head><title>空日记</title></head><body><h1>空标题</h1></body></html>');
+test('B.7 空正文（容器存在但内容为空）应标记为完成', () => {
+  const emptyDoc = parseHTML('<html><head><title>空日记</title></head><body><h1>空标题</h1><div class="content"></div></body></html>');
   const item = { subjectId: '8888', link: 'https://www.douban.com/note/8888/' };
   const result = parseNoteDetail(emptyDoc, item);
   assertEqual(result.bodyMarkdown, '', '空正文 Markdown 应为空字符串');
   assertEqual(result.bodyText, '', '空正文纯文本应为空字符串');
-  assertEqual(result.fetchStatus, 'completed', '空正文仍应标记为完成');
+  assertEqual(result.fetchStatus, 'completed', '容器存在且内容为空应标记为完成');
 });
 
-// --- B.8 标题为空时不应标记为完成 ---
-test('B.8 标题为空时不应标记为成功', () => {
-  const noTitleDoc = parseHTML('<html><body><div class="note">无标题内容</div></body></html>');
+// --- B.7b 正文容器不存在应标记为失败 ---
+test('B.7b 正文容器不存在应标记为失败', () => {
+  const noContainerDoc = parseHTML('<html><head><title>无容器日记</title></head><body><h1>有标题</h1></body></html>');
+  const item = { subjectId: '8889', link: 'https://www.douban.com/note/8889/' };
+  const result = parseNoteDetail(noContainerDoc, item);
+  assertEqual(result.fetchStatus, 'failed', '正文容器不存在应标记为失败');
+  assertOk(result.fetchError.includes('正文容器未找到'), '应有明确错误信息');
+});
+
+// --- B.8 标题缺失应标记为失败 ---
+test('B.8 标题缺失应标记为失败', () => {
+  // 有内容容器但没有标题容器
+  const noTitleDoc = parseHTML('<html><body><div class="content">有正文但无标题</div></body></html>');
   const item = { subjectId: '7777', link: 'https://www.douban.com/note/7777/' };
-  // 标题为空，正文存在 - 应该仍然标记完成但标题为空
   const result = parseNoteDetail(noTitleDoc, item);
   assertEqual(result.title, '', '标题为空时 title 应为空字符串');
-  // 但正文存在，fetchStatus 可以是 completed
-  assertEqual(result.fetchStatus, 'completed', '有正文内容时应标记完成');
+  assertEqual(result.fetchStatus, 'failed', '标题缺失应标记为失败');
+  assertOk(result.fetchError.includes('标题未找到'), '应有明确错误信息');
 });
 
 // --- B.9 页面 DOM 结构变化时的容错 ---
-test('B.9 未知页面结构不应崩溃', () => {
-  const weirdDoc = parseHTML('<html><body><random-tag>奇怪内容</random-tag></body></html>');
+test('B.9 未知页面结构不应崩溃，应标记为失败', () => {
+  // 有标题但没有正文容器
+  const weirdDoc = parseHTML('<html><body><h1>有标题</h1><random-tag>奇怪内容</random-tag></body></html>');
   const item = { subjectId: '6666', link: 'https://www.douban.com/note/6666/' };
-  // 不应抛出异常
+  // 不应抛出异常，但应标记为失败（正文容器未找到）
   const result = parseNoteDetail(weirdDoc, item);
-  assertEqual(result.fetchStatus, 'completed', '未知结构不应崩溃');
+  assertEqual(result.fetchStatus, 'failed', '未知结构应标记为失败');
+  assertOk(result.fetchError.includes('正文容器未找到'), '应有明确错误信息');
 });
 
 // ============================================================
@@ -314,9 +327,26 @@ test('B.9 未知页面结构不应崩溃', () => {
 // --- C.1 YAML 转义 ---
 test('C.1 YAML frontmatter 值转义', () => {
   assertEqual(yamlEscape('普通值'), '普通值');
-  assertEqual(yamlEscape('包含"引号"'), '"包含""引号"""');
+  // 双引号使用反斜杠转义（YAML 规范）
+  const escapedQuote = yamlEscape('包含"引号"');
+  assertOk(escapedQuote.startsWith('"'), '双引号值应以双引号开头');
+  assertOk(escapedQuote.endsWith('"'), '双引号值应以双引号结尾');
+  assertOk(escapedQuote.includes('\\'), '应包含反斜杠转义');
   assertEqual(yamlEscape('包含: 冒号'), '"包含: 冒号"');
   assertEqual(yamlEscape('# 标题'), '"# 标题"');
+  // 空字符串
+  assertEqual(yamlEscape(''), '""');
+  // null
+  assertEqual(yamlEscape(null), '""');
+  // 布尔值
+  assertEqual(yamlEscape('true'), '"true"');
+  // 看起来像数字的字符串
+  assertEqual(yamlEscape('12345'), '"12345"');
+  // 换行
+  const escapedNewline = yamlEscape('第一行\n第二行');
+  assertOk(escapedNewline.includes('\\n'), '换行应转义为 \\n');
+  // 数组标签
+  assertEqual(yamlSerializeArray(['生活', '春天']), '[生活, 春天]');
 });
 
 // --- C.2 文件名清理 ---

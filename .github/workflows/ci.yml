@@ -26,9 +26,6 @@ jobs:
       - name: 构建 Userscript
         run: npm run build
 
-      - name: 语法检查 (node --check) - 源代码
-        run: node --check script.js
-
       - name: 语法检查 (node --check) - 构建产物
         run: node --check script.js
 
@@ -39,6 +36,17 @@ jobs:
             exit 1
           fi
           echo "验证通过：构建产物不包含 ESM import 语句"
+
+      - name: 构建产物一致性检查
+        run: |
+          EXPECTED_IMPORTS="userscript-entry note-parser export-builder xlsx-builder export-pure"
+          for mod in $EXPECTED_IMPORTS; do
+            if ! grep -q "$mod" src/userscript-entry.js; then
+              echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
+              exit 1
+            fi
+          done
+          echo "验证通过：src/userscript-entry.js 导入所有生产模块"
 
       - name: 书影音导出单元测试
         run: node test_export.mjs
@@ -51,3 +59,6 @@ jobs:
 
       - name: XLSX 真实解析测试
         run: node test_xlsx.mjs
+
+      - name: 集成测试（直接导入生产代码）
+        run: node test_integration.mjs

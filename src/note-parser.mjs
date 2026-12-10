@@ -193,19 +193,65 @@ export function elementToMarkdown(el) {
 }
 
 // ============================================================
-// YAML frontmatter 值转义
-// 避免特殊字符破坏 frontmatter 结构
+// YAML frontmatter 值序列化
+// 严格符合 YAML 1.2 规范的字符串序列化，不使用 CSV 风格转义。
+// 支持：双引号、单引号、冒号、#、方括号、花括号、换行、回车、
+// Unicode 中文/日文、空字符串、null、布尔值、看起来像数字的字符串。
 // ============================================================
 
+// YAML 双引号标量转义：\\ \" \n \t \r \x00 \x1b 等
+function escapeYamlDoubleQuoted(str) {
+  return str
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/\0/g, '\\0')
+    .replace(/\u001B/g, '\\e');
+}
+
+// 未引用标量可以安全出现的字符集（YAML 1.2 平行标量规则简化版）
+const UNQUOTED_SAFE_CHARS = /^[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\u3400-\u4dbf\uac00-\ud7af\s\+\-\.\/_,;><=]*$/;
+
+// 检查字符串是否看起来像 YAML 特殊字面量（需要强制引号）
+function isYamlSpecialLiteral(str) {
+  return /^(true|false|null|~|\d+(\.\d+)?)$/.test(str) || /^[+-]?\d/.test(str);
+}
+
+// 检查字符串是否可以安全地作为未引用 YAML 标量
+function canBeUnquoted(str) {
+  if (str === '') return false;
+  if (isYamlSpecialLiteral(str)) return false;
+  // 不能包含换行或回车（未引用标量不能跨行）
+  if (/[\n\r]/.test(str)) return false;
+  // 不能以特殊字符开头或结尾
+  if (/^[:"'{}[\]&*!|>'%@`\s-?]/.test(str)) return false;
+  if (/[:\"\'{}[\\]&*!|>'%@`\\s]$/.test(str)) return false;
+  // 不能包含冒号后跟空格（YAML 键值分隔符歧义）
+  if (/:\s/.test(str)) return false;
+  return UNQUOTED_SAFE_CHARS.test(str);
+}
+
+// 将任意值序列化为 YAML 标量表示
+export function yamlSerializeString(value) {
+  if (value === null || value === undefined) return '""';
+  const str = String(value);
+  if (str === '') return '""';
+  if (canBeUnquoted(str)) return str;
+  return `"${escapeYamlDoubleQuoted(str)}"`;
+}
+
+// 将数组序列化为 YAML 流式序列表示 [item1, item2]
+export function yamlSerializeArray(arr) {
+  if (!Array.isArray(arr)) return '[]';
+  if (arr.length === 0) return '[]';
+  return '[' + arr.map((item) => yamlSerializeString(String(item))).join(', ') + ']';
+}
+
+// 保留向后兼容的别名（旧 yamlEscape 已废弃，请使用 yamlSerializeString）
 export function yamlEscape(value) {
-  const str = String(value || '');
-  // 如果包含换行、冒号、引号、# 等 YAML 特殊字符，使用双引号包裹并转义内部引号
-  // YAML 中双引号内的双引号需要转义为两个连续的双引号
-  if (/[\n\r:"#{}[\],&*!|>'%@`]/.test(str)) {
-    const escaped = str.replace(/"/g, '""');
-    return `"${escaped}"`;
-  }
-  return str;
+  return yamlSerializeString(value);
 }
 
 // ============================================================
@@ -358,6 +404,8 @@ export function parseNoteItems(doc, mode) {
 export function parseNoteDetail(doc, item) {
   if (!doc) throw new Error('日记详情页文档为空');
 
+  const warnings = [];
+
   // 标题：尝试多个选择器，避免误取容器整块文本
   let title = '';
   const titleCandidates = [
@@ -380,6 +428,27 @@ export function parseNoteDetail(doc, item) {
     }
   }
   item.title = title;
+
+  // 标题缺失：不允许静默导出为成功记录
+  if (!title) {
+    return {
+      ...item,
+      title: '',
+      publishedAt: '',
+      bodyMarkdown: '',
+      bodyText: '',
+      bodyHtml: '',
+      images: [],
+      videos: [],
+      embeddedLinks: [],
+      author: '',
+      tags: [],
+      mediaType: 'note',
+      fetchStatus: 'failed',
+      fetchError: '日记详情页标题未找到：DOM 选择器失效或页面结构已变更',
+      parseWarnings: warnings,
+    };
+  }
 
   // 发布时间
   let publishedAt = '';
@@ -411,6 +480,8 @@ export function parseNoteDetail(doc, item) {
       doc,
     );
 
+  // 区分：合法空正文（容器存在但内容为空） vs DOM 选择器失效（容器不存在）
+  let contentContainerFound = false;
   let bodyMarkdown = '';
   let bodyHtml = '';
   const images = [];
@@ -418,6 +489,7 @@ export function parseNoteDetail(doc, item) {
   const embeddedLinks = [];
 
   if (contentEl) {
+    contentContainerFound = true;
     bodyHtml = contentEl.innerHTML || '';
     bodyMarkdown = elementToMarkdown(contentEl) || '';
 
@@ -459,6 +531,27 @@ export function parseNoteDetail(doc, item) {
         embeddedLinks.push({ url: href, text });
       }
     }
+  }
+
+  // 正文容器不存在：页面结构不匹配，不能标记为 completed
+  if (!contentContainerFound) {
+    return {
+      ...item,
+      title,
+      publishedAt,
+      bodyMarkdown: '',
+      bodyText: '',
+      bodyHtml: '',
+      images: [],
+      videos: [],
+      embeddedLinks: [],
+      author: '',
+      tags: [],
+      mediaType: 'note',
+      fetchStatus: 'failed',
+      fetchError: '日记正文容器未找到：DOM 选择器失效、登录页、验证码页或页面结构已变更',
+      parseWarnings: warnings,
+    };
   }
 
   // 作者信息
@@ -504,8 +597,10 @@ export function parseNoteDetail(doc, item) {
     author,
     tags,
     mediaType: 'note',
+    // 容器存在且标题存在 = 合法（空正文也是合法的）
     fetchStatus: 'completed',
     fetchError: '',
+    parseWarnings: warnings,
   };
 }
 
