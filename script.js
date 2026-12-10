@@ -212,12 +212,51 @@ var doubanExporter = (() => {
     STRUCTURE_MISMATCH: "structure-mismatch",
     BLOCKED: "blocked"
   };
+  function isBlockedPage(doc) {
+    const loginSelectors = [
+      'form[action*="/passport/login"]',
+      'form[action*="/login"]',
+      "#input-email",
+      "#input-password",
+      ".douban-passport-login"
+    ];
+    for (const sel of loginSelectors) {
+      if (qs(sel, doc)) return true;
+    }
+    const captchaSelectors = [
+      "#captcha_image",
+      "#captcha-image",
+      'img[src*="captcha"]',
+      '[class*="captcha-image"]',
+      '[id*="captcha-image"]',
+      'input[name="captcha-solution"]',
+      'input[name="captcha-solution"]'
+    ];
+    for (const sel of captchaSelectors) {
+      if (qs(sel, doc)) return true;
+    }
+    const blockedSelectors = [
+      "#blocked-reason",
+      "#error-container",
+      ".rate-limit-page",
+      "#rate-limit-page",
+      ".blocked-page"
+    ];
+    for (const sel of blockedSelectors) {
+      if (qs(sel, doc)) return true;
+    }
+    const titleEl = qs("title", doc);
+    if (titleEl) {
+      const titleText = normalizeText(titleEl.textContent);
+      if (/登录|登录豆瓣|captcha|验证码/i.test(titleText)) return true;
+    }
+    return false;
+  }
   function parseNoteItems(doc, mode) {
     if (!doc) {
       return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
     }
-    const bodyText = normalizeText(doc.body?.textContent || "");
-    if (/登录|登录豆瓣|账号密码|captcha|验证码|403|429|异常|请先登录/.test(bodyText)) {
+    if (isBlockedPage(doc)) {
       return { items: [], status: PARSE_STATUS.BLOCKED };
     }
     const items = [];

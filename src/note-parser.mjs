@@ -294,16 +294,63 @@ export const PARSE_STATUS = {
   BLOCKED: 'blocked',
 };
 
+// 检测是否为登录/验证码/拦截页面，使用明确的 DOM 特征而非全页面文本扫描
+function isBlockedPage(doc) {
+  // 1. 登录表单特征：明确的登录表单元素
+  const loginSelectors = [
+    'form[action*="/passport/login"]',
+    'form[action*="/login"]',
+    '#input-email',
+    '#input-password',
+    '.douban-passport-login',
+  ];
+  for (const sel of loginSelectors) {
+    if (qs(sel, doc)) return true;
+  }
+
+  // 2. 验证码特征：验证码图片、验证码输入框、验证码容器
+  const captchaSelectors = [
+    '#captcha_image',
+    '#captcha-image',
+    'img[src*="captcha"]',
+    '[class*="captcha-image"]',
+    '[id*="captcha-image"]',
+    'input[name="captcha-solution"]',
+    'input[name="captcha-solution"]',
+  ];
+  for (const sel of captchaSelectors) {
+    if (qs(sel, doc)) return true;
+  }
+
+  // 3. 明确的访问拒绝/限流页面容器
+  const blockedSelectors = [
+    '#blocked-reason',
+    '#error-container',
+    '.rate-limit-page',
+    '#rate-limit-page',
+    '.blocked-page',
+  ];
+  for (const sel of blockedSelectors) {
+    if (qs(sel, doc)) return true;
+  }
+
+  // 4. 页面标题中的明确指示（仅限 title 标签，避免误判正文内容）
+  const titleEl = qs('title', doc);
+  if (titleEl) {
+    const titleText = normalizeText(titleEl.textContent);
+    if (/登录|登录豆瓣|captcha|验证码/i.test(titleText)) return true;
+  }
+
+  return false;
+}
+
 export function parseNoteItems(doc, mode) {
   if (!doc) {
     return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
   }
 
-  // 检测登录/验证码/错误页面
-  const bodyText = normalizeText(doc.body?.textContent || '');
-  if (
-    /登录|登录豆瓣|账号密码|captcha|验证码|403|429|异常|请先登录/.test(bodyText)
-  ) {
+  // 检测登录/验证码/拦截页面（使用明确的 DOM 特征）
+  if (isBlockedPage(doc)) {
     return { items: [], status: PARSE_STATUS.BLOCKED };
   }
 

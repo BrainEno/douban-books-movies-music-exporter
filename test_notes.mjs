@@ -147,12 +147,12 @@ test('A.5 兼容没有摘要、没有标签的日记', () => {
   assertEqual(item1003.genre, '', '无标签时应为空字符串');
 });
 
-// --- A.6 空列表返回空数组 ---
-test('A.6 真正的空列表（无列表容器）应返回空结果和 EMPTY 状态', () => {
+// --- A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态 ---
+test('A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态', () => {
   const emptyDoc = parseHTML('<html><body></body></html>');
   const { items, status } = parseNoteItems(emptyDoc, 'note');
-  assertEqual(items.length, 0, '空列表应返回空数组');
-  assertEqual(status, PARSE_STATUS.STRUCTURE_MISMATCH, '无列表容器应为结构失配');
+  assertEqual(items.length, 0, '无列表容器应返回空数组');
+  assertEqual(status, PARSE_STATUS.STRUCTURE_MISMATCH, '无列表容器应为结构失配，不是空列表');
 });
 
 // --- A.7 重复 ID 去重 ---
@@ -204,9 +204,9 @@ test('A.9 未知页面结构应返回 structure-mismatch 状态', () => {
   assertEqual(status, PARSE_STATUS.STRUCTURE_MISMATCH, '未知页面结构应标记为 structure-mismatch');
 });
 
-// --- A.10 登录/验证页面应返回 blocked 状态 ---
-test('A.10 登录验证页面应返回 blocked 状态', () => {
-  const blockedDoc = parseHTML('<html><body><div>请先登录豆瓣账号</div></body></html>');
+// --- A.10 真正登录页面应返回 blocked 状态 ---
+test('A.10 真正登录页面应返回 blocked 状态', () => {
+  const blockedDoc = parseHTML(noteLoginBlockedHTML);
   const { items, status } = parseNoteItems(blockedDoc, 'note');
   assertEqual(items.length, 0, '登录页面应返回空数组');
   assertEqual(status, PARSE_STATUS.BLOCKED, '登录页面应标记为 blocked');
@@ -222,6 +222,98 @@ test('A.11 容器存在但无条目应返回 EMPTY 状态', () => {
   const { items, status } = parseNoteItems(doc, 'note');
   assertEqual(items.length, 0, '无有效条目时应返回空数组');
   assertEqual(status, PARSE_STATUS.EMPTY, '容器存在但无条目应标记为 EMPTY');
+});
+
+// --- A.12 正常日记摘要包含“登录”不应误判 BLOCKED ---
+test('A.12 日记摘要包含登录关键词应正常解析', () => {
+  const html = `
+    <html><body>
+      <div class="note-container" id="note-3001">
+        <div class="note-header-container">
+          <h3><a href="/note/3001/">关于登录豆瓣的日记</a></h3>
+          <span class="pub-date">2024-04-01</span>
+        </div>
+        <div class="note-summary">今天登录豆瓣，写了一篇日记。</div>
+      </div>
+    </body></html>`;
+  const doc = parseHTML(html);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(status, PARSE_STATUS.OK, '包含登录词的正常日记应标记为 OK');
+  assertEqual(items.length, 1, '应识别到 1 篇日记');
+  assertEqual(items[0].title, '关于登录豆瓣的日记', '标题应正确提取');
+});
+
+// --- A.13 正常日记摘要包含“异常”不应误判 BLOCKED ---
+test('A.13 日记摘要包含异常关键词应正常解析', () => {
+  const html = `
+    <html><body>
+      <div class="note-container" id="note-3002">
+        <div class="note-header-container">
+          <h3><a href="/note/3002/">异常情况记录</a></h3>
+          <span class="pub-date">2024-04-02</span>
+        </div>
+        <div class="note-summary">系统出现了一些异常，已解决。</div>
+      </div>
+    </body></html>`;
+  const doc = parseHTML(html);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(status, PARSE_STATUS.OK, '包含异常词的正常日记应标记为 OK');
+  assertEqual(items.length, 1, '应识别到 1 篇日记');
+  assertEqual(items[0].title, '异常情况记录', '标题应正确提取');
+});
+
+// --- A.14 正常日记摘要包含“验证码”不应误判 BLOCKED ---
+test('A.14 日记摘要包含验证码关键词应正常解析', () => {
+  const html = `
+    <html><body>
+      <div class="note-container" id="note-3003">
+        <div class="note-header-container">
+          <h3><a href="/note/3003/">验证码体验</a></h3>
+          <span class="pub-date">2024-04-03</span>
+        </div>
+        <div class="note-summary">填写验证码很麻烦。</div>
+      </div>
+    </body></html>`;
+  const doc = parseHTML(html);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(status, PARSE_STATUS.OK, '包含验证码词的正常日记应标记为 OK');
+  assertEqual(items.length, 1, '应识别到 1 篇日记');
+  assertEqual(items[0].title, '验证码体验', '标题应正确提取');
+});
+
+// --- A.15 正常日记标题包含“账号密码”不应误判 BLOCKED ---
+test('A.15 日记标题包含账号密码关键词应正常解析', () => {
+  const html = `
+    <html><body>
+      <div class="note-container" id="note-3004">
+        <div class="note-header-container">
+          <h3><a href="/note/3004/">我的账号密码记录</a></h3>
+          <span class="pub-date">2024-04-04</span>
+        </div>
+        <div class="note-summary">记录账号密码的日记。</div>
+      </div>
+    </body></html>`;
+  const doc = parseHTML(html);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(status, PARSE_STATUS.OK, '包含账号密码词的正常日记标题应标记为 OK');
+  assertEqual(items.length, 1, '应识别到 1 篇日记');
+  assertEqual(items[0].title, '我的账号密码记录', '标题应正确提取');
+});
+
+// --- A.16 真正验证码页面应返回 blocked 状态 ---
+test('A.16 真正验证码页面应返回 blocked 状态', () => {
+  const captchaHTML = `
+    <html><body>
+      <form action="/passport/login">
+        <img id="captcha_image" src="https://www.douban.com/misc/captcha?id=12345&size=normal">
+        <input name="captcha-solution" type="text">
+      </form>
+      <div>请完成安全验证</div>
+    </body></html>`;
+  const doc = parseHTML(captchaHTML);
+  const { items, status } = parseNoteItems(doc, 'note');
+  assertEqual(items.length, 0, '验证码页面应返回空数组');
+  assertEqual(status, PARSE_STATUS.BLOCKED, '验证码页面应标记为 blocked');
 });
 
 // ============================================================
