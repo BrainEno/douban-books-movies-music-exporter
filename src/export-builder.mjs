@@ -13,6 +13,8 @@ import {
   buildSpreadsheetRows,
   buildNotionRows,
 } from './export-pure.mjs';
+
+export { buildSpreadsheetRows, buildNotionRows };
 import {
   yamlSerializeString,
   yamlSerializeArray,
