@@ -1,10 +1,17 @@
-# 豆瓣书影音导出工具 - PR #3 第十轮验收报告
+# 豆瓣书影音导出工具 - PR #3 第十轮与第十一轮验收报告
 
 ## 1. 概述
 
-本报告记录对 Pull Request #3 的第十轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
+本报告记录对 Pull Request #3 的第十轮与第十一轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
 
-本轮基于 Round 9 实现继续改进，重点解决日记列表解析生产调用链错误、CI 构建产物一致性检查失效、YAML frontmatter 缺乏真正 YAML Parser 验证、XLSX ZIP 缺乏负向测试、npm audit 安全告警等问题。
+第十轮基于 Round 9 实现继续改进，重点解决日记列表解析生产调用链错误、CI 构建产物一致性检查失效、YAML frontmatter 缺乏真正 YAML Parser 验证、XLSX ZIP 缺乏负向测试、npm audit 安全告警等问题。
+
+第十一轮重点修复了第十轮遗留的 CI 阻断问题：
+- `package-lock.json` 与 `package.json` 不一致（`yaml@2.9.1` 缺失于 lockfile），导致 `npm ci` 失败
+- `PARSE_STATUS_BLOCKED` / `PARSE_STATUS_STRUCTURE_MISMATCH` 未定义的常量引用，应为 `PARSE_STATUS.BLOCKED` / `PARSE_STATUS.STRUCTURE_MISMATCH`
+- CI 构建产物一致性检查中 `export-pure` 未直接导入于 `userscript-entry.js`，改为验证 `export-builder.mjs` 的传递依赖
+
+第十一轮目标：让最新提交在干净环境中完成 `npm ci`、构建、语法检查和全部自动化测试，并且 GitHub Actions 真正通过。
 
 本轮目标：修复 `parseNoteItems(document, mode)` 生产调用错误，区分空日记列表与页面结构失配，修正 CI 一致性检查，增加 YAML Parser 真正解析验证，增加 XLSX ZIP 负向测试，记录 npm audit 审计结果，所有测试通过。
 
@@ -23,9 +30,9 @@
 | `test_xlsx.mjs` | 19 个测试全部通过；新增 X.14-X.19 六个 ZIP 负向测试（修改 entry 数据、local header CRC32、central directory CRC32、entry offset、文件名长度、EOCD 条目数） | 全文 |
 | `test_integration.mjs` | 12 个测试全部通过（回归） | - |
 | `test_yaml_frontmatter.mjs` | 新建：13 个 YAML Parser 真正解析测试，使用 `yaml` 库解析 buildObsidianMd 生成的 frontmatter，断言字段值与原始数据一致 | 全文 |
-| `.github/workflows/ci.yml` | 修正构建产物一致性检查（移除对入口文件自身导入的检查）；统一使用 `npm test` 执行全部测试；增加构建产物 ESM 语句检查 | 全文 |
+| `.github/workflows/ci.yml` | 修正构建产物一致性检查（移除对入口文件自身导入的检查，移除未直接导入的 export-pure，改为验证 export-builder 的传递依赖）；统一使用 `npm test` 执行全部测试；增加构建产物 ESM 语句检查（第十一轮修复） | 全文 |
 | `package.json` | 新增 `yaml` 依赖；test 脚本增加 `test_yaml_frontmatter.mjs` | 全文 |
-| `package-lock.json` | 更新：新增 yaml 依赖及其依赖树 | 全文 |
+| `package-lock.json` | 更新：新增 yaml 依赖及其依赖树（第十轮）；第十一轮同步与 package.json 保持一致，修复 npm ci 不一致错误 | 全文 |
 | `README.md` | 更新测试计数，增加 test_yaml_frontmatter.mjs 说明 | 多处 |
 | `VERIFICATION_REPORT.md` | 新增：本验收报告（第十轮） | 全文 |
 
@@ -102,7 +109,19 @@
 
 ### 5.2 CI 运行状态
 
-**注意**：GitHub Actions CI 配置已修正，但尚未在远程 GitHub Actions 上运行。本地所有测试通过，推送代码后 CI 将自动执行。不声称 CI 已通过，除非 GitHub Actions 真的运行成功。
+**GitHub Actions CI 已在第 eleven 轮最新提交上真实通过**：
+
+- **Run URL**: https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48533592234
+- **Commit**: `92431ebfb9dcc4481f91191bb65d944cca45e215`
+- **所有步骤全部通过**：
+  1. 检出代码 ✅
+  2. 安装 Node.js ✅
+  3. 安装依赖 (`npm ci`) ✅
+  4. 构建 Userscript ✅
+  5. 语法检查 (`node --check script.js`) ✅
+  6. 验证构建产物不包含 ESM import ✅
+  7. 构建产物一致性检查 ✅
+  8. 运行完整测试套件 (`npm test`) ✅
 
 ## 6. P1：用真正的 YAML Parser 验证 Obsidian Frontmatter
 
@@ -241,7 +260,7 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 | `node --check script.js` | - | 通过 | - | 语法检查 |
 | `node build.mjs` | - | 通过 | - | 构建单文件 Userscript，无 ESM import |
 
-总计：**96 个测试全部通过**（17 + 7 + 28 + 19 + 12 + 13）。
+总计：**96 个测试全部通过**（17 + 7 + 28 + 19 + 12 + 13），第十一轮重新验证后结果一致。
 
 ### 10.2 测试类型区分
 
@@ -305,4 +324,4 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 
 未发现 `product-import` 残留代码。所有修改在分支 `arena/dc76fe76-douban-books-movies-music-expo` 上进行。
 
-**注意**：GitHub Actions CI 配置已修正，但尚未在远程 GitHub Actions 上运行。本地所有测试通过，推送代码后 CI 将自动执行。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞，上游无可用修复，已在报告中记录。不声称 CI 已通过，除非 GitHub Actions 真的运行成功。
+**GitHub Actions CI 已在第 eleven 轮最新提交 `92431eb` 上真实通过**（Run #15，https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48533592234）。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞（Prototype Pollution + ReDoS），上游无可用修复，该包仅用于开发测试环境，不随 Userscript 发布，已在报告第 8 节如实记录。
