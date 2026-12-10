@@ -2448,7 +2448,7 @@ import {
       }
 
       // 日记列表解析状态处理
-      if (noteParseStatus === PARSE_STATUS_BLOCKED) {
+      if (noteParseStatus === PARSE_STATUS.BLOCKED) {
         setOverlayStatus(
           "\u9875\u9762\u88ab\u9632\u6B62\u3002\u53EF\u80FD\u9700\u8981\u767B\u5F55\u6216\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
         );
@@ -2457,7 +2457,7 @@ import {
         );
         return;
       }
-      if (noteParseStatus === PARSE_STATUS_STRUCTURE_MISMATCH) {
+      if (noteParseStatus === PARSE_STATUS.STRUCTURE_MISMATCH) {
         setOverlayStatus(
           "\u672A\u8BC6\u522B\u5230\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9002\u914D\u5668\u5931\u6548\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
         );
