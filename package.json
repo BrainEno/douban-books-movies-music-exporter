@@ -1,0 +1,12 @@
+{
+  "scripts": {
+    "lint": "node --check script.js",
+    "test": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "xlsx": "^0.18.5"
+  }
+}
