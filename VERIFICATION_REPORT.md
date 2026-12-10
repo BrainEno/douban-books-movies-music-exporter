@@ -1,8 +1,8 @@
-# 豆瓣书影音导出工具 - PR #3 第十轮与第十一轮验收报告
+# 豆瓣书影音导出工具 - PR #3 第十轮至第十二轮验收报告
 
 ## 1. 概述
 
-本报告记录对 Pull Request #3 的第十轮与第十一轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
+本报告记录对 Pull Request #3 的第十轮至第十二轮返工与验收工作。修复范围限定在当前 PR 分支 `arena/dc76fe76-douban-books-movies-music-expo`，未修改 `main` 分支。
 
 第十轮基于 Round 9 实现继续改进，重点解决日记列表解析生产调用链错误、CI 构建产物一致性检查失效、YAML frontmatter 缺乏真正 YAML Parser 验证、XLSX ZIP 缺乏负向测试、npm audit 安全告警等问题。
 
@@ -11,22 +11,26 @@
 - `PARSE_STATUS_BLOCKED` / `PARSE_STATUS_STRUCTURE_MISMATCH` 未定义的常量引用，应为 `PARSE_STATUS.BLOCKED` / `PARSE_STATUS.STRUCTURE_MISMATCH`
 - CI 构建产物一致性检查中 `export-pure` 未直接导入于 `userscript-entry.js`，改为验证 `export-builder.mjs` 的传递依赖
 
-第十一轮目标：让最新提交在干净环境中完成 `npm ci`、构建、语法检查和全部自动化测试，并且 GitHub Actions 真正通过。
+第十二轮重点修复了日记列表 BLOCKED 检测的误判问题：
+- 替换全页面文本扫描为基于 DOM 特征的检测（登录表单、验证码图片/输入框、拦截容器、页面标题）
+- 正常日记摘要/标题包含“登录”“异常”“验证码”“账号密码”等词不再误判为 BLOCKED
+- 真正登录页面和验证码页面仍返回 BLOCKED
+- 修正 A.6 测试标题与实际断言一致（无列表容器=STRUCTURE_MISMATCH）
 
-本轮目标：修复 `parseNoteItems(document, mode)` 生产调用错误，区分空日记列表与页面结构失配，修正 CI 一致性检查，增加 YAML Parser 真正解析验证，增加 XLSX ZIP 负向测试，记录 npm audit 审计结果，所有测试通过。
+第十二轮目标：消除正常日记内容触发 BLOCKED 的误判，并让最新提交的完整 CI 真实通过。
 
 ## 2. 修改文件
 
 | 文件 | 变更说明 | 代码位置 |
 |------|----------|----------|
-| `script.js` | 构建产物已重新生成：修复 parseNoteItems 调用，修复 PARSE_STATUS 常量引用，验证无 ESM import | 多处 |
+| `script.js` | 构建产物已重新生成：包含 BLOCKED 检测误判修复，验证无 ESM import | 多处 |
 | `src/userscript-entry.js` | 修复 `parseNoteItems(mode)` → `parseNoteItems(document, mode)`；导入 PARSE_STATUS；日记列表解析状态分级处理（BLOCKED/STRUCTURE_MISMATCH/EMPTY/OK） | 多处 |
-| `src/note-parser.mjs` | `parseNoteItems` 返回 `{ items, status }` 结构，区分 OK/EMPTY/STRUCTURE_MISMATCH/BLOCKED；新增 PARSE_STATUS 导出常量；检测登录/验证/错误页面 | 多处 |
+| `src/note-parser.mjs` | `parseNoteItems` 返回 `{ items, status }` 结构，区分 OK/EMPTY/STRUCTURE_MISMATCH/BLOCKED；`isBlockedPage()` 改为基于 DOM 特征检测（登录表单、验证码、拦截容器、页面标题），不再全页面文本扫描 | 多处 |
 | `src/export-builder.mjs` | 无实质变更，保持与生产代码一致 | - |
 | `src/export-pure.mjs` | 无实质变更，保持与生产代码一致 | - |
 | `src/xlsx-builder.mjs` | `validateXlsxZip` 已导出，供负向测试使用 | - |
 | `build.mjs` | 以 src/userscript-entry.js 为入口构建 script.js；验证产物无 ESM import | 全文 |
-| `test_notes.mjs` | 28 个测试全部通过；A 系列测试更新为解构 `{ items, status }`；新增 A.9/A.10/A.11 覆盖未知页面/登录拦截/真空列表 | 全文 |
+| `test_notes.mjs` | 33 个测试全部通过；新增 A.12-A.16 覆盖 BLOCKED 误判场景（日记摘要/标题含登录/异常/验证码/账号密码等关键词应正常解析）、真正登录页面和验证码页面仍返回 BLOCKED；A.6 标题修正为与实际断言一致 | 全文 |
 | `test_xlsx.mjs` | 19 个测试全部通过；新增 X.14-X.19 六个 ZIP 负向测试（修改 entry 数据、local header CRC32、central directory CRC32、entry offset、文件名长度、EOCD 条目数） | 全文 |
 | `test_integration.mjs` | 12 个测试全部通过（回归） | - |
 | `test_yaml_frontmatter.mjs` | 新建：13 个 YAML Parser 真正解析测试，使用 `yaml` 库解析 buildObsidianMd 生成的 frontmatter，断言字段值与原始数据一致 | 全文 |
@@ -34,7 +38,7 @@
 | `package.json` | 新增 `yaml` 依赖；test 脚本增加 `test_yaml_frontmatter.mjs` | 全文 |
 | `package-lock.json` | 更新：新增 yaml 依赖及其依赖树（第十轮）；第十一轮同步与 package.json 保持一致，修复 npm ci 不一致错误 | 全文 |
 | `README.md` | 更新测试计数，增加 test_yaml_frontmatter.mjs 说明 | 多处 |
-| `VERIFICATION_REPORT.md` | 新增：本验收报告（第十轮） | 全文 |
+| `VERIFICATION_REPORT.md` | 新增：本验收报告（第十轮至第十二轮） | 全文 |
 
 ## 3. P1：修复日记列表解析的生产调用错误
 
@@ -109,10 +113,10 @@
 
 ### 5.2 CI 运行状态
 
-**GitHub Actions CI 已在第 eleven 轮最新提交上真实通过**：
+**GitHub Actions CI 已在第十二轮最新提交上真实通过**：
 
-- **Run URL**: https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48533592234
-- **Commit**: `92431ebfb9dcc4481f91191bb65d944cca45e215`
+- **Run URL**: https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48536065992
+- **Commit**: `fdd1f273015476a5a3af3280008f668c24a39494`
 - **所有步骤全部通过**：
   1. 检出代码 ✅
   2. 安装 Node.js ✅
@@ -122,6 +126,29 @@
   6. 验证构建产物不包含 ESM import ✅
   7. 构建产物一致性检查 ✅
   8. 运行完整测试套件 (`npm test`) ✅
+
+### 5.3 P1：修复日记列表 BLOCKED 检测误判
+
+**根因**：`isBlockedPage()` 之前扫描整个 `body.textContent`，正常日记摘要或标题只要出现“登录”“异常”“验证码”“账号密码”等关键词，就会被错误判定为登录/验证拦截页面，导致正常用户的日记列表无法导出。
+
+**修复方案**：
+- 不再仅凭整个页面出现某个关键词判定 BLOCKED
+- 优先检查具有明确意义的 DOM 特征：
+  - 登录表单：`form[action*="/passport/login"]`、`form[action*="/login"]`、`#input-email`、`#input-password`
+  - 验证码：`#captcha_image`、`#captcha-image`、`img[src*="captcha"]`、`input[name="captcha-solution"]`
+  - 拦截容器：`#blocked-reason`、`#error-container`、`.rate-limit-page`、`.blocked-page`
+  - 页面标题：仅限 `title` 标签，匹配“登录”“登录豆瓣”“captcha”“验证码”
+- 如果页面不包含上述任何 DOM 特征，即使正文中出现相关关键词，也不会被判定为 BLOCKED
+
+**验证结果**：
+- `test_notes.mjs` A.12：日记摘要包含“登录” → 正常解析（OK，不再误判 BLOCKED）
+- `test_notes.mjs` A.13：日记摘要包含“异常” → 正常解析（OK）
+- `test_notes.mjs` A.14：日记摘要包含“验证码” → 正常解析（OK）
+- `test_notes.mjs` A.15：日记标题包含“账号密码” → 正常解析（OK）
+- `test_notes.mjs` A.10：真正登录页面（含登录表单 + CAPTCHA） → 仍返回 BLOCKED
+- `test_notes.mjs` A.16：真正验证码页面（含 CAPTCHA 图片和输入框） → 仍返回 BLOCKED
+- `test_notes.mjs` A.9：未识别页面结构 → 仍返回 STRUCTURE_MISMATCH
+- `test_notes.mjs` A.6/A.11：无列表容器 vs 容器存在但无条目 → 仍然严格区分 STRUCTURE_MISMATCH/EMPTY
 
 ## 6. P1：用真正的 YAML Parser 验证 Obsidian Frontmatter
 
@@ -253,14 +280,14 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 |----------|--------|------|------|------|
 | `test_export.mjs` | 17 | 17 | 0 | 书影音导出单元测试（回归） |
 | `test_simulation.mjs` | 7 | 7 | 0 | 模拟分页验收（200 条合成数据） |
-| `test_notes.mjs` | 28 | 28 | 0 | 日记导出自动化测试（含空列表/结构失配/登录拦截） |
+| `test_notes.mjs` | 33 | 33 | 0 | 日记导出自动化测试（含空列表/结构失配/登录拦截/BLOCKED 误判修复） |
 | `test_xlsx.mjs` | 19 | 19 | 0 | XLSX 真实解析（13 SheetJS + 6 ZIP 负向） |
 | `test_integration.mjs` | 12 | 12 | 0 | 集成测试（多格式组合导出） |
 | `test_yaml_frontmatter.mjs` | 13 | 13 | 0 | YAML Parser 真正解析验证 |
 | `node --check script.js` | - | 通过 | - | 语法检查 |
 | `node build.mjs` | - | 通过 | - | 构建单文件 Userscript，无 ESM import |
 
-总计：**96 个测试全部通过**（17 + 7 + 28 + 19 + 12 + 13），第十一轮重新验证后结果一致。
+总计：**101 个测试全部通过**（17 + 7 + 33 + 19 + 12 + 13）。
 
 ### 10.2 测试类型区分
 
@@ -273,14 +300,14 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 | 真实浏览器测试 | 需要浏览器环境 | ❌ 未执行 |
 | 真实豆瓣页面测试 | 需要真实登录态 | ❌ 未执行 |
 | Notion/Obsidian/Excel 实际导入 | 需要目标应用 | ❌ 未执行 |
-| GitHub Actions CI | 需推送到 GitHub 触发 | ❌ 未执行（本地通过） |
+| GitHub Actions CI | 需推送到 GitHub 触发 | ✅ 已执行（Run #19，所有步骤通过） |
 
 ## 11. 已知限制
 
 1. **无真实豆瓣页面验证**：HTML 样本基于历史豆瓣页面结构脱敏构建，当前豆瓣页面结构可能已变更。
 2. **无真实浏览器环境**：所有 DOM 解析测试在 Node.js + jsdom 中运行，不是真实浏览器。
 3. **无 Notion/Obsidian/Excel 实际导入验证**：无法验证生成文件在目标应用中的表现。
-4. **GitHub Actions CI 未在远程运行**：本地所有测试通过，CI 配置已添加，需推送后验证。不声称 CI 已通过。
+4. **GitHub Actions CI 已在远程运行**：最新提交 `fdd1f27` 的 Run #19 所有步骤全部通过。
 5. **npm audit 高危漏洞未修复**：`xlsx@0.18.5` 有 1 个 high severity 漏洞，上游无可用修复版本。该包仅用于开发测试，不随 Userscript 发布。
 6. **本地存储持久化未在真实浏览器中验证**：代码逻辑已加错误处理，但未在浏览器中实际测试刷新后恢复。
 
