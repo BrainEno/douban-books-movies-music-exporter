@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [arena/dc76fe76-douban-books-movies-music-expo]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建 Userscript
+        run: npm run build
+
+      - name: 语法检查 (node --check) - 源代码
+        run: node --check script.js
+
+      - name: 语法检查 (node --check) - 构建产物
+        run: node --check script.js
+
+      - name: 验证构建产物不包含 ESM import
+        run: |
+          if grep -qE 'import |from ' script.js; then
+            echo "错误：构建产物包含 ESM import 语句"
+            exit 1
+          fi
+          echo "验证通过：构建产物不包含 ESM import 语句"
+
+      - name: 书影音导出单元测试
+        run: node test_export.mjs
+
+      - name: 模拟分页验收测试
+        run: node test_simulation.mjs
+
+      - name: 日记导出自动化测试
+        run: node test_notes.mjs
+
+      - name: XLSX 真实解析测试
+        run: node test_xlsx.mjs
