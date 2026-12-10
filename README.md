@@ -1,41 +1,37 @@
-# 豆瓣书影音目录导出（多格式版：CSV / Notion / Obsidian Markdown / JSON）
+# 豆瓣账户备份工具（多格式版：CSV / Notion / Obsidian Markdown / Excel XLSX / JSON）
 
-一个用于 **批量导出豆瓣书籍、电影、音乐目录** 的 Userscript。  
-脚本会自动翻页、抓取详情页补全信息，并导出为：
+一个用于 **批量导出豆瓣个人账户数据** 的 Userscript。
+脚本会自动翻页、抓取详情页补全信息，并导出为多种格式，适合整理个人豆瓣目录、迁移到 Notion/Obsidian、做长期归档和备份。
 
-- 通用表格 `CSV`
-- 可直接导入 `Notion` 的 `CSV`
-- `Obsidian Markdown`（带 YAML frontmatter，适合知识库归档）
-- `JSON` 备份文件
-
-适合整理个人豆瓣目录、迁移到 Notion、做长期归档和备份。
-
-脚本支持多语言条目（含日语等），并在导出前提供**字段预选**，可勾选只导出需要的列。
+脚本支持多语言条目（含日语等），并在导出前提供**字段预选**和**格式预选**，可勾选只导出需要的列和文件格式。
 
 ---
 
 ## 功能特性
 
 - 支持导出：
-  - 豆瓣书籍
-  - 豆瓣电影
-  - 豆瓣音乐（专辑）
+  - 豆瓣书籍（读过 / 想读）
+  - 豆瓣电影（看过 / 想看）
+  - 豆瓣音乐（听过 / 想听）
+  - 豆瓣日记（个人主页与日记列表页入口）
 - 支持导出：
   - 已标记（读过 / 看过 / 听过）
   - 想读 / 想看 / 想听
 - 自动翻页抓取完整目录
 - 自动访问详情页补充字段
 - 导出前自动排序，便于在 Notion 中归档查看
-- 导出前字段预选，勾选只导出需要的列（标题/Name 为必需字段，不可取消）
+- 导出前**字段预选**，勾选只导出需要的列（标题/Name 为必需字段，不可取消）
+- 导出前**格式预选**，勾选要生成的文件格式（表格 CSV / Notion CSV / Obsidian Markdown / Excel XLSX / JSON，可多选）
 - 同时生成：
   - 普通表格 CSV（带 UTF-8 BOM，Excel 打开中文不乱码）
   - Notion 专用 CSV（带 UTF-8 BOM，Notion 会自动剥离 BOM）
-  - Obsidian Markdown（带 YAML frontmatter，适合知识库归档）
+  - Obsidian Markdown（带 YAML frontmatter，适合知识库归档；日记条目每篇生成独立 Markdown 文件）
+  - Excel XLSX（真正的 Excel 二进制格式，可被 Excel / Numbers / Google Sheets / SheetJS 等真实解析库打开）
   - JSON 备份文件
 - 多语言条目支持（含日语、繁体中文），自动检测编码异常并标记
 - CSV 公式注入防护（以 =、+、-、@ 开头的单元格前置制表符）
 - 导出进度断点恢复（浏览器刷新/意外关闭后可继续，不重复抓取已完成条目）
-- 反爬虫伪装：浏览器 User-Agent、请求间隔限速、429 限流响应处理，降低被豆瓣识别为脚本的风险
+- 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止，避免给豆瓣服务器造成负担
 
 ---
 
@@ -130,10 +126,11 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 1. 打开你的豆瓣个人主页。
 2. 页面右下角会出现导出面板。
 3. 选择导出格式：
-   - 全部导出（表格 CSV + Notion CSV + Obsidian Markdown + JSON）
+   - 全部导出（表格 CSV + Notion CSV + Obsidian Markdown + Excel XLSX + JSON）
    - 只导出表格 CSV
    - 只导出 Notion CSV
    - 只导出 Obsidian Markdown
+   - 只导出 Excel XLSX
    - 只导出 JSON
 4. 点击对应按钮开始导出：
    - 导出读过的书 / 想读
@@ -173,6 +170,8 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 - `douban-book-collect-YYYYMMDD.csv`
 - `douban-book-collect-YYYYMMDD.notion.csv`
+- `douban-book-collect-YYYYMMDD.obsidian.md`（日记会生成多个独立文件，如 `日记标题-1001.md`）
+- `douban-book-collect-YYYYMMDD.xlsx`
 - `douban-book-collect-YYYYMMDD.json`
 
 电影和音乐同理。
@@ -184,6 +183,14 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
   - 适合 Excel / Numbers / Google Sheets
 - `.notion.csv`
   - 适合直接导入 Notion
+- `.obsidian.md`
+  - Obsidian Markdown，带 YAML frontmatter
+  - 适合知识库归档
+  - 日记条目每篇生成独立 Markdown 文件，文件名包含日记 ID，避免重名覆盖
+- `.xlsx`
+  - 真正的 Excel 二进制格式
+  - 可被 Excel / Numbers / Google Sheets / SheetJS 等真实解析库打开
+  - 非 CSV 伪装，支持公式注入防护和中文/日文特殊字符
 - `.json`
   - 作为完整原始备份
   - 便于后续重新清洗或写转换脚本
@@ -247,28 +254,35 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ## 仓库文件
 
-- `script.js`：主脚本文件
+- `script.js`：最终可安装的 Userscript 构建产物（单文件，无 ESM import）
+- `src/userscript-entry.js`：Userscript 源代码入口，显式导入 src/note-parser.mjs 和 src/xlsx-builder.mjs
+- `src/note-parser.mjs`：日记解析模块，供 script.js 和测试共同导入
+- `src/xlsx-builder.mjs`：XLSX 构建模块，支持 CRC32、通用列名、文本/数值字段区分
+- `src/export-pure.mjs`：独立纯逻辑模块，从 script.js 提取
+- `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
+- `test_export.mjs`：书影音导出自动化测试（17 个测试）
+- `test_simulation.mjs`：模拟验收测试（7 个场景）
+- `test_notes.mjs`：日记导出自动化测试（33 个测试，调用 src/note-parser.mjs，含空列表/结构失配/登录拦截/BLOCKED 误判修复）
+- `test_xlsx.mjs`：XLSX 真实解析测试（19 个测试，含 13 个 SheetJS 读取测试 + 6 个 ZIP 负向测试）
+- `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
+- `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
 - `README.md`：使用说明
+- `VERIFICATION_REPORT.md`：验收报告
 
----
-
-## 适合继续扩展的方向
-
-已实现：
+## 已实现功能
 
 - 支持豆列 / 书单导出（浮窗面板直接入口）
+- 支持豆瓣日记导出（个人主页与日记列表页入口）
 - 多语言条目支持（含日语等，强制 UTF-8 解码）
 - 导出前字段预选（勾选只导出需要的列）
-
-后续可继续扩展为：
-
-- 支持 Excel (.xlsx) 直接输出
-- 支持 Obsidian Markdown 导出
-- 支持按标签 / 评分 / 年份筛选导出
-- 支持导出 Markdown 或 HTML
-- 发布到 GreasyFork / OpenUserJS 等用户脚本平台
-
----
+- 导出前格式预选（勾选要生成的文件格式，可多选）
+- 支持 Excel (.xlsx) 直接输出（真正的 XLSX 二进制格式，带 CRC32 校验）
+- 支持 Obsidian Markdown 导出（日记每篇独立文件，带 YAML frontmatter）
+- CSV 公式注入防护
+- 导出进度断点恢复
+- 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止
+- 构建流程：esbuild 打包源代码为单文件 Userscript，无 ESM import
+- CI：GitHub Actions 自动执行构建、语法检查和全部测试
 
 ## License
 

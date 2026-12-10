@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [arena/dc76fe76-douban-books-movies-music-expo]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建 Userscript
+        run: npm run build
+
+      - name: 语法检查 (node --check) - 构建产物
+        run: node --check script.js
+
+      - name: 验证构建产物不包含 ESM import
+        run: |
+          if grep -qE 'import |from ' script.js; then
+            echo "错误：构建产物包含 ESM import 语句"
+            exit 1
+          fi
+          echo "验证通过：构建产物不包含 ESM import 语句"
+
+      - name: 构建产物一致性检查
+        run: |
+          # 验证入口文件导入所有直接依赖的生产模块（入口自身不导入自身）
+          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder"
+          for mod in $EXPECTED_IMPORTS; do
+            if ! grep -q "$mod" src/userscript-entry.js; then
+              echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
+              exit 1
+            fi
+          done
+          echo "验证通过：src/userscript-entry.js 导入所有直接依赖的生产模块"
+
+          # 验证 export-builder 导入 export-pure（传递依赖链完整性）
+          if ! grep -q "export-pure" src/export-builder.mjs; then
+            echo "错误：src/export-builder.mjs 未导入生产模块 export-pure"
+            exit 1
+          fi
+          echo "验证通过：src/export-builder.mjs 导入 export-pure"
+
+          # 验证构建入口存在且可被 esbuild 打包
+          if [ ! -f src/userscript-entry.js ]; then
+            echo "错误：构建入口 src/userscript-entry.js 不存在"
+            exit 1
+          fi
+          echo "验证通过：构建入口存在"
+
+          # 验证构建产物与源代码一致（构建产物不应含未打包的 ESM import）
+          if grep -qE '^import |^export ' script.js; then
+            echo "错误：构建产物包含未打包的 ESM import/export 语句"
+            exit 1
+          fi
+          echo "验证通过：构建产物不包含未打包的 ESM 语句"
+
+      - name: 运行完整测试套件
+        run: npm test
