@@ -576,15 +576,14 @@ if (failed > 0) {
   console.log('所有日记导出测试通过。\n');
 }
 
-console.log('===== 需要真实浏览器环境的测试（未执行）=====');
-console.log('以下测试需要真实浏览器环境，无法在 Node.js 中直接运行：');
-console.log('- 真实豆瓣日记列表页 DOM 解析验证');
-console.log('- 真实豆瓣日记详情页 DOM 解析验证');
-console.log('- GM_xmlhttpRequest / fetch 真实网络请求');
-console.log('- localStorage 实际浏览器环境持久化');
-console.log('- 字段选择模态框交互（promptFieldSelection）');
-console.log('- 格式选择模态框交互（promptFormatSelection）');
-console.log('- resume/restart 对话框交互（promptResumeOrRestart）');
-console.log('- 实际 CSV/Markdown/JSON 文件下载和导入验证');
-console.log('- 真实浏览器刷新/意外关闭后的断点恢复验证');
+console.log('===== 浏览器环境测试覆盖情况 =====');
+console.log('以下环节已由 test_e2e.mjs（jsdom 加载真实 script.js 产物）覆盖：');
+console.log('- 日记列表页 / 详情页 DOM 解析在生产调用链上的接线');
+console.log('- GM_xmlhttpRequest 网络请求');
+console.log('- localStorage 持久化');
+console.log('- 字段/格式选择模态框、resume/restart 对话框交互');
+console.log('- 实际 Markdown / CSV / JSON 文件生成与下载触发');
+console.log('- 浏览器刷新/意外关闭后的断点恢复');
+console.log('仍需真实浏览器与线上账号验证：');
+console.log('- 豆瓣线上日记页真实 DOM 结构（e2e 夹具为手工构造）');
 console.log('- 用户真实登录态下的豆瓣日记测试');

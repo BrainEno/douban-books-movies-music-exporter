@@ -2,6 +2,7 @@
   "scripts": {
     "lint": "node --check script.js",
     "test": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs",
+    "test:e2e": "node test_e2e.mjs",
     "build": "node build.mjs"
   },
   "devDependencies": {

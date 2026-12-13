@@ -448,12 +448,16 @@ if (failed > 0) {
   console.log('所有测试通过。\n');
 }
 
-console.log('===== 需要浏览器环境的测试（未执行，标记为未执行）=====');
-console.log('以下测试需要真实浏览器环境，无法在 Node.js 中直接运行：');
+console.log('===== 浏览器环境测试覆盖情况 =====');
+console.log('以下环节已由 test_e2e.mjs（jsdom 加载真实 script.js 产物）覆盖：');
 console.log('- DOM 解析（parseCurrentPageItems, parseDetailByMedia）');
-console.log('- GM_xmlhttpRequest / fetch 网络请求');
-console.log('- localStorage 状态持久化（实际浏览器环境）');
+console.log('- GM_xmlhttpRequest 网络请求');
+console.log('- localStorage 状态持久化');
 console.log('- 字段选择模态框交互（promptFieldSelection）');
+console.log('- 格式选择模态框交互（promptFormatSelection）');
 console.log('- resume/restart 对话框交互（promptResumeOrRestart）');
-console.log('- 实际 CSV 文件下载和 Notion/Excel 导入验证');
+console.log('- 实际 CSV / XLSX / Markdown / JSON 文件生成与下载触发');
 console.log('- 浏览器刷新/意外关闭后的断点恢复');
+console.log('仍需真实浏览器与线上账号验证：');
+console.log('- 豆瓣线上页面真实 DOM 结构（e2e 夹具为手工构造）');
+console.log('- 导入 Notion / Excel / Obsidian 后的实际效果');
