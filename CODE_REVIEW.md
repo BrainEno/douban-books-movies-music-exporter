@@ -367,7 +367,7 @@ CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同
 | P0-4 | 原始信息列 `[object Object]` | ✅ 已修 | `toCellText()` + E2E.5 |
 | P0-5 | 重试成功的条目被丢弃 | ✅ 已修 | `mergeItemsIntoState` / `fetchStatusRank` + E2E.10 |
 | P0-6 | 一次 QuotaExceeded 中断整轮 | ✅ 已修 | 新增 `src/state.mjs` 三级降级 + E2E.11–14 / test_state |
-| P0-7 | 根因：入口是回粘的 esbuild 产物（双实现漂移） | ✅ 结构性消除 | 入口 2745→2346 行，删 ~399 行重复实现，对话框与导出层共用同一 schema |
+| P0-7 | 根因：入口是回粘的 esbuild 产物（双实现漂移） | ✅ 结构性消除 | 入口 2745→2344 行，删 ~399 行重复实现，对话框与导出层共用同一 schema |
 | P1-1 | 模板字符串里的字面 `\\u` 转义 | ✅ 已修 | — |
 | P1-2 | 面板无 XLSX 选项（README 承诺落空） | ✅ 已修 | E2E.18 |
 | P1-3 | `getNotionHeaders` 就地改入参 | ✅ 已修 | `Set` 拷贝 |
