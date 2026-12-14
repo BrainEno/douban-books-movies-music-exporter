@@ -116,11 +116,45 @@ export function toCellText(value) {
 }
 
 // 统一的字段取值入口：mediaType 由 media 派生，其它字段直接读取并按类型序列化。
+// 把"图片 / 视频 / 关联条目"这类对象数组压成一个人类可读、表格可粘的字符串。
+// 用 ' | ' 而不是 ','：豆瓣 alt 文本里逗号很多，拆列会毁掉 Notion 的 multi-select。
+function linkArrayToText(list, labelKeys) {
+  if (!Array.isArray(list) || !list.length) return '';
+  return list
+    .map((entry) => {
+      if (!entry) return '';
+      if (typeof entry === 'string') return entry;
+      const label = labelKeys.map((k) => entry[k]).find((v) => v && String(v).trim());
+      const url = entry.url || entry.link || entry.href || '';
+      if (!url) return label ? String(label) : '';
+      return label && String(label) !== String(url) ? `${label}: ${url}` : String(url);
+    })
+    .filter(Boolean)
+    .join(' | ');
+}
+
 export function getFieldValue(item, fieldId) {
   if (!item || typeof item !== 'object') return '';
   if (fieldId === 'mediaType') {
     const alias = toCellText(item.mediaType);
     return alias !== '' ? alias : resolveItemMediaType(item);
+  }
+  // 日记专属字段。审计发现（CODE_REVIEW.md §9）：FIELD_SCHEMA 原来**完全没有这几列**，
+  // 于是"导出日记到 CSV / Notion / XLSX"拿到的只有标题和链接 —— 正文、标签、
+  // 发布时间、图片全部丢失，导入 Notion 后是一堆空页。
+  if (fieldId === 'bodyMarkdown') {
+    const body = item.bodyMarkdown || item.bodyText || '';
+    return typeof body === 'string' ? body : toCellText(body);
+  }
+  if (fieldId === 'tags') {
+    return Array.isArray(item.tags) ? item.tags.filter(Boolean).join(' / ') : toCellText(item.tags);
+  }
+  if (fieldId === 'images') return linkArrayToText(item.images, ['alt', 'title']);
+  if (fieldId === 'videos') return linkArrayToText(item.videos, ['title', 'alt']);
+  if (fieldId === 'embeddedLinks') return linkArrayToText(item.embeddedLinks, ['text', 'title']);
+  if (fieldId === 'publishedAt') {
+    // 日记的发布时间字段名历史上叫 publishedAt；缺失时退回 dateText（列表页可能抓到）
+    return toCellText(item.publishedAt || item.dateText || '');
   }
   return toCellText(item[fieldId]);
 }
@@ -156,12 +190,34 @@ export const FIELD_SCHEMA = [
   { id: 'fetchError', label: '抓取错误 / Fetch Error', spreadsheetKey: 'fetchError', notionKey: 'Fetch Error' },
 ];
 
+// ============================================================
+// 日记专属字段（只在本次导出的条目里真的存在日记时才加入表头）
+//
+// 为什么不塞进 FIELD_SCHEMA 常驻：书影音条目这些列 100% 是空的，
+// 24 列里凭空多出 6 列空值，无论是 Excel 筛选还是 Notion 属性表都只会添乱。
+// 所以由 getSpreadsheetHeaders/getNotionHeaders 根据 includeNoteFields 决定是否出现。
+// ============================================================
+export const NOTE_FIELD_SCHEMA = [
+  { id: 'bodyMarkdown', label: '正文 / Body', spreadsheetKey: 'bodyMarkdown', notionKey: 'Body' },
+  { id: 'publishedAt', label: '发布时间 / Published At', spreadsheetKey: 'publishedAt', notionKey: 'Published At' },
+  { id: 'tags', label: '标签 / Tags', spreadsheetKey: 'tags', notionKey: 'Tags' },
+  { id: 'images', label: '图片链接 / Image URLs', spreadsheetKey: 'images', notionKey: 'Image URLs' },
+  { id: 'videos', label: '视频链接 / Video URLs', spreadsheetKey: 'videos', notionKey: 'Video URLs' },
+  { id: 'embeddedLinks', label: '关联条目 / Linked Subjects', spreadsheetKey: 'embeddedLinks', notionKey: 'Linked Subjects' },
+];
+
+export const NOTE_FIELD_IDS = new Set(NOTE_FIELD_SCHEMA.map((f) => f.id));
+
+function effectiveSchema(options) {
+  return options && options.includeNoteFields ? FIELD_SCHEMA.concat(NOTE_FIELD_SCHEMA) : FIELD_SCHEMA;
+}
+
 export const REQUIRED_FIELD_IDS = new Set(
   FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id),
 );
 
-export function getSpreadsheetHeaders(selectedFields) {
-  return FIELD_SCHEMA.filter(
+export function getSpreadsheetHeaders(selectedFields, options) {
+  return effectiveSchema(options).filter(
     (f) => !selectedFields || selectedFields.has(f.id),
   ).map((f) => ({
     key: f.spreadsheetKey,
@@ -169,13 +225,14 @@ export function getSpreadsheetHeaders(selectedFields) {
   }));
 }
 
-export function getNotionHeaders(selectedFields) {
+export function getNotionHeaders(selectedFields, options) {
   // 必须拷贝：早期实现把必填字段 add 进调用方传入的 Set，
   // 导致用户"只勾选 Comment"也会导出 title/summary（实测 P1-3）。
+  const schema = effectiveSchema(options);
   const effectiveFields =
-    selectedFields ? new Set(selectedFields) : new Set(FIELD_SCHEMA.map((f) => f.id));
+    selectedFields ? new Set(selectedFields) : new Set(schema.map((f) => f.id));
   REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-  return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
+  return schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
     key: f.notionKey,
     label: f.label,
   }));
@@ -195,20 +252,22 @@ export function validateSelectedFields(selectedFields) {
 // 构建 CSV 行数据
 // ============================================================
 
-export function buildSpreadsheetRows(items) {
+export function buildSpreadsheetRows(items, options) {
+  const schema = effectiveSchema(options);
   return items.map((item) => {
     const row = {};
-    FIELD_SCHEMA.forEach((f) => {
+    schema.forEach((f) => {
       row[f.spreadsheetKey] = getFieldValue(item, f.id);
     });
     return row;
   });
 }
 
-export function buildNotionRows(items) {
+export function buildNotionRows(items, options) {
+  const schema = effectiveSchema(options);
   return items.map((item) => {
     const row = {};
-    FIELD_SCHEMA.forEach((f) => {
+    schema.forEach((f) => {
       row[f.notionKey] = getFieldValue(item, f.id);
     });
     return row;

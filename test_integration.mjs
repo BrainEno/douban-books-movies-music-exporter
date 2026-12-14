@@ -13,6 +13,7 @@ import {
 import { buildXlsx } from './src/xlsx-builder.mjs';
 import { validateXlsxZip, dataUrlToBytes } from './src/xlsx-builder.mjs';
 import { buildSpreadsheetRows, buildNotionRows } from './src/export-pure.mjs';
+import { parseZip, zipEntryText } from './src/zip-builder.mjs';
 
 // Mock Blob 和 URL.createObjectURL（仅供测试使用，不影响业务逻辑）
 globalThis.Blob = class Blob {
@@ -25,6 +26,12 @@ globalThis.Blob = class Blob {
 };
 globalThis.URL = globalThis.URL || {};
 globalThis.URL.createObjectURL = (blob) => `blob:mock://${blob.size}`;
+
+import { FIELD_SCHEMA as FS, NOTE_FIELD_SCHEMA as NFS } from './src/export-pure.mjs';
+const FIELD_SCHEMA_FOR_TEST = FS.map((f) => f.id);
+const NOTE_FIELDS_FOR_TEST = NFS.map((f) => f.id);
+// 默认勾选 = 全部字段（生产里对应对话框默认全选）
+const defaultFields = () => new Set([...FIELD_SCHEMA_FOR_TEST, ...NOTE_FIELDS_FOR_TEST]);
 
 let passed = 0;
 let failed = 0;
@@ -547,6 +554,106 @@ test('I.12 混合书影音和日记数据导出', () => {
 // ============================================================
 // 测试总结
 // ============================================================
+
+
+// ============================================================
+// I. Word 导出与 Markdown 打包（阶段 6）
+// ============================================================
+
+console.log('\n--- I. Word 导出与 Markdown 打包 ---');
+
+const NOTE_A = {
+  media: 'note', mediaType: 'note', subjectId: '2001', title: '春天的第一次搬家',
+  link: 'https://www.douban.com/note/2001/', publishedAt: '2023-01-05 12:30',
+  tags: ['搬家', '阅读'], images: [{ url: 'https://img3.doubanio.com/p1.jpg', alt: '纸箱' }],
+  bodyMarkdown: '今天把**箱子**全拆了。\n\n- 第一件：笔记本', fetchStatus: 'completed',
+};
+const NOTE_B = Object.assign({}, NOTE_A, { subjectId: '2002', title: '第二篇日记', bodyMarkdown: '第二篇\n正文。' });
+const BOOK_X = { media: 'book', subjectId: '100001', title: '三体', creators: '刘慈欣', link: 'https://book.douban.com/subject/100001/', status: '读过', fetchStatus: 'completed' };
+
+test('I.1 EXPORT_FORMATS 暴露 docx（新增格式没漏进枚举就等于面板里有选项但导出没实现）', () => {
+  assert.equal(EXPORT_FORMATS.DOCX, 'docx');
+});
+
+test('I.2 勾选 docx → 产出 .docx 字节（Uint8Array，以 PK 开头）', () => {
+  const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['docx']));
+  assert.ok(out.docx, `应含 docx 产物：${Object.keys(out).join(',')}`);
+  assert.match(out.docx.fileName, /\.docx$/);
+  assert.ok(out.docx.content instanceof Uint8Array, `content 类型应为 Uint8Array，实际 ${typeof out.docx.content}`);
+  assert.equal(out.docx.content[0], 0x50);
+  assert.equal(out.docx.content[1], 0x4b);
+  assert.equal(out.docx.mimeType, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  assert.equal(out.docx.stats.noteItems, 2);
+});
+
+test('I.3 未勾选 docx → 完全不构造该产物（不为省内存而骗用户）', () => {
+  const out = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet']));
+  assert.equal(out.docx, undefined);
+});
+
+test('I.4 docx 包结构可解且含两篇标题', () => {
+  const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['docx']));
+  const parsed = parseZip(out.docx.content);
+  assert.deepEqual(parsed.errors, []);
+  const doc = zipEntryText(parsed, 'word/document.xml');
+  assert.ok(doc.includes('春天的第一次搬家') && doc.includes('第二篇日记'), '两篇日记标题都应在文档里');
+  assert.ok(doc.includes('箱子'), '正文应在文档里');
+  assert.ok(!doc.includes('**箱子**'), 'Markdown 标记不应漏进 Word 正文');
+});
+
+test('I.5 多篇 Markdown 打成一个 zip（旧行为是 N 次下载 + 浏览器拦截）', () => {
+  const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['obsidian']));
+  const bundle = out.obsidian.bundle;
+  assert.ok(bundle, '两篇以上应产出 bundle');
+  assert.match(bundle.fileName, /\.obsidian\.zip$/);
+  const parsed = parseZip(bundle.content);
+  assert.deepEqual(parsed.errors, []);
+  const names = parsed.entries.map((e) => e.name);
+  assert.equal(names.filter((n) => n.endsWith('.md')).length, 2, names.join(','));
+  assert.ok(names.some((n) => n.endsWith('README.txt')), '包内要有使用说明');
+  const readme = zipEntryText(parsed, names.find((n) => n.endsWith('README.txt')));
+  assert.match(readme, /解压后/);
+});
+
+test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退）', () => {
+  const out = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['obsidian']));
+  assert.equal(out.obsidian.bundle, null);
+  assert.equal(out.obsidian.files.length, 1);
+});
+
+test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含', () => {
+  const noteOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet', 'notion']));
+  const noteCsv = noteOut.spreadsheet.content;
+  assert.match(noteCsv, /正文 \/ Body/, '日记 CSV 表头应含正文列');
+  assert.match(noteCsv, /箱子/, 'CSV 里应有正文内容');
+  assert.match(noteOut.notion.content, /标签 \/ Tags/);
+
+  const bookOut = createDownloads([BOOK_X], 'book', 'collect', defaultFields(), new Set(['spreadsheet', 'notion']));
+  assert.ok(!/正文 \/ Body/.test(bookOut.spreadsheet.content), '书影音 CSV 不应出现空的正文列');
+  assert.ok(!/标签 \/ Tags/.test(bookOut.notion.content), '书影音 Notion 不应出现空的标签列');
+});
+
+test('I.8 用户取消勾选"正文"后，正文列就真的不出现（勾选集必须参与过滤）', () => {
+  const picked = new Set(FIELD_SCHEMA_FOR_TEST.filter((id) => id !== 'bodyMarkdown'));
+  const out = createDownloads([NOTE_A], 'note', 'note', picked, new Set(['spreadsheet']));
+  assert.ok(!/正文 \/ Body/.test(out.spreadsheet.content), '取消勾选后仍导出正文 = 字段选择形同虚设');
+  assert.match(out.spreadsheet.content, /三体|标题 \/ Name/);
+});
+
+test('I.9 混排（日记+书影音）时 Word 文档分两节且统计正确', () => {
+  const out = createDownloads([NOTE_A, BOOK_X], 'mixed', 'doulist', defaultFields(), new Set(['docx']));
+  const parsed = parseZip(out.docx.content);
+  const doc = zipEntryText(parsed, 'word/document.xml');
+  assert.ok(doc.includes('书影音条目'), '应有书影音小节');
+  assert.ok(doc.includes('三体'));
+  assert.equal(out.docx.stats.noteItems, 1);
+  assert.equal(out.docx.stats.subjectItems, 1);
+});
+
+test('I.10 空格式集合/空字段仍然抛错（回归保护）', () => {
+  assert.throws(() => createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set()), /至少需要选择一个导出格式/);
+  assert.throws(() => createDownloads([NOTE_A], 'note', 'note', new Set(), new Set(['docx'])), /至少需要选择一个字段/);
+});
 
 console.log(`\n===== 集成测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 

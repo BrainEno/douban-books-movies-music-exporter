@@ -546,3 +546,72 @@ node test_e2e   # 13 场景 / 25 断言 / 0 失败（新增 E2E.21–E2E.25）
 3. 抓取控制面目前只有「停止本轮」，没有「暂停/继续」；`createCancellationToken` 已支持，UI 未接。
 4. 选择记忆只写 `localStorage`，未做跨设备/`GM_setValue` 同步（`GM_getValue` 在部分环境不可用）。
 5. IndexedDB 存档层、`xlsx` 依赖换源（见 §7.6）仍未动。
+---
+
+## 9. 阶段 4：导出格式实测矩阵 + Word（.docx）+ Markdown 打包（2026-12-14）
+
+本轮目标（用户提出）：以"最终用户体验"为标准，核对**日记/日志导出**是否真能产出
+Markdown、Word、Notion 等不同格式。做法是逐格式实测，而不是读代码点头。
+
+### 9.1 审计结论：4 个真实缺陷（都已修复）
+
+| # | 实测发现 | 证据 | 修复 |
+|---|---|---|---|
+| A-1 | **没有 Word 导出**。`EXPORT_FORMATS`（`src/export-builder.mjs:33`）只有 `all/spreadsheet/notion/obsidian/json/xlsx` | 跑 `createDownloads({formats:['all']})` 看返回键名：无 `docx` | 新增 `src/docx-builder.mjs`（649 行）与 `EXPORT_FORMATS.DOCX` |
+| A-2 | **日记正文进不了表格类格式**。CSV/XLSX/Notion 的行构造器只读 `FIELD_SCHEMA`，日记的 `bodyMarkdown/tags/images/videos/embeddedLinks/publishedAt` 不在表里 → 导出的日记行只有标题+链接，正文整列缺失 | 用真实日记夹具走 `buildCsvRowsSync`，非空列只有 `title/mediaType/author/link/subjectId/fetchStatus` | `NOTE_FIELD_SCHEMA`（6 列）+ 表头/行构造器 `options.includeNoteFields` |
+| A-3 | 字段对话框没有这些列，用户无从勾选（`collectFieldOptions()` 不带参数） | 读 `promptFieldSelection` 调用点 | 对话框接收 `selectedMedia` 追加日记列；`FIELD_PREF_VERSION`（`src/userscript-entry.js:123`）1→2，`createSelectionMemory` 读到 `schemaVersion` 不符就整份丢弃并提示"字段定义已更新，本次恢复默认选择"（`src/dialog.mjs:476`） —— 否则用户沿用旧勾选时 `selectedFields` 会把新列静默过滤掉 |
+| A-4 | **Markdown 导出 = N 次 `a.click()`**，每次 `sleep(800)`：100 篇日记 ≈ 80 秒，Chrome 还会弹"该网站想要下载多个文件"并拦掉后面的 | 读 `src/userscript-entry.js` 的 obsidian 分支 | 多篇打成 **1 个 `.obsidian.zip`**（内含 `README.txt` 解压说明），单次下载 |
+
+顺带清掉一处长期隐患：ZIP/CRC32 的字节级代码原先在 `xlsx-builder.mjs` 里内联一份，
+现抽出 `src/zip-builder.mjs` 作为唯一实现，docx/xlsx/markdown 包共用。
+理由见 §8.5 —— 这类代码"自己验自己"最危险。
+
+### 9.2 各格式实测矩阵（本轮结束时的状态）
+
+| 格式 | 日记正文 | 校验层次（诚实口径） |
+|---|---|---|
+| Markdown `.md` | ✅ YAML frontmatter + 正文 + 图片/视频/关联条目/标签 | jsdom E2E（场景 10）+ 断言 frontmatter 转义与标签引号 |
+| Markdown 包 `.obsidian.zip` | ✅ 每篇一条目，单文件交付 | `parseZip` + 读回条目文本 + README 存在（E2E.7/8/9、I.5） |
+| **Word `.docx`（新）** | ✅ 标题层级/粗斜体/删除线/列表/引用/代码块/超链接/图片链接/标签/统计 | **三层**：OPC 结构自校验 → 独立 XML 解析器（jsdom DOMParser）判良构 → **mammoth 真实读回**（E.1–E.10、F.1–F.4、I.2/I.9、E2E.26/27） |
+| CSV / TSV | ✅ 新增 6 列（仅当导出含日记） | I.7 + E2E.29 + 场景 14 实际字节 |
+| XLSX | ✅ 同上 | SheetJS 读回（E2E.5、XLSX.6–16）+ ZIP 层（Z.5.2） |
+| Notion CSV | ✅ 双语列名 `正文 / Body`、`标签 / Tags` | E2E.28（表头 + 单元格正文） |
+| Notion 页面导入 | ⚠️ 只到 CSV 交付；**没有**直接写 Notion 的 API 通路 | 见 §9.4 |
+| JSON | ✅ 全字段（17 键） | 既有单测 |
+| Google Drive 直传 | ❌ 仍无 | 见 §9.4 |
+
+### 9.3 为"能打开"补的验证强度（不是新增功能，是防止假绿）
+
+- `test_docx.mjs` 引入 **mammoth@1.8.0**（仅 devDependency，不进打包产物；
+  它自己的公告 GHSA-rmjr-87wv-gf87 是"解析不可信 docx 时目录穿越"，本仓库只解析
+  **自己生成**的包且不解压落盘 → 对本用法无影响）。
+  mammoth 在写代码阶段抓到 2 个真缺陷：行首 `*`/`_` 被当强调起始导致正文被切碎、
+  有序列表 `1)` 形式不被识别 —— 两者都不是断言写错。
+- `xmlParseError()` 用浏览器同款 XML 解析器判断每个 XML 部件，避免"用自研正则
+  验证自研转义"。`&` 不转义在纯字符串断言里看起来人畜无害，按 XML 规范却是非法
+  实体引用，Word 会直接报"文档已损坏"。
+- 变异验证（本轮 5 处，全部被抓住）：
+  N1 docx 退化为 base64 字符串 → I.2/I.4/I.9；
+  N2 `includeNoteFields` 恒为 false → I.7；
+  N3 字段对话框不追加日记列 → E2E.28/29（2 失败）；
+  N4 `buildMarkdownBundle` 恒返回 null → I.5；
+  N5 URL 的 `&` 不转义 → B.6/C.6/F.1/F.2（4 条）。
+- 规模（`git diff --numstat` 去掉 `script.js` 与 `package-lock.json`，两者都是生成物，不计入）：
+  新增文件 1,813 行（`src/zip-builder.mjs` 319 + `src/docx-builder.mjs` 649 +
+  `test_zip_builder.mjs` 260 + `test_docx.mjs` 585），改写 src +255/−203、
+  改写 tests +318/−9、文档 +68。合计 **+2,454 行手写代码**。测试计数：`npm test` 全绿
+  （ZIP 25、Word 50、导出纯逻辑 40、集成 22…），`test_e2e.mjs` 30/30。
+
+### 9.4 明确不做（以及为什么）
+
+1. **Google Drive / Notion API 直传**：会话里连了 `google_drive`/`notion` 连接器，
+   但交付物是**浏览器端油猴脚本**，直传意味着把 OAuth 授权、token 刷新、
+   跨域 CSP 全部塞进用户在豆瓣页面里跑的脚本 —— 复杂度与安全面都超过收益。
+   现在的形态（Notion 专用 CSV + 说明）是可导入的最优交付；若要直传，应该做成
+   服务端/CLI 步骤，而不是油猴脚本。`gdrive-export.md` 仍是文档，不是功能。
+2. **图片二进制内嵌进 docx**：豆瓣 CDN 与页面 CSP 让脚本在 douban.com 源里
+   fetch 不到图片，强行内嵌只会变成"必须新开标签页+用户手势"的伪功能。
+   现在写**可点击的图片链接 + 图注**（`stats.imageLinks`），Word 里可一键打开。
+3. **docx 页码/编号列表的 `numbering.xml`**：项目符号已实现，编号列表按 Word 默认
+   渲染；补 `numbering.xml` 只影响"缩进悬挂"这类排版细节，代价是再多一个部件
+   与一套 ID 生命周期，留待后续。

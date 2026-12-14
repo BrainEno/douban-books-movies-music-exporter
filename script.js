@@ -89,11 +89,35 @@ var doubanExporter = (() => {
     if (typeof value === "function" || typeof value === "symbol") return String(value);
     return String(value);
   }
+  function linkArrayToText(list, labelKeys) {
+    if (!Array.isArray(list) || !list.length) return "";
+    return list.map((entry) => {
+      if (!entry) return "";
+      if (typeof entry === "string") return entry;
+      const label = labelKeys.map((k) => entry[k]).find((v) => v && String(v).trim());
+      const url = entry.url || entry.link || entry.href || "";
+      if (!url) return label ? String(label) : "";
+      return label && String(label) !== String(url) ? `${label}: ${url}` : String(url);
+    }).filter(Boolean).join(" | ");
+  }
   function getFieldValue(item, fieldId) {
     if (!item || typeof item !== "object") return "";
     if (fieldId === "mediaType") {
       const alias = toCellText(item.mediaType);
       return alias !== "" ? alias : resolveItemMediaType(item);
+    }
+    if (fieldId === "bodyMarkdown") {
+      const body = item.bodyMarkdown || item.bodyText || "";
+      return typeof body === "string" ? body : toCellText(body);
+    }
+    if (fieldId === "tags") {
+      return Array.isArray(item.tags) ? item.tags.filter(Boolean).join(" / ") : toCellText(item.tags);
+    }
+    if (fieldId === "images") return linkArrayToText(item.images, ["alt", "title"]);
+    if (fieldId === "videos") return linkArrayToText(item.videos, ["title", "alt"]);
+    if (fieldId === "embeddedLinks") return linkArrayToText(item.embeddedLinks, ["text", "title"]);
+    if (fieldId === "publishedAt") {
+      return toCellText(item.publishedAt || item.dateText || "");
     }
     return toCellText(item[fieldId]);
   }
@@ -123,21 +147,34 @@ var doubanExporter = (() => {
     { id: "fetchStatus", label: "\u6293\u53D6\u72B6\u6001 / Fetch Status", spreadsheetKey: "fetchStatus", notionKey: "Fetch Status" },
     { id: "fetchError", label: "\u6293\u53D6\u9519\u8BEF / Fetch Error", spreadsheetKey: "fetchError", notionKey: "Fetch Error" }
   ];
+  var NOTE_FIELD_SCHEMA = [
+    { id: "bodyMarkdown", label: "\u6B63\u6587 / Body", spreadsheetKey: "bodyMarkdown", notionKey: "Body" },
+    { id: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4 / Published At", spreadsheetKey: "publishedAt", notionKey: "Published At" },
+    { id: "tags", label: "\u6807\u7B7E / Tags", spreadsheetKey: "tags", notionKey: "Tags" },
+    { id: "images", label: "\u56FE\u7247\u94FE\u63A5 / Image URLs", spreadsheetKey: "images", notionKey: "Image URLs" },
+    { id: "videos", label: "\u89C6\u9891\u94FE\u63A5 / Video URLs", spreadsheetKey: "videos", notionKey: "Video URLs" },
+    { id: "embeddedLinks", label: "\u5173\u8054\u6761\u76EE / Linked Subjects", spreadsheetKey: "embeddedLinks", notionKey: "Linked Subjects" }
+  ];
+  var NOTE_FIELD_IDS = new Set(NOTE_FIELD_SCHEMA.map((f) => f.id));
+  function effectiveSchema(options) {
+    return options && options.includeNoteFields ? FIELD_SCHEMA.concat(NOTE_FIELD_SCHEMA) : FIELD_SCHEMA;
+  }
   var REQUIRED_FIELD_IDS = new Set(
     FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id)
   );
-  function getSpreadsheetHeaders(selectedFields) {
-    return FIELD_SCHEMA.filter(
+  function getSpreadsheetHeaders(selectedFields, options) {
+    return effectiveSchema(options).filter(
       (f) => !selectedFields || selectedFields.has(f.id)
     ).map((f) => ({
       key: f.spreadsheetKey,
       label: f.label
     }));
   }
-  function getNotionHeaders(selectedFields) {
-    const effectiveFields = selectedFields ? new Set(selectedFields) : new Set(FIELD_SCHEMA.map((f) => f.id));
+  function getNotionHeaders(selectedFields, options) {
+    const schema = effectiveSchema(options);
+    const effectiveFields = selectedFields ? new Set(selectedFields) : new Set(schema.map((f) => f.id));
     REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-    return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
+    return schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
       key: f.notionKey,
       label: f.label
     }));
@@ -151,19 +188,21 @@ var doubanExporter = (() => {
     }
     return { valid: true };
   }
-  function buildSpreadsheetRows(items) {
+  function buildSpreadsheetRows(items, options) {
+    const schema = effectiveSchema(options);
     return items.map((item) => {
       const row = {};
-      FIELD_SCHEMA.forEach((f) => {
+      schema.forEach((f) => {
         row[f.spreadsheetKey] = getFieldValue(item, f.id);
       });
       return row;
     });
   }
-  function buildNotionRows(items) {
+  function buildNotionRows(items, options) {
+    const schema = effectiveSchema(options);
     return items.map((item) => {
       const row = {};
-      FIELD_SCHEMA.forEach((f) => {
+      schema.forEach((f) => {
         row[f.notionKey] = getFieldValue(item, f.id);
       });
       return row;
@@ -874,7 +913,7 @@ var doubanExporter = (() => {
     return Boolean(gate);
   }
 
-  // src/xlsx-builder.mjs
+  // src/zip-builder.mjs
   var crc32Table = (() => {
     const table = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -898,6 +937,159 @@ var doubanExporter = (() => {
     if (text === null || text === void 0) return "";
     return String(text).replace(XML_ILLEGAL_CONTROL_RE, "");
   }
+  function escapeXmlText(text) {
+    return cleanXmlControlChars(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+  }
+  function escapeXmlUrl(url) {
+    return cleanXmlControlChars(String(url || "")).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+  }
+  function writeU16(buf, off, value) {
+    buf[off] = value & 255;
+    buf[off + 1] = value >>> 8 & 255;
+  }
+  function writeU32(buf, off, value) {
+    buf[off] = value & 255;
+    buf[off + 1] = value >>> 8 & 255;
+    buf[off + 2] = value >>> 16 & 255;
+    buf[off + 3] = value >>> 24 & 255;
+  }
+  var textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  function utf8Bytes(str) {
+    if (textEncoder) return textEncoder.encode(str);
+    const out = [];
+    const s = String(str);
+    for (let i = 0; i < s.length; i++) {
+      let c = s.codePointAt(i);
+      if (c > 65535) i++;
+      if (c < 128) out.push(c);
+      else if (c < 2048) out.push(192 | c >> 6, 128 | c & 63);
+      else if (c < 65536) out.push(224 | c >> 12, 128 | c >> 6 & 63, 128 | c & 63);
+      else out.push(240 | c >> 18, 128 | c >> 12 & 63, 128 | c >> 6 & 63, 128 | c & 63);
+    }
+    return Uint8Array.from(out);
+  }
+  function createZip(files) {
+    if (!Array.isArray(files)) throw new TypeError("createZip \u9700\u8981\u4E00\u4E2A\u6587\u4EF6\u6570\u7EC4");
+    const entries = [];
+    const seen = /* @__PURE__ */ new Set();
+    let offset = 0;
+    for (const file of files) {
+      const name = String(file && file.name ? file.name : "");
+      if (!name) throw new Error("ZIP \u5165\u53E3\u7F3A\u5C11\u6587\u4EF6\u540D");
+      if (seen.has(name)) throw new Error(`ZIP \u5165\u53E3\u540D\u91CD\u590D\uFF1A${name}`);
+      seen.add(name);
+      const data = file.data instanceof Uint8Array ? file.data : utf8Bytes(String(file.data == null ? "" : file.data));
+      const nameBytes = utf8Bytes(name);
+      const fileCrc = crc32(data);
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      let lv = 0;
+      localHeader[lv++] = 80;
+      localHeader[lv++] = 75;
+      localHeader[lv++] = 3;
+      localHeader[lv++] = 4;
+      writeU16(localHeader, lv, 20);
+      lv += 2;
+      writeU16(localHeader, lv, 2048);
+      lv += 2;
+      writeU16(localHeader, lv, 0);
+      lv += 2;
+      writeU16(localHeader, lv, 0);
+      lv += 2;
+      writeU16(localHeader, lv, 8641);
+      lv += 2;
+      writeU32(localHeader, lv, fileCrc);
+      lv += 4;
+      writeU32(localHeader, lv, data.length);
+      lv += 4;
+      writeU32(localHeader, lv, data.length);
+      lv += 4;
+      writeU16(localHeader, lv, nameBytes.length);
+      lv += 2;
+      writeU16(localHeader, lv, 0);
+      lv += 2;
+      localHeader.set(nameBytes, lv);
+      const cdEntry = new Uint8Array(46 + nameBytes.length);
+      let cv = 0;
+      cdEntry[cv++] = 80;
+      cdEntry[cv++] = 75;
+      cdEntry[cv++] = 1;
+      cdEntry[cv++] = 2;
+      writeU16(cdEntry, cv, 20);
+      cv += 2;
+      writeU16(cdEntry, cv, 20);
+      cv += 2;
+      writeU16(cdEntry, cv, 2048);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 8641);
+      cv += 2;
+      writeU32(cdEntry, cv, fileCrc);
+      cv += 4;
+      writeU32(cdEntry, cv, data.length);
+      cv += 4;
+      writeU32(cdEntry, cv, data.length);
+      cv += 4;
+      writeU16(cdEntry, cv, nameBytes.length);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU32(cdEntry, cv, 0);
+      cv += 4;
+      writeU32(cdEntry, cv, offset);
+      cv += 4;
+      cdEntry.set(nameBytes, cv);
+      entries.push({ localHeader, data, cdEntry });
+      offset += localHeader.length + data.length;
+    }
+    let cdTotalSize = 0;
+    for (const e of entries) cdTotalSize += e.cdEntry.length;
+    const cdStart = offset;
+    const eocd = new Uint8Array(22);
+    let ev = 0;
+    eocd[ev++] = 80;
+    eocd[ev++] = 75;
+    eocd[ev++] = 5;
+    eocd[ev++] = 6;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    writeU16(eocd, ev, entries.length);
+    ev += 2;
+    writeU16(eocd, ev, entries.length);
+    ev += 2;
+    writeU32(eocd, ev, cdTotalSize);
+    ev += 4;
+    writeU32(eocd, ev, cdStart);
+    ev += 4;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    const zipBytes = new Uint8Array(cdStart + cdTotalSize + eocd.length);
+    let pos = 0;
+    for (const e of entries) {
+      zipBytes.set(e.localHeader, pos);
+      pos += e.localHeader.length;
+      zipBytes.set(e.data, pos);
+      pos += e.data.length;
+    }
+    for (const e of entries) {
+      zipBytes.set(e.cdEntry, pos);
+      pos += e.cdEntry.length;
+    }
+    zipBytes.set(eocd, pos);
+    return zipBytes;
+  }
+
+  // src/xlsx-builder.mjs
   function buildXlsx(rows, headers) {
     const escapeXml = (text) => cleanXmlControlChars(
       String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&apos;")
@@ -1014,149 +1206,434 @@ var doubanExporter = (() => {
     const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + // P1-7：<t> 必须带 xml:space="preserve"，否则首尾空格会被 XML 解析器/电子表格吞掉
     sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
     const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>';
-    const contentTypesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
+    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
     const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
     const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>';
     const files = [
-      { name: "[Content_Types].xml", content: contentTypesXml },
+      { name: "[Content_Types].xml", content: contentTypesXml2 },
       { name: "_rels/.rels", content: relsXml },
       { name: "xl/workbook.xml", content: workbookXml },
       { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
       { name: "xl/worksheets/sheet1.xml", content: sheetXml },
       { name: "xl/sharedStrings.xml", content: sstXml }
     ];
-    const entries = [];
-    let offset = 0;
-    const writeU16 = (buf, off, val) => {
-      buf[off] = val & 255;
-      buf[off + 1] = val >> 8 & 255;
-    };
-    const writeU32 = (buf, off, val) => {
-      buf[off] = val & 255;
-      buf[off + 1] = val >> 8 & 255;
-      buf[off + 2] = val >> 16 & 255;
-      buf[off + 3] = val >> 24 & 255;
-    };
-    for (const file of files) {
-      const fileData = new TextEncoder().encode(file.content);
-      const fileNameBytes = new TextEncoder().encode(file.name);
-      const localHeader = new Uint8Array(30 + fileNameBytes.length);
-      let lv = 0;
-      localHeader[lv++] = 80;
-      localHeader[lv++] = 75;
-      localHeader[lv++] = 3;
-      localHeader[lv++] = 4;
-      writeU16(localHeader, lv, 20);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      const fileCrc = crc32(fileData);
-      writeU32(localHeader, lv, fileCrc);
-      lv += 4;
-      writeU32(localHeader, lv, fileData.length);
-      lv += 4;
-      writeU32(localHeader, lv, fileData.length);
-      lv += 4;
-      writeU16(localHeader, lv, fileNameBytes.length);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      localHeader.set(fileNameBytes, lv);
-      const cdEntry = new Uint8Array(46 + fileNameBytes.length);
-      let cv = 0;
-      cdEntry[cv++] = 80;
-      cdEntry[cv++] = 75;
-      cdEntry[cv++] = 1;
-      cdEntry[cv++] = 2;
-      writeU16(cdEntry, cv, 20);
-      cv += 2;
-      writeU16(cdEntry, cv, 20);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU32(cdEntry, cv, fileCrc);
-      cv += 4;
-      writeU32(cdEntry, cv, fileData.length);
-      cv += 4;
-      writeU32(cdEntry, cv, fileData.length);
-      cv += 4;
-      writeU16(cdEntry, cv, fileNameBytes.length);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU32(cdEntry, cv, 0);
-      cv += 4;
-      writeU32(cdEntry, cv, offset);
-      cv += 4;
-      cdEntry.set(fileNameBytes, cv);
-      entries.push({ localHeader, fileData, cdEntry });
-      offset += localHeader.length + fileData.length;
-    }
-    let cdTotalSize = 0;
-    for (const e of entries) {
-      cdTotalSize += e.cdEntry.length;
-    }
-    const eocd = new Uint8Array(22);
-    let ev = 0;
-    eocd[ev++] = 80;
-    eocd[ev++] = 75;
-    eocd[ev++] = 5;
-    eocd[ev++] = 6;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    writeU16(eocd, ev, files.length);
-    ev += 2;
-    writeU16(eocd, ev, files.length);
-    ev += 2;
-    writeU32(eocd, ev, cdTotalSize);
-    ev += 4;
-    writeU32(eocd, ev, offset);
-    ev += 4;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    let dataOffset = 0;
-    for (const e of entries) {
-      e.dataOffset = dataOffset;
-      dataOffset += e.localHeader.length + e.fileData.length;
-    }
-    const cdStart = dataOffset;
-    const totalSize = dataOffset + cdTotalSize + eocd.length;
-    const zipBytes = new Uint8Array(totalSize);
-    let pos = 0;
-    for (const e of entries) {
-      zipBytes.set(e.localHeader, pos);
-      pos += e.localHeader.length;
-      zipBytes.set(e.fileData, pos);
-      pos += e.fileData.length;
-    }
-    for (const e of entries) {
-      zipBytes.set(e.cdEntry, pos);
-      pos += e.cdEntry.length;
-    }
-    zipBytes.set(eocd, pos);
-    return zipBytes;
+    return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
   }
   var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+  // src/docx-builder.mjs
+  var DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  var NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  var NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  function stripLoneSurrogates(text) {
+    return String(text).replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+      ""
+    );
+  }
+  function docxEscape(text) {
+    return escapeXmlText(stripLoneSurrogates(text == null ? "" : String(text)));
+  }
+  function run(text, opts = {}) {
+    return {
+      text: stripLoneSurrogates(String(text == null ? "" : text)),
+      bold: Boolean(opts.bold),
+      italic: Boolean(opts.italic),
+      strike: Boolean(opts.strike),
+      code: Boolean(opts.code),
+      link: opts.link ? String(opts.link) : ""
+    };
+  }
+  function parseInlineMarkdown(text) {
+    const src = stripLoneSurrogates(String(text == null ? "" : text));
+    const runs = [];
+    let i = 0;
+    let plain = "";
+    const flushPlain = () => {
+      if (plain) {
+        runs.push(run(plain));
+        plain = "";
+      }
+    };
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === "!" && src[i + 1] === "[") {
+        const closeAlt = src.indexOf("]", i + 2);
+        const openParen = closeAlt > -1 ? src.indexOf("(", closeAlt) : -1;
+        const closeParen = openParen > -1 ? src.indexOf(")", openParen) : -1;
+        if (closeAlt > -1 && openParen === closeAlt + 1 && closeParen > -1) {
+          flushPlain();
+          const alt = src.slice(i + 2, closeAlt).trim();
+          const url = src.slice(openParen + 1, closeParen).trim();
+          runs.push(run(`[\u56FE\u7247] ${alt || url}`, { link: /^https?:\/\//i.test(url) ? url : "" }));
+          i = closeParen + 1;
+          continue;
+        }
+      }
+      if (ch === "[") {
+        const closeBracket = src.indexOf("]", i + 1);
+        const openParen = closeBracket > -1 ? src.indexOf("(", closeBracket) : -1;
+        const closeParen = openParen > -1 ? src.indexOf(")", openParen) : -1;
+        if (closeBracket > -1 && openParen === closeBracket + 1 && closeParen > -1) {
+          const label = src.slice(i + 1, closeBracket);
+          const url = src.slice(openParen + 1, closeParen).trim();
+          flushPlain();
+          if (/^https?:\/\//i.test(url)) {
+            runs.push(run(label || url, { link: url }));
+          } else {
+            plain += `[${label}](${url})`;
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+      if (ch === "`") {
+        const close = src.indexOf("`", i + 1);
+        if (close > i + 1) {
+          flushPlain();
+          runs.push(run(src.slice(i + 1, close), { code: true }));
+          i = close + 1;
+          continue;
+        }
+      }
+      const threeChar = src.slice(i, i + 3);
+      if (threeChar === "***" || threeChar === "___") {
+        const close = src.indexOf(threeChar, i + 3);
+        const inner = src.slice(i + 3, close);
+        if (close > i + 3 && inner.trim() && !/\s/.test(inner[0]) && !/\s/.test(inner[inner.length - 1])) {
+          flushPlain();
+          for (const r of parseInlineMarkdown(inner)) {
+            runs.push(run(r.text, { bold: true, italic: true, strike: r.strike, code: r.code, link: r.link }));
+          }
+          i = close + 3;
+          continue;
+        }
+      }
+      const twoChar = src.slice(i, i + 2);
+      let marker = "";
+      if (twoChar === "**" || twoChar === "__" || twoChar === "~~") marker = twoChar;
+      else if ((ch === "*" || ch === "_") && src[i + 1] !== ch) marker = ch;
+      if (marker) {
+        const opened = !/\s/.test(src[i + marker.length] || "");
+        const close = src.indexOf(marker, i + marker.length);
+        if (opened && close > i + marker.length && !/\s/.test(src[close - 1] || "")) {
+          const inner = src.slice(i + marker.length, close);
+          if (inner.trim()) {
+            flushPlain();
+            let forceItalic = false;
+            let body = inner;
+            if (marker === "**" && body.startsWith("*") && body.endsWith("*") && body.length > 2) {
+              body = body.slice(1, -1);
+              forceItalic = true;
+            } else if (marker === "**" && body.startsWith("*") && body.length > 1 && !/^\s/.test(body[1])) {
+              body = body.slice(1);
+              forceItalic = true;
+            }
+            const nested = parseInlineMarkdown(body);
+            for (const r of nested) {
+              runs.push(run(r.text, {
+                bold: marker === "**" ? true : r.bold,
+                italic: marker === "*" || marker === "_" || forceItalic ? true : r.italic,
+                strike: marker === "~~",
+                code: r.code,
+                link: r.link
+              }));
+            }
+            i = close + marker.length;
+            continue;
+          }
+        }
+      }
+      plain += ch;
+      i += 1;
+    }
+    flushPlain();
+    return runs;
+  }
+  function markdownToBlocks(markdown) {
+    const lines = stripLoneSurrogates(String(markdown == null ? "" : markdown)).split(/\r?\n/);
+    const blocks = [];
+    let para = [];
+    let inCode = false;
+    let codeLines = [];
+    const flushPara = () => {
+      if (!para.length) return;
+      const text = para.join(" ").trim();
+      para = [];
+      if (!text) return;
+      blocks.push({ type: "para", runs: parseInlineMarkdown(text) });
+    };
+    const pushCode = (text) => {
+      if (!String(text).trim()) return;
+      blocks.push({ type: "code", runs: [run(text, { code: true })] });
+    };
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\s+$/, "");
+      const trimmed = line.trim();
+      if (trimmed.startsWith("```")) {
+        if (inCode) {
+          pushCode(codeLines.join("\n"));
+          codeLines = [];
+          inCode = false;
+        } else {
+          flushPara();
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeLines.push(rawLine);
+        continue;
+      }
+      if (!trimmed) {
+        flushPara();
+        continue;
+      }
+      const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed);
+      if (heading) {
+        flushPara();
+        const level = Math.min(heading[1].length, 3);
+        blocks.push({ type: `heading${level}`, runs: parseInlineMarkdown(heading[2]) });
+        continue;
+      }
+      if (/^(---+|\*\*\*+|___+)$/.test(trimmed)) {
+        flushPara();
+        blocks.push({ type: "para", runs: [run("\uFF0A \uFF0A \uFF0A")] });
+        continue;
+      }
+      const bullet = /^[-*+•]\s+(.*)$/.exec(trimmed);
+      if (bullet) {
+        flushPara();
+        blocks.push({ type: "bullet", runs: parseInlineMarkdown(bullet[1]) });
+        continue;
+      }
+      const numbered = /^\d{1,3}[.)、]\s*(.*)$/.exec(trimmed);
+      if (numbered) {
+        flushPara();
+        blocks.push({
+          type: "numbered",
+          runs: parseInlineMarkdown(numbered[1]),
+          marker: /^\d{1,3}[.)、]?/.exec(trimmed)[0]
+        });
+        continue;
+      }
+      const quote = /^>\s?(.*)$/.exec(trimmed);
+      if (quote) {
+        flushPara();
+        blocks.push({ type: "quote", runs: parseInlineMarkdown(quote[1]) });
+        continue;
+      }
+      para.push(trimmed);
+    }
+    if (inCode && codeLines.length) pushCode(codeLines.join("\n"));
+    flushPara();
+    return blocks;
+  }
+  function runXml(r) {
+    const props = [];
+    if (r.bold) props.push("<w:b/><w:bCs/>");
+    if (r.italic) props.push("<w:i/><w:iCs/>");
+    if (r.strike) props.push("<w:strike/>");
+    if (r.code) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="SimSun"/><w:sz w:val="20"/>');
+    const styleForRun = [];
+    if (r.link) styleForRun.push('<w:rStyle w:val="Hyperlink"/>');
+    const rPr = styleForRun.length || props.length ? `<w:rPr>${styleForRun.join("")}${props.join("")}</w:rPr>` : "";
+    const text = `<w:t xml:space="preserve">${docxEscape(r.text)}</w:t>`;
+    return { runXml: `<w:r>${rPr}${text}</w:r>` };
+  }
+  function renderBody(blocks, opts = {}) {
+    const rels = [];
+    let nextRid = 100;
+    const ridForUrl = /* @__PURE__ */ new Map();
+    const mapping = opts.styleMap || {
+      title: "Title",
+      heading1: "Heading1",
+      heading2: "Heading2",
+      heading3: "Heading3",
+      para: "BodyText",
+      meta: "Meta",
+      quote: "Quote",
+      code: "Code",
+      bullet: "ListBullet",
+      numbered: "ListNumber"
+    };
+    const paragraphs = [];
+    let counters = { items: 0, paragraphs: 0, characters: 0, links: 0 };
+    for (const block of blocks) {
+      if (block.type === "pageBreak") {
+        paragraphs.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+        continue;
+      }
+      const styleId = mapping[block.type] || "BodyText";
+      const runsXml = [];
+      for (const r of block.runs || []) {
+        if (!r.text) continue;
+        counters.characters += r.text.length;
+        if (!r.link) {
+          runsXml.push(runXml(r).runXml);
+          continue;
+        }
+        let rid = ridForUrl.get(r.link);
+        if (!rid) {
+          rid = `rId${nextRid++}`;
+          ridForUrl.set(r.link, rid);
+          rels.push({ id: rid, url: r.link });
+          counters.links += 1;
+        }
+        const base = runXml(r).runXml;
+        runsXml.push(`<w:hyperlink r:id="${rid}">${base}</w:hyperlink>`);
+      }
+      if (!runsXml.length && block.type !== "para") continue;
+      counters.paragraphs += 1;
+      let ind = "";
+      if (block.type === "bullet") ind = '<w:ind w:left="420" w:hanging="220"/>';
+      if (block.type === "numbered") ind = '<w:ind w:left="420" w:hanging="340"/>';
+      if (block.type === "quote") ind = '<w:ind w:left="420"/>';
+      const prefix = block.type === "bullet" ? '<w:r><w:t xml:space="preserve">\u2022 </w:t></w:r>' : block.type === "numbered" ? `<w:r><w:t xml:space="preserve">${docxEscape(block.marker || "")} </w:t></w:r>` : "";
+      paragraphs.push(
+        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/>${ind}</w:pPr>${prefix}${runsXml.join("")}</w:p>`
+      );
+    }
+    const body = "<w:body>" + paragraphs.join("") + // A4 + 中文文档常见页边距（上下 2.54cm，左右 3.17cm，单位 twip）
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr></w:body>';
+    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${NS_W}" xmlns:r="${NS_R}">` + body + "</w:document>";
+    return { documentXml, rels, counters };
+  }
+  var STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${NS_W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="SimSun" w:cs="Times New Roman"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US" w:eastAsia="zh-CN" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="BodyText"><w:name w:val="Body Text"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="160"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="120"/><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="40"/><w:szCs w:val="40"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="320" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="30"/><w:szCs w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="100"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="80"/><w:outlineLvl w:val="2"/></w:pPr><w:rPr><w:b/><w:i/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Meta"><w:name w:val="Meta"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="120"/></w:pPr><w:rPr><w:color w:val="808080"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="160"/><w:pBdr><w:left w:val="single" w:sz="12" w:space="8" w:color="BFBFBF"/></w:pBdr></w:pPr><w:rPr><w:i/><w:color w:val="404040"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Code"><w:name w:val="Code"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="160"/><w:shd w:val="clear" w:color="auto" w:fill="F5F5F5"/></w:pPr><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="SimSun"/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="ListBullet"><w:name w:val="List Bullet"/><w:basedOn w:val="BodyText"/></w:style><w:style w:type="paragraph" w:styleId="ListNumber"><w:name w:val="List Number"/><w:basedOn w:val="BodyText"/></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style></w:styles>`;
+  function contentTypesXml() {
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="' + DOCX_MIME_TYPE + '"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>';
+  }
+  var ROOT_RELS_XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Target="docProps/core.xml" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"/><Relationship Id="rId3" Target="docProps/app.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"/></Relationships>';
+  function documentRelsXml(rels) {
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' + rels.map(
+      (r) => `<Relationship Id="${r.id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${escapeXmlUrl(r.url)}" TargetMode="External"/>`
+    ).join("") + "</Relationships>";
+  }
+  function coreXml({ title, createdAt, author }) {
+    const created = (createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 19) + "Z";
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${docxEscape(title)}</dc:title><dc:creator>${docxEscape(author)}</dc:creator><cp:lastModifiedBy>${docxEscape(author)}</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">${created}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${created}</dcterms:modified></cp:coreProperties>`;
+  }
+  var APP_XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>douban-books-movies-music-exporter</Application><AppVersion>2.1.0</AppVersion></Properties>';
+  function buildDocxBytes(blocks, meta = {}) {
+    if (!Array.isArray(blocks)) throw new TypeError("buildDocxBytes \u9700\u8981\u5757\u6570\u7EC4");
+    const { documentXml, rels, counters } = renderBody(blocks, meta);
+    const title = meta.title || "\u8C46\u74E3\u5BFC\u51FA";
+    const files = [
+      { name: "[Content_Types].xml", data: utf8Bytes(contentTypesXml()) },
+      { name: "_rels/.rels", data: utf8Bytes(ROOT_RELS_XML) },
+      { name: "docProps/core.xml", data: utf8Bytes(coreXml({ title, createdAt: meta.createdAt, author: meta.author || "douban-exporter" })) },
+      { name: "docProps/app.xml", data: utf8Bytes(APP_XML) },
+      { name: "word/document.xml", data: utf8Bytes(documentXml) },
+      { name: "word/_rels/document.xml.rels", data: utf8Bytes(documentRelsXml(rels)) },
+      { name: "word/styles.xml", data: utf8Bytes(STYLES_XML) }
+    ];
+    return { bytes: createZip(files), rels, counters };
+  }
+  function metaLine(pairs) {
+    const text = pairs.filter((p) => p && p[1]).map((p) => `${p[0]}\uFF1A${p[1]}`).join("\u3000|\u3000");
+    return text ? [{ type: "meta", runs: parseInlineMarkdown(text) }] : [];
+  }
+  function noteItemToBlocks(item, index) {
+    const blocks = [];
+    const title = item.title || `\u672A\u547D\u540D\u65E5\u8BB0 ${index + 1}`;
+    blocks.push({ type: "heading1", runs: item.link ? [run(title, { link: item.link })] : [run(title)] });
+    blocks.push(...metaLine([
+      ["\u53D1\u5E03\u65F6\u95F4", item.publishedAt],
+      ["\u4F5C\u8005", item.author],
+      ["\u6807\u7B7E", (item.tags || []).join(" / ")],
+      ["\u8C46\u74E3\u5730\u5740", item.link]
+    ]));
+    const body = item.bodyMarkdown || item.bodyText || item.summary || "";
+    if (body) {
+      blocks.push(...markdownToBlocks(body));
+    } else {
+      blocks.push({ type: "para", runs: [run("\uFF08\u6B63\u6587\u4E3A\u7A7A\uFF1A\u53EF\u80FD\u662F\u6293\u53D6\u5931\u8D25\u6216\u8BE5\u65E5\u8BB0\u672C\u8EAB\u65E0\u6B63\u6587\uFF09")] });
+    }
+    const media = [];
+    for (const img of item.images || []) {
+      media.push(run(`[\u56FE\u7247] ${img.alt || ""}`.trim(), { link: img.url }));
+    }
+    for (const v of item.videos || []) {
+      media.push(run("[\u89C6\u9891]", { link: v.url }));
+    }
+    if (media.length) {
+      blocks.push({ type: "heading3", runs: [run("\u56FE\u7247 / \u89C6\u9891")] });
+      for (const m of media) blocks.push({ type: "bullet", runs: [m] });
+    }
+    if ((item.embeddedLinks || []).length) {
+      blocks.push({ type: "heading3", runs: [run("\u5173\u8054\u6761\u76EE")] });
+      for (const l of item.embeddedLinks) blocks.push({ type: "bullet", runs: [run(l.text || l.url, { link: l.url })] });
+    }
+    if (item.fetchStatus && item.fetchStatus !== "completed") {
+      blocks.push(...metaLine([["\u6293\u53D6\u72B6\u6001", item.fetchStatus], ["\u6293\u53D6\u9519\u8BEF", item.fetchError]]));
+    }
+    return blocks;
+  }
+  function subjectItemToBlocks(item, index) {
+    const title = item.title || `\u672A\u547D\u540D\u6761\u76EE ${index + 1}`;
+    const blocks = [];
+    blocks.push({ type: "heading2", runs: item.link ? [run(title, { link: item.link })] : [run(title)] });
+    blocks.push(...metaLine([
+      ["\u7C7B\u578B", resolveItemMediaType(item)],
+      ["\u6807\u8BB0\u72B6\u6001", item.status],
+      ["\u521B\u4F5C\u8005", item.creators || item.author],
+      ["\u6211\u7684\u8BC4\u5206", item.myRating],
+      ["\u8C46\u74E3\u8BC4\u5206", item.doubanRating],
+      ["\u6807\u8BB0\u65E5\u671F", item.markedAt],
+      ["\u51FA\u7248/\u53D1\u884C", item.dateText || item.year],
+      ["\u6761\u76EE ID", item.subjectId]
+    ]));
+    if (item.comment) blocks.push({ type: "para", runs: parseInlineMarkdown(item.comment) });
+    if (item.summary) blocks.push({ type: "quote", runs: parseInlineMarkdown(item.summary) });
+    if (item.link) blocks.push(...metaLine([["\u8C46\u74E3\u94FE\u63A5", item.link]]));
+    return blocks;
+  }
+  function buildNotesDocx(items, options = {}) {
+    const list = Array.isArray(items) ? items.filter((x) => x && typeof x === "object") : [];
+    const noteItems = list.filter(isNoteItem);
+    const subjectItems = list.filter((item) => !isNoteItem(item));
+    const createdAt = options.createdAt || (/* @__PURE__ */ new Date()).toISOString();
+    const blocks = [];
+    blocks.push({ type: "title", runs: [run(options.title || "\u8C46\u74E3\u5BFC\u51FA")] });
+    blocks.push(...metaLine([
+      ["\u5BFC\u51FA\u65F6\u95F4", createdAt.replace("T", " ").slice(0, 19)],
+      ["\u8303\u56F4", options.sourceLabel || ""],
+      ["\u6761\u76EE\u603B\u6570", String(list.length)],
+      ["\u5176\u4E2D\u65E5\u8BB0", String(noteItems.length)],
+      ["\u5176\u4E2D\u4E66\u5F71\u97F3", String(subjectItems.length)]
+    ]));
+    blocks.push({ type: "para", runs: [run("\u672C\u6587\u6863\u7531 douban-books-movies-music-exporter \u751F\u6210\uFF1B\u56FE\u7247\u4E0E\u5916\u90E8\u94FE\u63A5\u4EE5\u53EF\u70B9\u51FB\u94FE\u63A5\u5F62\u5F0F\u4FDD\u7559\uFF0C\u4E0D\u5185\u5D4C\u56FE\u7247\u6587\u4EF6\u3002")] });
+    noteItems.forEach((item, i) => {
+      blocks.push({ type: "pageBreak" });
+      blocks.push(...noteItemToBlocks(item, i));
+    });
+    if (subjectItems.length) {
+      blocks.push({ type: "pageBreak" });
+      blocks.push({ type: "heading1", runs: [run("\u4E66\u5F71\u97F3\u6761\u76EE")] });
+      subjectItems.forEach((item, i) => {
+        blocks.push(...subjectItemToBlocks(item, i));
+      });
+    }
+    const baseName = `douban-${options.mediaLabel || "export"}-${options.modeLabel || "all"}-${createdAt.slice(0, 10).replaceAll("-", "")}`;
+    const built = buildDocxBytes(blocks, {
+      title: options.title || "\u8C46\u74E3\u5BFC\u51FA",
+      createdAt,
+      author: "douban-books-movies-music-exporter"
+    });
+    return {
+      fileName: `${baseName}.docx`,
+      content: built.bytes,
+      stats: Object.assign({}, built.counters, {
+        items: list.length,
+        noteItems: noteItems.length,
+        subjectItems: subjectItems.length,
+        bytes: built.bytes.length,
+        // 图片是链接而非内嵌 —— UI 要能如实说明这一点
+        imageLinks: noteItems.reduce((n, it) => n + (it.images || []).length, 0),
+        sizeWarn: built.bytes.length > 8 * 1024 * 1024
+      })
+    };
+  }
 
   // src/export-builder.mjs
   var EXPORT_FORMATS = {
@@ -1165,7 +1642,10 @@ var doubanExporter = (() => {
     NOTION: "notion",
     OBSIDIAN: "obsidian",
     JSON: "json",
-    XLSX: "xlsx"
+    XLSX: "xlsx",
+    // 新增：Word 文档。审计结论（CODE_REVIEW.md §9）是"日记导出最常见的
+    // 交付需求（打印、发给别人、粘进公众号/飞书后台）在原来的 5 种格式里没人做"。
+    DOCX: "docx"
   };
   function buildObsidianMd(items) {
     const escapeMd = (text) => String(text || "").replace(/[`*_~\[\]()#+!{}>.<\\-]/g, "\\$&");
@@ -1311,6 +1791,28 @@ var doubanExporter = (() => {
     });
     return files;
   }
+  function buildMarkdownBundle(files, baseName, meta = {}) {
+    if (!Array.isArray(files) || files.length <= 1) return null;
+    const entries = files.map((f) => ({ name: `douban-markdown/${f.fileName}`, data: utf8Bytes(String(f.content == null ? "" : f.content)) }));
+    const noteCount = meta.noteCount == null ? files.length : meta.noteCount;
+    entries.unshift({
+      name: "douban-markdown/README.txt",
+      data: utf8Bytes(
+        [
+          "\u8C46\u74E3\u5BFC\u51FA \xB7 Markdown \u6587\u4EF6\u5305",
+          `\u751F\u6210\u65F6\u95F4\uFF1A${meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()}`,
+          `\u6587\u4EF6\u6570\uFF1A${files.length}\uFF08\u5176\u4E2D\u65E5\u8BB0 ${noteCount} \u7BC7\uFF09`,
+          "",
+          "\u7528\u6CD5\uFF1A",
+          "  1) \u89E3\u538B\u540E\u628A douban-markdown \u6587\u4EF6\u5939\u6574\u4F53\u62D6\u8FDB Obsidian \u7684 vault \u76EE\u5F55\u5373\u53EF\uFF1B",
+          "  2) \u6BCF\u4E2A .md \u9876\u90E8\u90FD\u6709 YAML frontmatter\uFF08\u6807\u9898 / \u8C46\u74E3 ID / \u53D1\u5E03\u65F6\u95F4 / \u6807\u7B7E\uFF09\uFF0C",
+          "     \u53EF\u4EE5\u76F4\u63A5\u88AB Obsidian\u3001Logseq\u3001Hugo \u7B49\u5DE5\u5177\u7D22\u5F15\uFF1B",
+          "  3) \u56FE\u7247\u4E0E\u5916\u94FE\u4FDD\u7559\u4E3A\u53EF\u70B9\u51FB\u94FE\u63A5\uFF0C\u5305\u5185\u4E0D\u542B\u56FE\u7247\u6587\u4EF6\uFF08\u907F\u514D\u518D\u53D1\u4E00\u8F6E\u8BF7\u6C42\u89E6\u53D1\u98CE\u63A7\uFF09\u3002"
+        ].join("\n")
+      )
+    });
+    return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: "application/zip" };
+  }
   function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
     const validation = validateSelectedFields(selectedFields);
     if (!validation.valid) {
@@ -1320,13 +1822,16 @@ var doubanExporter = (() => {
       throw new Error("\u81F3\u5C11\u9700\u8981\u9009\u62E9\u4E00\u4E2A\u5BFC\u51FA\u683C\u5F0F\uFF0C\u8BF7\u52FE\u9009\u8981\u751F\u6210\u7684\u6587\u4EF6\u683C\u5F0F\u3002");
     }
     const sortedItems = sortItemsForArchive(items);
-    const datePart = (/* @__PURE__ */ new Date()).toISOString().split("T")[0].replaceAll("-", "");
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const datePart = nowIso.split("T")[0].replaceAll("-", "");
     const base = `douban-${selectedMedia}-${mode}-${datePart}`;
-    const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields);
-    const notionHeaders = getNotionHeaders(selectedFields);
+    const includeNoteFields = sortedItems.some(isNoteItem);
+    const headerOptions = { includeNoteFields };
+    const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
+    const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
     const downloads = {};
     if (selectedFormats.has(EXPORT_FORMATS.SPREADSHEET)) {
-      const spreadsheetRows = buildSpreadsheetRows(sortedItems);
+      const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
       const spreadsheetCsv = createCsvText(spreadsheetRows, spreadsheetHeaders);
       downloads.spreadsheet = {
         fileName: `${base}.csv`,
@@ -1335,7 +1840,7 @@ var doubanExporter = (() => {
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
-      const notionRows = buildNotionRows(sortedItems);
+      const notionRows = buildNotionRows(sortedItems, headerOptions);
       const notionCsv = createCsvText(notionRows, notionHeaders);
       downloads.notion = {
         fileName: `${base}.notion.csv`,
@@ -1350,11 +1855,30 @@ var doubanExporter = (() => {
           fileName: f.fileName,
           content: f.content,
           mimeType: "text/markdown;charset=utf-8;"
-        }))
+        })),
+        bundle: buildMarkdownBundle(obsidianFiles, base, {
+          createdAt: nowIso,
+          noteCount: sortedItems.filter(isNoteItem).length
+        }),
+        count: obsidianFiles.length
+      };
+    }
+    if (selectedFormats.has(EXPORT_FORMATS.DOCX)) {
+      const docx = buildNotesDocx(sortedItems, {
+        title: `\u8C46\u74E3${mode || "\u5BFC\u51FA"}\u5907\u4EFD`,
+        mediaLabel: selectedMedia,
+        modeLabel: mode,
+        createdAt: nowIso
+      });
+      downloads.docx = {
+        fileName: docx.fileName,
+        content: docx.content,
+        mimeType: DOCX_MIME_TYPE,
+        stats: docx.stats
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
-      const spreadsheetRows = buildSpreadsheetRows(sortedItems);
+      const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
       const spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
       downloads.xlsx = {
         fileName: `${base}.xlsx`,
@@ -2409,7 +2933,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const FIELD_PREF_VERSION = 1;
+    const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
     const REQUEST_TIMEOUT_MS = 2e4;
@@ -2678,6 +3202,20 @@ var doubanExporter = (() => {
       });
       applyState(loadCollapsedState(storageKey, defaultCollapsed), false);
     }
+    const PANEL_FORMAT_OPTIONS = [
+      ["all", "\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Word DOCX + Obsidian Markdown + JSON\uFF09"],
+      ["spreadsheet", "\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV"],
+      ["notion", "\u53EA\u5BFC\u51FA Notion CSV"],
+      ["xlsx", "\u53EA\u5BFC\u51FA Excel XLSX"],
+      ["docx", "\u53EA\u5BFC\u51FA Word \u6587\u6863\uFF08\u65E5\u8BB0\u542B\u6B63\u6587\uFF0C\u9002\u5408\u6253\u5370/\u4EA4\u4ED8\uFF09"],
+      ["obsidian", "\u53EA\u5BFC\u51FA Obsidian Markdown"],
+      ["json", "\u53EA\u5BFC\u51FA\u539F\u59CB JSON"]
+    ];
+    function formatSelectOptions() {
+      return PANEL_FORMAT_OPTIONS.map(
+        (pair) => `        <option value="${pair[0]}"${pair[0] === "all" ? " selected" : ""}>${pair[1]}</option>`
+      ).join("\n");
+    }
     function createFloatingPanel() {
       let panel = document.getElementById("douban-media-export-panel");
       if (panel) return panel;
@@ -2907,12 +3445,7 @@ ${storageNotice}` : message;
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
@@ -2990,12 +3523,7 @@ ${storageNotice}` : message;
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <button id="douban-doulist-export-button"
@@ -3026,12 +3554,7 @@ ${storageNotice}` : message;
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <button id="douban-note-export-button"
@@ -4016,11 +4539,24 @@ ${storageNotice}` : message;
         };
       }
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
+        const bundle = pureDownloads.obsidian.bundle;
         downloads.obsidian = {
-          files: pureDownloads.obsidian.files.map((f) => ({
+          bundle: bundle ? {
+            fileName: bundle.fileName,
+            url: createBlobUrl(bundle.content, "application/zip")
+          } : null,
+          files: (pureDownloads.obsidian.files || []).map((f) => ({
             fileName: f.fileName,
             url: createBlobUrl(f.content, "text/markdown;charset=utf-8;")
-          }))
+          })),
+          count: pureDownloads.obsidian.count || 0
+        };
+      }
+      if (selectedFormats.has(EXPORT_FORMATS.DOCX) && pureDownloads.docx) {
+        downloads.docx = {
+          fileName: pureDownloads.docx.fileName,
+          url: createBlobUrl(pureDownloads.docx.content, pureDownloads.docx.mimeType),
+          stats: pureDownloads.docx.stats
         };
       }
       if (selectedFormats.has(EXPORT_FORMATS.JSON) && pureDownloads.json) {
@@ -4040,26 +4576,38 @@ ${storageNotice}` : message;
       }
       return downloads;
     }
-    function collectFieldOptions() {
-      return FIELD_SCHEMA.map((f) => ({
+    function collectFieldOptions(selectedMedia) {
+      const options = FIELD_SCHEMA.map((f) => ({
         key: f.id,
         label: f.label,
         required: f.requiredForNotion
       }));
+      if (selectedMedia === "note") {
+        NOTE_FIELD_SCHEMA.forEach((f) => {
+          options.push({
+            key: f.id,
+            label: `${f.label}\uFF08\u65E5\u8BB0\uFF09`,
+            required: f.id === "bodyMarkdown"
+          });
+        });
+      }
+      return options;
     }
+    const FORMAT_HINT = "\u9009\u62E9\u53C2\u8003\uFF1A\u65E5\u8BB0\u8981\u6253\u5370/\u53D1\u7ED9\u522B\u4EBA \u2192 Word\uFF1B\u8981\u5165\u77E5\u8BC6\u5E93 \u2192 Markdown\uFF1B\u8981\u7B5B\u9009\u7EDF\u8BA1 \u2192 CSV / XLSX / Notion\uFF1B\u8981\u957F\u671F\u5907\u4EFD \u2192 JSON\u3002";
     const FORMAT_OPTIONS = [
       { key: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
       { key: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
       { key: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
       { key: EXPORT_FORMATS.XLSX, label: "Excel XLSX" },
+      { key: EXPORT_FORMATS.DOCX, label: "Word \u6587\u6863 DOCX" },
       { key: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" }
     ];
     function prefStorage() {
       return typeof localStorage === "undefined" ? null : localStorage;
     }
-    function promptFieldSelection() {
+    function promptFieldSelection(selectedMedia) {
       return new Promise((resolve) => {
-        const options = collectFieldOptions();
+        const options = collectFieldOptions(selectedMedia);
         const allIds = options.map((o) => o.key);
         const requiredIds = options.filter((o) => o.required).map((o) => o.key);
         const memory = createSelectionMemory(prefStorage(), {
@@ -4117,7 +4665,7 @@ ${storageNotice}` : message;
         });
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
-          description: "\u53EF\u591A\u9009\u3002\u53EA\u52FE\u4E00\u79CD\u4E5F\u53EF\u4EE5\u6B63\u5E38\u5BFC\u51FA\uFF08\u65E7\u7248\u5728\u8FD9\u79CD\u60C5\u51B5\u4F1A\u5D29\u5728\u6536\u5C3E\uFF09\u3002",
+          description: FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
           contentNodes: [group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -4187,7 +4735,7 @@ ${storageNotice}` : message;
         );
         return;
       }
-      const selectedFields = await promptFieldSelection();
+      const selectedFields = await promptFieldSelection(selectedMedia);
       if (selectedFields === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
@@ -4218,8 +4766,9 @@ ${storageNotice}` : message;
       const downloadOrder = [
         EXPORT_FORMATS.SPREADSHEET,
         EXPORT_FORMATS.NOTION,
-        EXPORT_FORMATS.OBSIDIAN,
         EXPORT_FORMATS.XLSX,
+        EXPORT_FORMATS.DOCX,
+        EXPORT_FORMATS.OBSIDIAN,
         EXPORT_FORMATS.JSON
       ];
       const delivered = [];
@@ -4230,12 +4779,23 @@ ${storageNotice}` : message;
           const entry = downloads[fmt];
           if (!entry) continue;
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
+            if (entry.bundle && entry.bundle.url) {
+              triggerDownload(entry.bundle.url, entry.bundle.fileName);
+              delivered.push({
+                format: fmt,
+                fileName: entry.bundle.fileName,
+                url: entry.bundle.url,
+                note: `${entry.count || (entry.files || []).length} \u7BC7\u65E5\u8BB0\u5DF2\u6253\u5305`
+              });
+              await sleep(600);
+              continue;
+            }
             const obsidianFiles = entry.files || [];
             for (const file of obsidianFiles) {
               if (!file || !file.url) continue;
               triggerDownload(file.url, file.fileName);
               delivered.push({ format: fmt, fileName: file.fileName, url: file.url });
-              await sleep(800);
+              await sleep(400);
             }
             continue;
           }

@@ -39,7 +39,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import * as XLSX from 'xlsx';
-import { parseCSVRow, FIELD_SCHEMA } from './src/export-pure.mjs';
+import { parseCSVRow, FIELD_SCHEMA, NOTE_FIELD_SCHEMA } from './src/export-pure.mjs';
+import { parseZip, zipEntryText } from './src/zip-builder.mjs';
+import mammoth from 'mammoth';
 
 // ============================================================
 // 夹具
@@ -716,16 +718,30 @@ try {
   console.log(`  ! 场景执行异常：${e.message}`);
 }
 
-await test('E2E.7 每篇日记生成独立 Markdown 文件且文件名含日记 ID', () => {
+// E2E.7 在阶段 6 改写过一次（原来断言"下载 2 个 .md"）。改写理由不是为了让 CI 变绿，
+// 而是产品行为变了：多篇日记现在打成**一个 .obsidian.zip**。
+// 旧行为的真实代价：100 篇日记 = 100 次下载 + 每篇 800ms 间隔 + 浏览器"该网站想要
+// 下载多个文件"的拦截弹窗，用户点错一次就少拿一半文件且毫无察觉。
+// 断言强度不降反升：现在必须把 zip 解开，逐个入口验证文件名与内容。
+await test('E2E.7 多篇日记打包成一个 zip，包内每篇仍是独立 .md 且文件名含日记 ID', () => {
   assertDriven(s4, '场景 4');
-  const mdFiles = s4.byName('.md');
-  assert.equal(mdFiles.length, 2, `应生成 2 个日记 .md 文件，实际 ${mdFiles.length}：${s4.downloads.map((d) => d.fileName).join(', ')}`);
-  assert.ok(mdFiles.every((f) => /-(2001|2002)\.md$/.test(f.fileName)), '文件名应包含日记 ID');
+  assert.equal(s4.byName('.md').length, 0, '不应再把每篇 .md 单独扔给用户下载');
+  const zip = s4.firstByName('.obsidian.zip');
+  assert.ok(zip && zip.bytes, `应产出 .obsidian.zip，实际：${s4.downloads.map((d) => d.fileName).join(', ')}`);
+  const parsed = parseZip(zip.bytes);
+  assert.deepEqual(parsed.errors, [], `zip 包结构有问题：${JSON.stringify(parsed.errors)}`);
+  const mdNames = parsed.entries.filter((e) => e.name.endsWith('.md')).map((e) => e.name);
+  assert.equal(mdNames.length, 2, `包内应有 2 个 .md，实际：${mdNames.join(', ')}`);
+  assert.ok(mdNames.every((n) => /-(2001|2002)\.md$/.test(n)), `文件名应含日记 ID：${mdNames.join(', ')}`);
+  assert.ok(parsed.entries.some((e) => /README\.txt$/.test(e.name)), '包内应有 README 说明怎么用（解压后拖进 vault）');
+  assert.equal(s4.downloads.filter((d) => /\.md$/.test(d.fileName)).length, 0, '下载触发次数应只有 1 次（zip）');
 }, 'P0-2');
 
 await test('E2E.8 日记正文必须被导出（Markdown 段落 + 加粗 + 列表结构保留）', () => {
   assertDriven(s4, '场景 4');
-  const f = s4.byName('.md').find((x) => x.fileName.includes('2001'));
+  const parsed = parseZip(s4.firstByName('.obsidian.zip').bytes);
+  const entry = parsed.entries.find((e) => e.name.includes('2001'));
+  const f = entry ? { content: zipEntryText(parsed, entry.name) } : null;
   assert.ok(f, '应有 2001 的文件');
   assert.ok(
     f.content.includes('堆积了三年'),
@@ -738,7 +754,10 @@ await test('E2E.8 日记正文必须被导出（Markdown 段落 + 加粗 + 列�
 
 await test('E2E.9 日记图片、关联条目、发布时间、标签必须进入导出', () => {
   assertDriven(s4, '场景 4');
-  const f = s4.byName('.md').find((x) => x.fileName.includes('2001'));
+  const parsed9 = parseZip(s4.firstByName('.obsidian.zip').bytes);
+  const e9 = parsed9.entries.find((x) => x.name.includes('2001'));
+  const f = e9 ? { content: zipEntryText(parsed9, e9.name) } : null;
+  assert.ok(f, 'zip 里应有 2001 的 .md');
   assert.ok(/2023-01-05/.test(f.content), 'frontmatter 的 published_at 不应为空');
   assert.ok(/img3\.doubanio\.com\/view\/note\/l\/2001-1\.jpg/.test(f.content), '正文图片应被导出');
   assert.ok(/## 标签/.test(f.content) || /tags: \[/.test(f.content), '标签应被导出');
@@ -1035,11 +1054,11 @@ try {
   console.log(`  ! 场景执行异常：${e.message}`);
 }
 
-await test('E2E.18 面板的「导出格式」下拉必须包含全部 5 种格式 + 全部', () => {
+await test('E2E.18 面板的「导出格式」下拉必须包含全部 6 种格式 + 全部', () => {
   assert.ok(s9, '场景 9 应完成');
   const options = s9.formatOptions || [];
   console.log(`    面板下拉选项：${JSON.stringify(options)}`);
-  ['all', 'spreadsheet', 'notion', 'xlsx', 'obsidian', 'json'].forEach((value) => {
+  ['all', 'spreadsheet', 'notion', 'xlsx', 'docx', 'obsidian', 'json'].forEach((value) => {
     assert.ok(
       options.includes(value),
       `面板缺少导出格式选项 ${value}（P1-2：README 声称可以"只导出 Excel XLSX"，但下拉里没有它）`,
@@ -1352,6 +1371,97 @@ await test('E2E.25 字段对话框必须满足 openDialog 的可访问性契约'
   );
   assert.ok(a11y.hasRequiredLock, '必需字段（标题/Name）应被禁用锁定，不允许取消');
 }, 'P2-14');
+
+
+// ============================================================
+// 场景 14：日记导出 → Word / Notion CSV / 表格 CSV（§9 格式审计的回归防线）
+// ============================================================
+
+console.log('\n--- 场景 14：日记导出多格式（Word / Notion / 表格）---');
+
+let s14;
+try {
+  s14 = await runBrowserExport({
+    url: NOTE_URL,
+    listHtml: loadFixture('note-list.html'),
+    routes: {
+      '/note/2001/': loadFixture('note-detail-2001.html'),
+      '/note/2002/': loadFixture('note-detail-2002.html'),
+    },
+    formats: ['docx', 'notion', 'spreadsheet'],
+    budgetMs: 30000,
+  });
+} catch (e) {
+  s14 = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+await test('E2E.26 日记导出必须能产出 Word .docx，且真实解析器读得回正文', () => {
+  assertDriven(s14, '场景 14');
+  const docx = s14.firstByName('.docx');
+  assert.ok(docx, `应产出 .docx，实际下载：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
+  assert.ok(docx.bytes instanceof Uint8Array, '产物必须是字节，不是字符串');
+  assert.equal(docx.bytes[0], 0x50, '.docx 应以 PK（ZIP）开头');
+  assert.equal(docx.bytes[1], 0x4b);
+  const parsed = parseZip(docx.bytes);
+  assert.deepEqual(parsed.errors, [], `包结构错误：${JSON.stringify(parsed.errors)}`);
+  assert.ok(
+    parsed.entries.some((e) => e.name === 'word/document.xml'),
+    `缺 word/document.xml：${parsed.entries.map((e) => e.name).join(', ')}`,
+  );
+});
+
+await test('E2E.27 mammoth（真实 docx 读取库）能打开端到端产出的 .docx', async () => {
+  assertDriven(s14, '场景 14');
+  const docx = s14.firstByName('.docx');
+  assert.ok(docx && docx.bytes, '前置：场景 14 已产出 .docx');
+  const r = await mammoth.extractRawText({ buffer: Buffer.from(docx.bytes) });
+  assert.match(r.value, /春天的第一次搬家/, '日记标题应读得回来');
+  assert.match(r.value, /堆积了三年/, '日记正文应读得回来');
+  assert.match(r.value, /搬家/, '标签应读得回来');
+});
+
+await test('E2E.28 日记导出的 Notion CSV 必须带正文/标签列（审计缺陷的回归防线）', () => {
+  assertDriven(s14, '场景 14');
+  const notion = (s14.files || []).find((f) => /\.notion\.csv$/.test(f.fileName));
+  assert.ok(notion && notion.content, `应产出 .notion.csv，实际：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
+  // 列名沿用本仓库既有约定：表头写中英双语 label（Notion 导入后属性名即"正文 / Body"），
+  // 与 E2E.10 断言 "条目ID / Subject ID" 是同一套。
+  const rows = csvTable(notion.content);
+  const header = Object.keys(rows[0] || {});
+  for (const col of ['正文 / Body', '标签 / Tags', '发布时间 / Published At']) {
+    assert.ok(header.includes(col), `Notion CSV 表头应含「${col}」（否则日记导入 Notion 后是空页），实际：${JSON.stringify(header.slice(0, 8))}`);
+  }
+  const bodyCell = (rows[0] || {})['正文 / Body'] || '';
+  assert.match(bodyCell, /堆积了三年/, '正文单元格必须真的有正文内容');
+  assert.match((rows[0] || {})['标签 / Tags'] || '', /搬家/, '标签列必须有值');
+});
+
+await test('E2E.29 表格 CSV 在日记导出里同样带正文列，书影音导出不带（避免空列噪声）', () => {
+  assertDriven(s14, '场景 14');
+  const noteCsv = (s14.files || []).find((f) => f.fileName.endsWith('.csv') && !/\.notion\.csv$/.test(f.fileName));
+  assert.ok(noteCsv && noteCsv.content, '场景 14 应产出通用表格 CSV');
+  assert.match(csvRows(noteCsv.content)[0].join(','), /正文 \/ Body/, '日记导出的表格 CSV 应含正文列');
+
+  assertDriven(s1, '场景 1');
+  const bookCsv = s1.firstByName('.csv');
+  assert.ok(bookCsv && bookCsv.content, '前置：场景 1 已产出书影音 CSV');
+  const bookHeader = csvRows(bookCsv.content)[0].join(',');
+  assert.ok(
+    !/正文 \/ Body/.test(bookHeader),
+    '书影音导出不应出现整列空的"正文"列（表头噪声），实际表头含该列',
+  );
+}, 'P1-16');
+
+await test('E2E.30 日记导出时字段对话框给出可勾的"正文"列（否则新列会被选择集静默过滤）', () => {
+  assertDriven(s4, '场景 4');
+  // 字段勾选集来自对话框；这里直接验证产物里正文没被过滤掉，
+  // 并确认 NOTE_FIELD_SCHEMA 确实只有 6 个新增列（防止无节制加列）。
+  assert.equal(NOTE_FIELD_SCHEMA.length, 6, `日记专属列应有 6 个，实际 ${NOTE_FIELD_SCHEMA.length}`);
+  const parsed = parseZip(s4.firstByName('.obsidian.zip').bytes);
+  const e = parsed.entries.find((x) => x.name.includes('2001'));
+  assert.ok(e && zipEntryText(parsed, e.name).includes('堆积了三年'), 'Markdown 里正文必须存在');
+}, 'P1-16');
 
 // ============================================================
 // 汇总

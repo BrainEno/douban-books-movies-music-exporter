@@ -18,6 +18,8 @@ import {
   toCellText,
   getFieldValue,
   FIELD_SCHEMA,
+  NOTE_FIELD_SCHEMA,
+  NOTE_FIELD_IDS,
   REQUIRED_FIELD_IDS,
   getSpreadsheetHeaders,
   getNotionHeaders,
@@ -350,6 +352,96 @@ test('F.3 公式注入防护对序列化后的 JSON 单元格同样生效', () =
   const title = cellOf(csv, '标题 / Name')[0];
   assert.ok(escapeCsvValue('=1').startsWith('\t'), '前置：转义应加制表符前缀');
   assert.ok(title.includes('=CMD'), '值本身不应被吃掉');
+});
+
+
+// ============================================================
+// G. 日记专属列（阶段 6 审计：正文/标签/发布时间原来在表格里根本不存在）
+// ============================================================
+
+console.log('\n--- G. 日记专属列 ---');
+
+const FULL_NOTE = Object.assign({}, NOTE_ITEM, {
+  media: 'note',
+  bodyMarkdown: '今天把**箱子**全拆了。\n\n- 第一件：笔记本',
+  bodyText: '今天把箱子全拆了。',
+  images: [{ url: 'https://img3.doubanio.com/pic1.jpg', alt: '纸箱' }, { url: 'https://img3.doubanio.com/pic2.jpg' }],
+  videos: [{ url: 'https://video.douban.com/v1', title: '搬家记录' }],
+  embeddedLinks: [{ text: '《三体》', url: 'https://book.douban.com/subject/100001/' }],
+});
+
+test('G.1 不带 options 时表头与旧版完全一致（书影音导出不能凭空多空列）', () => {
+  assert.equal(getSpreadsheetHeaders(null).length, FIELD_SCHEMA.length);
+  assert.equal(getNotionHeaders(null).length, FIELD_SCHEMA.length);
+  assert.equal(getSpreadsheetHeaders(null).some((h) => /正文/.test(h.label)), false);
+});
+
+test('G.2 includeNoteFields 才追加日记列，且顺序稳定', () => {
+  const opts = { includeNoteFields: true };
+  const heads = getSpreadsheetHeaders(null, opts).map((h) => h.key);
+  assert.deepEqual(heads.slice(FIELD_SCHEMA.length), NOTE_FIELD_SCHEMA.map((f) => f.spreadsheetKey));
+  assert.equal(heads.length, FIELD_SCHEMA.length + NOTE_FIELD_SCHEMA.length);
+  assert.equal(NOTE_FIELD_SCHEMA.length, 6, '日记列数量要受控（每加一列都是给用户加噪声）');
+});
+
+test('G.3 日记列可被勾选过滤（用户不勾正文就不出现，但仍保留标题必需列）', () => {
+  const picked = new Set(['title', 'bodyMarkdown', 'tags']);
+  const heads = getSpreadsheetHeaders(picked, { includeNoteFields: true }).map((h) => h.key);
+  assert.deepEqual(heads, ['title', 'bodyMarkdown', 'tags']);
+  const notion = getNotionHeaders(picked, { includeNoteFields: true }).map((h) => key2label(h));
+  assert.ok(notion.some((l) => /标题|Name/.test(l)), 'title 是 Notion 必填，必须留在表头');
+});
+
+function key2label(h) { return h.label; }
+
+test('G.4 正文取值优先 bodyMarkdown，退回 bodyText，两者都没有才空', () => {
+  assert.match(getFieldValue(FULL_NOTE, 'bodyMarkdown'), /\*\*箱子\*\*/);
+  const onlyText = Object.assign({}, FULL_NOTE, { bodyMarkdown: '' });
+  assert.equal(getFieldValue(onlyText, 'bodyMarkdown'), '今天把箱子全拆了。');
+  const empty = Object.assign({}, FULL_NOTE, { bodyMarkdown: '', bodyText: '' });
+  assert.equal(getFieldValue(empty, 'bodyMarkdown'), '');
+});
+
+test('G.5 图片/视频/关联条目压成 "说明: 链接 | 说明: 链接"（不是 [object Object]）', () => {
+  const images = getFieldValue(FULL_NOTE, 'images');
+  assert.equal(images, '纸箱: https://img3.doubanio.com/pic1.jpg | https://img3.doubanio.com/pic2.jpg');
+  assert.equal(getFieldValue(FULL_NOTE, 'videos'), '搬家记录: https://video.douban.com/v1');
+  assert.equal(getFieldValue(FULL_NOTE, 'embeddedLinks'), '《三体》: https://book.douban.com/subject/100001/');
+  assert.ok(!images.includes('[object Object]'));
+});
+
+test('G.6 标签数组用 " / " 连接（逗号会毁掉 Notion multi-select）', () => {
+  assert.equal(getFieldValue(FULL_NOTE, 'tags'), '生活 / 搬家');
+  assert.equal(getFieldValue({ tags: [] }, 'tags'), '');
+  assert.equal(getFieldValue({ tags: null }, 'tags'), '');
+});
+
+test('G.7 发布时间缺失时退回 dateText（列表页抓到的日期）', () => {
+  assert.equal(getFieldValue(FULL_NOTE, 'publishedAt'), '2023-01-05');
+  assert.equal(getFieldValue({ publishedAt: '', dateText: '2020-01-01' }, 'publishedAt'), '2020-01-01');
+  assert.equal(getFieldValue({}, 'publishedAt'), '');
+});
+
+test('G.8 含换行的正文进 CSV 会被正确引号包裹，行列数不变', () => {
+  const rows = buildSpreadsheetRows([FULL_NOTE], { includeNoteFields: true });
+  const heads = getSpreadsheetHeaders(null, { includeNoteFields: true });
+  const csv = createCsvText(rows, heads);
+  const parsed = parseCSVRow(csv.split('\r\n').slice(1).join('\r\n'));
+  assert.equal(parsed.length, heads.length, `列数应为 ${heads.length}，实际 ${parsed.length}`);
+  const bodyIdx = heads.findIndex((h) => h.key === 'bodyMarkdown');
+  assert.match(parsed[bodyIdx], /箱子/);
+});
+
+test('G.9 书影音条目即使开了 includeNoteFields，日记列也只是空字符串', () => {
+  const row = buildSpreadsheetRows([BOOK_ITEM], { includeNoteFields: true })[0];
+  NOTE_FIELD_IDS.forEach((id) => assert.equal(row[id] ?? '', '', `${id} 应为空`));
+});
+
+test('G.10 Notion 行的日记列用英文属性名（key），label 仍是中英双语', () => {
+  const heads = getNotionHeaders(null, { includeNoteFields: true });
+  const body = heads.find((h) => h.key === 'Body');
+  assert.ok(body, 'Notion 属性名应为 Body');
+  assert.equal(body.label, '正文 / Body');
 });
 
 // ============================================================

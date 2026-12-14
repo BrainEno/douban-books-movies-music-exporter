@@ -3,6 +3,8 @@
 // 禁止在测试文件中重新复制此处的业务实现。
 
 import { buildXlsx, XLSX_MIME_TYPE } from './xlsx-builder.mjs';
+import { buildNotesDocx, DOCX_MIME_TYPE } from './docx-builder.mjs';
+import { createZip, utf8Bytes } from './zip-builder.mjs';
 
 // 入口层直接引用这个常量，避免两处写死同一串 MIME（旧代码里还多带了个无效的 ;charset=utf-8）。
 export { XLSX_MIME_TYPE }; // eslint-disable-line no-redeclare
@@ -26,6 +28,8 @@ import {
   buildNoteFileName,
 } from './note-parser.mjs';
 
+export { DOCX_MIME_TYPE };
+
 const EXPORT_FORMATS = {
   ALL: 'all',
   SPREADSHEET: 'spreadsheet',
@@ -33,6 +37,9 @@ const EXPORT_FORMATS = {
   OBSIDIAN: 'obsidian',
   JSON: 'json',
   XLSX: 'xlsx',
+  // 新增：Word 文档。审计结论（CODE_REVIEW.md §9）是"日记导出最常见的
+  // 交付需求（打印、发给别人、粘进公众号/飞书后台）在原来的 5 种格式里没人做"。
+  DOCX: 'docx',
 };
 
 // ============================================================
@@ -216,6 +223,39 @@ export function buildObsidianMd(items) {
 // ============================================================
 // 按需生成下载对象（仅构造被选中的格式）
 // ============================================================
+/**
+ * Markdown 多文件 → 单个 ZIP。
+ *
+ * 为什么必须打包：Obsidian 是"每篇日记一个 .md"，100 篇就是 100 次下载。
+ * 旧实现每篇之间 sleep(800ms)，也就是**要 80 秒**，而且 Chrome/Edge 会弹出
+ * "该网站想要下载多个文件"的权限询问 —— 用户点错一次就只剩前几个文件，
+ * 事后完全不知道自己少拿了什么。打成一个 .zip 才是能用的体验。
+ *
+ * 返回 null 表示只有一篇（那时直接下 .md 更好，没必要让用户多解一层 zip）。
+ */
+export function buildMarkdownBundle(files, baseName, meta = {}) {
+  if (!Array.isArray(files) || files.length <= 1) return null;
+  const entries = files.map((f) => ({ name: `douban-markdown/${f.fileName}`, data: utf8Bytes(String(f.content == null ? '' : f.content)) }));
+  const noteCount = meta.noteCount == null ? files.length : meta.noteCount;
+  entries.unshift({
+    name: 'douban-markdown/README.txt',
+    data: utf8Bytes(
+      [
+        '豆瓣导出 · Markdown 文件包',
+        `生成时间：${meta.createdAt || new Date().toISOString()}`,
+        `文件数：${files.length}（其中日记 ${noteCount} 篇）`,
+        '',
+        '用法：',
+        '  1) 解压后把 douban-markdown 文件夹整体拖进 Obsidian 的 vault 目录即可；',
+        '  2) 每个 .md 顶部都有 YAML frontmatter（标题 / 豆瓣 ID / 发布时间 / 标签），',
+        '     可以直接被 Obsidian、Logseq、Hugo 等工具索引；',
+        '  3) 图片与外链保留为可点击链接，包内不含图片文件（避免再发一轮请求触发风控）。',
+      ].join('\n'),
+    ),
+  });
+  return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: 'application/zip' };
+}
+
 export function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
   const validation = validateSelectedFields(selectedFields);
   if (!validation.valid) {
@@ -227,16 +267,21 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   }
 
   const sortedItems = sortItemsForArchive(items);
-  const datePart = new Date().toISOString().split('T')[0].replaceAll('-', '');
+  const nowIso = new Date().toISOString();
+  const datePart = nowIso.split('T')[0].replaceAll('-', '');
   const base = `douban-${selectedMedia}-${mode}-${datePart}`;
-  const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields);
-  const notionHeaders = getNotionHeaders(selectedFields);
+  // 只有当这批条目里真的存在日记时，才加"正文 / 标签 / 发布时间"这几列。
+  // 书影音导出多出一整列空值，比少一列更烦人（表头噪声、Notion 里多一个空属性）。
+  const includeNoteFields = sortedItems.some(isNoteItem);
+  const headerOptions = { includeNoteFields };
+  const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
+  const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
 
   const downloads = {};
 
   // 仅构造被选中的格式，未选中的格式不创建 Blob、data URL 或额外大型字符串
   if (selectedFormats.has(EXPORT_FORMATS.SPREADSHEET)) {
-    const spreadsheetRows = buildSpreadsheetRows(sortedItems);
+    const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
     const spreadsheetCsv = createCsvText(spreadsheetRows, spreadsheetHeaders);
     downloads.spreadsheet = {
       fileName: `${base}.csv`,
@@ -246,7 +291,7 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
-    const notionRows = buildNotionRows(sortedItems);
+    const notionRows = buildNotionRows(sortedItems, headerOptions);
     const notionCsv = createCsvText(notionRows, notionHeaders);
     downloads.notion = {
       fileName: `${base}.notion.csv`,
@@ -263,11 +308,33 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
         content: f.content,
         mimeType: 'text/markdown;charset=utf-8;',
       })),
+      bundle: buildMarkdownBundle(obsidianFiles, base, {
+        createdAt: nowIso,
+        noteCount: sortedItems.filter(isNoteItem).length,
+      }),
+      count: obsidianFiles.length,
+    };
+  }
+
+  if (selectedFormats.has(EXPORT_FORMATS.DOCX)) {
+    const docx = buildNotesDocx(sortedItems, {
+      title: `豆瓣${mode || '导出'}备份`,
+      mediaLabel: selectedMedia,
+      modeLabel: mode,
+      createdAt: nowIso,
+    });
+    // content 是 **Uint8Array**：下游必须 new Blob([bytes]) 原样写出。
+    // 走 base64/data URL 字符串会得到一段"看起来像文件"的纯文本，Word 报损坏（P0 同源教训）。
+    downloads.docx = {
+      fileName: docx.fileName,
+      content: docx.content,
+      mimeType: DOCX_MIME_TYPE,
+      stats: docx.stats,
     };
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
-    const spreadsheetRows = buildSpreadsheetRows(sortedItems);
+    const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
     // 注意：这里是 **Uint8Array 二进制内容**，下游必须用 new Blob([bytes]) 原样写出。
     // 一旦把它当字符串处理（或退回成 data URL），下载下来的 .xlsx 就打不开。
     const spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
