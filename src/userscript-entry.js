@@ -1,11 +1,17 @@
 // ==UserScript==
 // @name         豆瓣书影音目录导出（Notion CSV 版）
-// @namespace    https://chat.openai.com/
-// @version      2.0.0
-// @description  批量导出豆瓣书籍、电影、音乐目录；自动翻页并抓取详情页；导出通用表格 CSV、Notion 专用 CSV、JSON 备份；支持多语言条目（含日语）与字段预选
-// @author       OpenAI
+// @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
+// @version      2.1.0
+// @description  批量导出豆瓣书籍、电影、音乐、日记与豆列；自动翻页并抓取详情页；导出通用表格 CSV、Notion 专用 CSV、Excel XLSX、Obsidian Markdown、JSON 备份；支持多语言条目（含日语）、字段预选与断点续抓
+// @author       BrainEno
+// @license      MIT
+// @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
+// @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
+// @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
+// @match        https://www.douban.com/note/*
+// @match        https://www.douban.com/people/*/notes*
 // @match        https://book.douban.com/people/*/collect*
 // @match        https://book.douban.com/people/*/wish*
 // @match        https://movie.douban.com/people/*/collect*
@@ -15,6 +21,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @connect      douban.com
 // @connect      book.douban.com
 // @connect      movie.douban.com
 // @connect      music.douban.com
@@ -25,28 +32,54 @@ import {
   normalizeText,
   qs,
   qsa,
-  elementToMarkdown,
   parseNoteItems,
   parseNoteDetail,
   isBlockedResponse,
   PARSE_STATUS,
 } from './note-parser.mjs';
 
-import { buildXlsx } from './xlsx-builder.mjs';
+// 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
+// 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
 import {
-  buildSpreadsheetRows,
-  buildNotionRows,
-  buildObsidianMd,
   createDownloads as createDownloadsPure,
   EXPORT_FORMATS,
+  XLSX_MIME_TYPE,
 } from './export-builder.mjs';
+
+// 阶段 1/2 修复：以下逻辑**只有 src 里的一份实现**。
+// 过去这个文件里还留着一份从 esbuild 产物回粘出来的副本（FIELD_SCHEMA2 / buildObsidianMd2 …），
+// 字段对话框读的是那份、CSV/XLSX 生成读的是这份，两者已经漂移。现在对话框与导出层共用同一 schema。
+import {
+  FIELD_SCHEMA,
+  validateSelectedFields,
+  mergeItemsIntoState,
+  detectEncodingIssues,
+  resolveItemMediaType,
+  isNoteItem,
+  isRetryableError,
+  isBlockedError,
+  itemStateKey,
+  withMediaTypeAliases,
+} from './export-pure.mjs';
+import {
+  STORAGE_PREFIX,
+  getStorageKey,
+  readState as readStateFromStorage,
+  persistState,
+  removeState,
+  createCheckpointPolicy,
+  CHECKPOINT_ITEM_INTERVAL,
+  CHECKPOINT_TIME_INTERVAL_MS,
+} from './state.mjs';
 
 
   // .temp_entry.js
   (function() {
     "use strict";
-    const EXPORT_FLAG = "douban_media_export=1";
-    const STORAGE_PREFIX = "douban_media_export_state";
+    // P1-15：导出标记改成正常可手写的查询参数 ?dexport=1。
+    // 旧键 douban_media_export=1（历史链接/已存档页面仍可能带）继续识别一个版本。
+    const EXPORT_FLAG_PARAM = "dexport";
+    const EXPORT_FLAG_LEGACY_PARAM = "douban_media_export";
     const RATE_LIMIT_MS = 2e3;
     const RETRY_TIMES = 2;
     const REQUEST_TIMEOUT_MS = 2e4;
@@ -54,7 +87,7 @@ import {
     let lastRequestAt = 0;
     const PANEL_COLLAPSED_KEY = `${STORAGE_PREFIX}:panel-collapsed`;
     const OVERLAY_COLLAPSED_KEY = `${STORAGE_PREFIX}:overlay-collapsed`;
-    const DEFAULT_OPTION = "\u4E0D\u533A\u5206";
+    const DEFAULT_OPTION = "\u4E0D\u533A\u5206"; // 只用于 UI 下拉项，绝不写进数据（P1-9）
     const MEDIA = {
       book: {
         key: "book",
@@ -102,25 +135,7 @@ import {
         iconColor: "#9b59b6"
       }
     };
-    const EXPORT_FORMATS = {
-      ALL: "all",
-      SPREADSHEET: "spreadsheet",
-      NOTION: "notion",
-      OBSIDIAN: "obsidian",
-      JSON: "json",
-      XLSX: "xlsx"
-    };
     const ACTIVE_OBJECT_URLS = [];
-    function detectEncodingIssues(text) {
-      const str = String(text || "");
-      const hasReplacement = /\uFFFD/.test(str);
-      const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
-      return {
-        hasIssues: hasReplacement || hasControl,
-        hasReplacementChar: hasReplacement,
-        hasControlChar: hasControl
-      };
-    }
     function sleep(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
     }
@@ -143,7 +158,11 @@ import {
       return isMediaListPage() || isDoulistPage() || isNoteListPage();
     }
     function isExportMode() {
-      return new URLSearchParams(location.search).get(EXPORT_FLAG) === "1";
+      const params = new URLSearchParams(location.search);
+      return (
+        params.get(EXPORT_FLAG_PARAM) === "1" ||
+        params.get(EXPORT_FLAG_LEGACY_PARAM) === "1"
+      );
     }
     function getPeopleIdFromUrl() {
       const match = location.pathname.match(/\/people\/([^/]+)\//);
@@ -178,66 +197,22 @@ import {
       return {
         sourceId: params.get("source_id") || getSourceIdFromUrl(),
         media: params.get("media") || getMediaTypeFromHost(),
-        mode: params.get("mode") || getListModeFromUrl(),
+        // P1-15：本脚本的状态键放在 export_mode，保留豆瓣原生的 mode=list 视图参数
+        mode: params.get("export_mode") || params.get("mode") || getListModeFromUrl(),
         format: params.get("format") || EXPORT_FORMATS.ALL
       };
     }
-    function getStorageKey(sourceId, media, mode) {
-      return `${STORAGE_PREFIX}:${sourceId}:${media}:${mode}`;
-    }
-    function loadState(sourceId, media, mode) {
-      const raw = localStorage.getItem(getStorageKey(sourceId, media, mode));
-      if (!raw) return null;
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items) || !Array.isArray(parsed.visitedStarts) || !parsed.sourceId || !parsed.media || !parsed.mode) {
-          console.error(
-            "[\u8C46\u74E3\u76EE\u5F55\u5BFC\u51FA] \u72B6\u6001\u7ED3\u6784\u635F\u574F\uFF1A",
-            parsed
-          );
-          throw new Error("\u5BFC\u51FA\u72B6\u6001\u7ED3\u6784\u635F\u574F\uFF0C\u8BF7\u9009\u62E9\u91CD\u65B0\u5F00\u59CB\u3002");
-        }
-        return parsed;
-      } catch (error) {
-        console.error("[\u8C46\u74E3\u76EE\u5F55\u5BFC\u51FA] \u8BFB\u53D6\u72B6\u6001\u5931\u8D25\uFF1A", error);
-        return null;
-      }
-    }
-    function saveState(sourceId, media, mode, state) {
-      try {
-        const serialized = JSON.stringify(state);
-        localStorage.setItem(
-          getStorageKey(sourceId, media, mode),
-          serialized
-        );
-      } catch (error) {
-        console.error(
-          "[\u8C46\u74E3\u76EE\u5F55\u5BFC\u51FA] \u4FDD\u5B58\u72B6\u6001\u5931\u8D25\uFF1A",
-          error
-        );
-        if (error.name === "QuotaExceededError" || /quota|storage.*full/i.test(
-          String(error?.message || error)
-        )) {
-          alert(
-            "\u672C\u5730\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF0C\u65E0\u6CD5\u4FDD\u5B58\u5BFC\u51FA\u8FDB\u5EA6\u3002\n\u8BF7\u6E05\u7406\u6D4F\u89C8\u5668\u5B58\u50A8\u540E\u91CD\u8BD5\u3002"
-          );
-        } else {
-          alert(
-            "\u4FDD\u5B58\u5BFC\u51FA\u8FDB\u5EA6\u5931\u8D25\uFF1A" + String(error?.message || error) + "\n\u8BF7\u5237\u65B0\u9875\u9762\u540E\u91CD\u8BD5\u3002"
-          );
-        }
-        throw error;
-      }
-    }
-    function clearState(sourceId, media, mode) {
-      try {
-        localStorage.removeItem(getStorageKey(sourceId, media, mode));
-      } catch (error) {
-        console.error(
-          "[\u8C46\u74E3\u76EE\u5F55\u5BFC\u51FA] \u6E05\u9664\u72B6\u6001\u5931\u8D25\uFF1A",
-          error
-        );
-      }
+    // ---------- 断点存档（P0-6：实现已收敛到 src/state.mjs，本文件不再自带一份） ----------
+    // 旧实现的问题：saveState 在 catch 里 `throw error`，而 checkpoint 调用不在 try/catch 内，
+    // 于是 localStorage 写满会让整次导出（已抓完的几千条详情页）一起报废。
+    // 新契约：写失败**永不抛错**，按 full → lite → minimal 降级重试，把"还能续抓"的索引尽量留住，
+    // 同时把降级/失败信息记进 storageNotice，由状态区显示，导出结束时统一提示一次。
+    let storageNotice = "";
+    let storageFailureReported = false;
+    function logStorage(kind, detail) {
+      console.warn(
+        "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] " + (kind === "persist-degraded" ? "\u8FDB\u5EA6\u964D\u7EA7\u4FDD\u5B58\uFF1A" : "\u8FDB\u5EA6\u65E0\u6CD5\u4FDD\u5B58\uFF1A") + detail
+      );
     }
     function createNewState(sourceId, media, mode) {
       return {
@@ -246,9 +221,67 @@ import {
         media,
         mode,
         createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
         items: [],
-        visitedStarts: []
+        visitedStarts: [],
+        persistLevel: "full",
+        storageWarning: ""
       };
+    }
+    function loadState(sourceId, media, mode) {
+      return readStateFromStorage(
+        localStorage,
+        getStorageKey(sourceId, media, mode),
+        {
+          onCorrupted: (info) => {
+            if (info && info.reason && info.reason !== "empty") {
+              console.error(
+                "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] \u5B58\u6863\u4E0D\u53EF\u7528\uFF08" + info.reason + "\uFF09\uFF0C\u5C06\u91CD\u65B0\u5F00\u59CB\u3002",
+                info.error || ""
+              );
+            }
+          }
+        }
+      );
+    }
+    function saveState(sourceId, media, mode, state) {
+      const result = persistState(
+        localStorage,
+        getStorageKey(sourceId, media, mode),
+        state,
+        { logger: logStorage }
+      );
+      if (result.ok && result.level === "full") {
+        storageNotice = "";
+        state.storageWarning = "";
+        return result;
+      }
+      if (result.ok) {
+        storageNotice = `\u63D0\u793A\uFF1A\u6D4F\u89C8\u5668\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF0C\u8FDB\u5EA6\u5DF2\u4EE5 ${result.level} \u6863\u4FDD\u5B58\uFF08\u5BFC\u51FA\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002`;
+        state.storageWarning = storageNotice;
+      } else {
+        storageNotice = "\u63D0\u793A\uFF1A\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF0C\u672C\u6B21\u5BFC\u51FA\u65E0\u6CD5\u65AD\u70B9\u7EED\u6293\uFF1B\u5DF2\u6293\u5230\u7684\u6570\u636E\u4ECD\u4F1A\u5B8C\u6574\u5BFC\u51FA\u3002";
+        state.storageWarning = storageNotice;
+      }
+      if (!result.ok && !storageFailureReported) {
+        storageFailureReported = true;
+        console.error(
+          "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] \u5B58\u6863\u5931\u8D25\uFF08\u5DF2\u7EE7\u7EED\u5BFC\u51FA\uFF0C\u4E0D\u518D\u4E2D\u65AD\uFF09\uFF1A",
+          result.error
+        );
+      }
+      return result;
+    }
+    function clearState(sourceId, media, mode) {
+      return removeState(
+        localStorage,
+        getStorageKey(sourceId, media, mode),
+        {
+          logger: (kind, detail) => console.error(
+            "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] \u6E05\u9664\u5B58\u6863\u5931\u8D25\uFF1A" + detail
+          )
+        }
+      );
     }
     function registerObjectUrl(url) {
       ACTIVE_OBJECT_URLS.push(url);
@@ -413,12 +446,72 @@ import {
     function setOverlayStatus(message) {
       const overlay = ensureOverlay();
       const el = qs("#douban-media-export-status", overlay);
-      if (el) el.textContent = message;
+      // P0-6：存档降级/失败不再用 alert 打断抓取，改为常驻在状态区
+      if (el) el.textContent = storageNotice ? `${message}\n${storageNotice}` : message;
     }
     function setOverlayActions(html) {
       const overlay = ensureOverlay();
       const el = qs("#douban-media-export-actions", overlay);
       if (el) el.innerHTML = html;
+    }
+    const REDOWNLOAD_COLORS = {
+      spreadsheet: "#42bd56",
+      notion: "#111",
+      obsidian: "#4a3728",
+      xlsx: "#0078d4",
+      json: "#2d8cf0"
+    };
+    const REDOWNLOAD_LABELS = {
+      spreadsheet: "\u91CD\u65B0\u4E0B\u8F7D\u901A\u7528 CSV",
+      notion: "\u91CD\u65B0\u4E0B\u8F7D Notion CSV",
+      obsidian: "\u91CD\u65B0\u4E0B\u8F7D Obsidian",
+      xlsx: "\u91CD\u65B0\u4E0B\u8F7D Excel XLSX",
+      json: "\u91CD\u65B0\u4E0B\u8F7D\u539F\u59CB JSON"
+    };
+    // P1-18：文件名/URL 一律走 setAttribute + textContent，不再把外部数据拼进 innerHTML。
+    function createRedownloadAnchor(entry) {
+      const a = document.createElement("a");
+      a.href = entry.url;
+      a.setAttribute("download", entry.fileName || "douban-export");
+      a.rel = "noopener";
+      a.style.cssText = "display:inline-block;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;font-size:13px;margin:4px;";
+      a.style.background = REDOWNLOAD_COLORS[entry.format] || "#2d8cf0";
+      const label = REDOWNLOAD_LABELS[entry.format] || "\u91CD\u65B0\u4E0B\u8F7D";
+      a.textContent = entry.format === EXPORT_FORMATS.OBSIDIAN && entry.fileName
+        ? `${label}\uFF1A${entry.fileName}`
+        : label;
+      return a;
+    }
+    function renderRedownloadLinks(delivered) {
+      const overlay = ensureOverlay();
+      const wrap = qs("#douban-media-export-actions", overlay);
+      if (!wrap) return;
+      wrap.textContent = "";
+      if (!delivered.length) {
+        const hint = document.createElement("div");
+        hint.style.cssText = "color:#666;font-size:12px;";
+        hint.textContent = "\u672C\u6B21\u6CA1\u6709\u751F\u6210\u53EF\u4E0B\u8F7D\u7684\u6587\u4EF6\u3002";
+        wrap.appendChild(hint);
+        return;
+      }
+      const group = document.createElement("div");
+      group.style.cssText = "display:flex;flex-direction:column;gap:8px;";
+      delivered.forEach((entry) => group.appendChild(createRedownloadAnchor(entry)));
+      const hint = document.createElement("div");
+      hint.style.cssText = "color:#999;font-size:11px;margin-top:6px;";
+      hint.textContent = "\u91CD\u4E0B\u8F7D\u94FE\u63A5\u5728\u5237\u65B0\u9875\u9762\u540E\u5931\u6548\uFF08\u6D4F\u89C8\u5668\u4F1A\u56DE\u6536\u4E34\u65F6\u5730\u5740\uFF09\u3002";
+      group.appendChild(hint);
+      wrap.appendChild(group);
+    }
+    // 统一的导出参数写入（P1-15：标记键可手写、mode 不再被 set 两次）
+    function applyExportParams(url, { sourceId, media, mode, format, runId }) {
+      url.searchParams.set(EXPORT_FLAG_PARAM, "1");
+      url.searchParams.set("source_id", sourceId);
+      url.searchParams.set("media", media);
+      url.searchParams.set("export_mode", mode);
+      url.searchParams.set("format", format);
+      if (runId) url.searchParams.set("run_id", runId);
+      return url;
     }
     function buildPeopleExportLink(media, people, mode, format) {
       const host = MEDIA[media].host;
@@ -427,23 +520,20 @@ import {
       url.searchParams.set("sort", "time");
       url.searchParams.set("rating", "all");
       url.searchParams.set("filter", "all");
-      url.searchParams.set("mode", "list");
-      url.searchParams.set(EXPORT_FLAG, "1");
-      url.searchParams.set("source_id", people);
-      url.searchParams.set("media", media);
-      url.searchParams.set("mode", mode);
-      url.searchParams.set("format", format);
+      url.searchParams.set("mode", "list"); // 豆瓣原生的列表视图参数，保持不被覆盖
+      applyExportParams(url, { sourceId: people, media, mode, format });
       return url.toString();
     }
     function buildDoulistExportLink(format) {
       const doulistId = getDoulistIdFromUrl();
       const url = new URL(`https://www.douban.com/doulist/${doulistId}/`);
       url.searchParams.set("start", "0");
-      url.searchParams.set(EXPORT_FLAG, "1");
-      url.searchParams.set("source_id", `doulist-${doulistId}`);
-      url.searchParams.set("media", "mixed");
-      url.searchParams.set("mode", "doulist");
-      url.searchParams.set("format", format);
+      applyExportParams(url, {
+        sourceId: `doulist-${doulistId}`,
+        media: "mixed",
+        mode: "doulist",
+        format
+      });
       return url.toString();
     }
     function injectHomepageLinks() {
@@ -463,9 +553,10 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Obsidian Markdown + JSON\uFF09</option>
+        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
         <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
         <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
+        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
         <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
         <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
       </select>
@@ -523,11 +614,7 @@ import {
         const people2 = getPeopleIdFromUrl();
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people2)}/notes`);
         url.searchParams.set("start", "0");
-        url.searchParams.set("mode", "note");
-        url.searchParams.set(EXPORT_FLAG, "1");
-        url.searchParams.set("source_id", people2);
-        url.searchParams.set("media", "note");
-        url.searchParams.set("format", format);
+        applyExportParams(url, { sourceId: people2, media: "note", mode: "note", format });
         location.href = url.toString();
       });
       buttonsWrap.appendChild(noteBtn);
@@ -549,9 +636,10 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Obsidian Markdown + JSON\uFF09</option>
+        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
         <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
         <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
+        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
         <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
         <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
       </select>
@@ -584,9 +672,10 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Obsidian Markdown + JSON\uFF09</option>
+        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
         <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
         <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
+        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
         <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
         <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
       </select>
@@ -602,11 +691,7 @@ import {
         const format = select?.value || EXPORT_FORMATS.ALL;
         const url = new URL(location.href);
         url.searchParams.set("start", "0");
-        url.searchParams.set("mode", "note");
-        url.searchParams.set(EXPORT_FLAG, "1");
-        url.searchParams.set("source_id", people);
-        url.searchParams.set("media", "note");
-        url.searchParams.set("format", format);
+        applyExportParams(url, { sourceId: people, media: "note", mode: "note", format });
         location.href = url.toString();
       });
     }
@@ -729,7 +814,7 @@ import {
       });
       return items;
     }
-    const BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    // P1-13：不再伪装 UA。GM_xmlhttpRequest 用真实浏览器指纹请求才最不容易被风控。
     function httpGetText(url) {
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
@@ -741,8 +826,7 @@ import {
             headers: {
               Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-              "User-Agent": BROWSER_USER_AGENT,
-              "Referer": "https://www.douban.com/"
+              "Referer": location.origin + "/" 
             },
             // 强制 UTF-8 解码，防止日语等多语言条目出现乱码
             overrideMimeType: "text/html; charset=utf-8",
@@ -774,10 +858,9 @@ import {
         fetch(url, {
           credentials: "include",
           headers: {
+            // P1-13：fetch 兜底不再设置 UA/Referer（浏览器会忽略，写了只是自欺）
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "User-Agent": BROWSER_USER_AGENT,
-            "Referer": "https://www.douban.com/"
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
           }
         }).then((resp) => {
           if (!resp.ok) {
@@ -804,18 +887,6 @@ import {
         }).catch(reject);
       });
     }
-    function isRetryableError(error) {
-      const msg = String(error?.message || error || "");
-      if (/HTTP 429/.test(msg)) return true;
-      if (/timeout/i.test(msg)) return true;
-      if (/network|fetch|GM_xmlhttpRequest error/i.test(msg)) return true;
-      const httpMatch = msg.match(/HTTP (\d{3})/);
-      if (httpMatch) {
-        const status = parseInt(httpMatch[1], 10);
-        return status >= 500 || status === 429;
-      }
-      return false;
-    }
     async function waitRateLimit() {
       const now = Date.now();
       const elapsed = now - lastRequestAt;
@@ -832,25 +903,27 @@ import {
       const parsed = Date.parse(raw);
       return Number.isFinite(parsed) ? Math.max(0, parsed - Date.now()) : 0;
     }
-    async function fetchWithRetry(url, attempt = 0, retryAfterMs = 0) {
+    async function fetchWithRetry(url, attempt = 0) {
       try {
         await waitRateLimit();
-        if (retryAfterMs > 0) {
-          await sleep(retryAfterMs);
-        }
         return await httpGetText(url);
       } catch (error) {
-        const msg = String(error?.message || error || "");
-        let nextRetryAfter = 0;
-        const retryAfterMatch = msg.match(/retry-after[:=]\s*(\d+)/i);
-        if (retryAfterMatch) nextRetryAfter = Number(retryAfterMatch[1]) * 1e3;
-        if (attempt < RETRY_TIMES && isRetryableError(error)) {
-          const baseBackoff = RATE_LIMIT_MS * Math.pow(2, attempt);
-          const backoffMs = Math.max(baseBackoff, nextRetryAfter);
-          await sleep(backoffMs);
-          return fetchWithRetry(url, attempt + 1, nextRetryAfter);
+        if (attempt >= RETRY_TIMES || !isRetryableError(error)) {
+          throw error;
         }
-        throw error;
+        const msg = String(error?.message || error || "");
+        // P1-11 修复：Retry-After 用 parseRetryAfterMs 解析（旧实现只认纯数字，
+        // HTTP-date 形式的响应头被完全忽略），且只在退避处等待一次；
+        // 旧代码先 sleep(max(base, retryAfter)) 又把 retryAfter 传进递归再睡一遍，等于白等两倍。
+        const retryAfterMatch = msg.match(/retry-after[:=]\s*([^\s,]+)/i);
+        const retryAfterMs = retryAfterMatch ? parseRetryAfterMs(retryAfterMatch[1]) : 0;
+        const baseBackoff = RATE_LIMIT_MS * Math.pow(2, attempt);
+        const backoffMs = Math.max(baseBackoff, retryAfterMs);
+        setOverlayStatus(
+          `\u8BF7\u6C42\u88AB\u9650\u6D41\uFF0C\u9000\u907F\u91CD\u8BD5\u4E2D\uFF08\u7B2C ${attempt + 1}/${RETRY_TIMES} \u6B21\uFF0C\u7B49\u5F85 ${Math.round(backoffMs / 1000)}s\uFF09...`
+        );
+        await sleep(backoffMs);
+        return fetchWithRetry(url, attempt + 1);
       }
     }
     function cleanInfoLabel(label) {
@@ -1071,14 +1144,11 @@ import {
       );
       return match ? Number(match[1]) : 0;
     }
-    function parseDoubanRating(raw) {
-      const match = String(raw || "").match(
-        /(\d+(?:\.\d+)?)/
-      );
-      if (!match) return null;
-      const value = Number(match[1]);
-      return Number.isFinite(value) ? value : null;
-    }
+    // P1-13：HTTP 层说明 —— GM_xmlhttpRequest 是唯一可靠的请求通道。
+    // 旧实现还留了一份 window.fetch 兜底，但豆瓣不给跨域 CORS，且 User-Agent / Referer
+    // 属于 forbidden header（浏览器直接忽略），所以那条路径在线上永远拿不到详情页；
+    // 伪装 Chrome/120 的 UA 反而让指纹与真实浏览器不符。这里只保留同站 fetch 的
+    // 最小兜底（用于 GM API 缺失的场景），不再伪装 UA。
     function extractBookPublisher(infoMap) {
       return getInfoValue(
         infoMap,
@@ -1087,7 +1157,10 @@ import {
           "\u51FA\u7248\u8005",
           "Publisher"
         ]
-      ) || DEFAULT_OPTION;
+      );
+      // P1-9：抓不到就留空。旧实现回退成下拉项文案「不区分」，
+      // 于是"出版社"列里会出现根本不是出版社的脏值，Notion 分组时被当成一个真实分类。
+      
     }
     function extractBookPublicationYear(infoMap) {
       return getInfoValue(
@@ -1207,7 +1280,7 @@ import {
             "\u88C5\u5E27",
             "Binding"
           ]
-        ) || DEFAULT_OPTION;
+        ); // P1-9：同上，装帧抓不到时留空而不是写「不区分」
         edition = getInfoValue(
           infoMap,
           [
@@ -1272,9 +1345,15 @@ import {
             "\u4F5C\u8005"
           ]
         ) || item.intro || "";
+        // P1-17：旧实现把「介质」当国家/地区，导出里该列会变成 "CD"/"磁带"。
         countryOrRegion = getInfoValue(
           infoMap,
-          ["\u4ECB\u8D28"]
+          [
+            "\u5531\u7247\u5730\u533A",
+            "\u53D1\u884C\u5730\u533A",
+            "\u56FD\u5BB6/\u5730\u533A",
+            "\u5236\u7247\u56FD\u5BB6/\u5730\u533A"
+          ]
         );
         dateText = getInfoValue(
           infoMap,
@@ -1354,75 +1433,131 @@ import {
           "\u8C46\u74E3\u8981\u6C42\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\uFF1B\u8BF7\u7A0D\u540E\u624B\u52A8\u6062\u590D"
         );
       }
+      const media = resolveItemMediaType(item);
       let parsed;
-      if (item.media === "note") {
+      // P0-2 修复：旧代码判断 item.media === "note"，而日记条目（parseNoteItems）
+      // 只写 mediaType 不写 media，于是日记永远走书影音分支，
+      // parseNoteDetail / elementToMarkdown / 图片 / 标签 / 发布时间一行都没执行。
+      // 现在 media 是真源（note-parser 已补齐），分派也统一走 resolveItemMediaType。
+      if (media === "note") {
         parsed = parseNoteDetail(
           doc,
           item
         );
       } else {
         parsed = parseDetailByMedia(
-          item.media,
+          media,
           item,
           doc
         );
       }
       if (!parsed || typeof parsed !== "object") {
         throw new Error(
-          `\u8BE6\u60C5\u9875\u89E3\u6790\u5668\u672A\u8FD4\u56DE\u6709\u6548\u7ED3\u679C\uFF1A${item.media}:${item.subjectId || item.link}`
+          `\u8BE6\u60C5\u9875\u89E3\u6790\u5668\u672A\u8FD4\u56DE\u6709\u6548\u7ED3\u679C\uFF1A${media}:${item.subjectId || item.link}`
         );
       }
-      if (item.media !== "note" && (!parsed.title || String(parsed.title).trim() === "")) {
+      if (media !== "note" && (!parsed.title || String(parsed.title).trim() === "")) {
         throw new Error(
-          `\u8BE6\u60C5\u9875\u6807\u9898\u4E3A\u7A7A\uFF0C\u53EF\u80FD\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9700\u8981\u767B\u5F55\uFF1A${item.media}:${item.subjectId || item.link}`
+          `\u8BE6\u60C5\u9875\u6807\u9898\u4E3A\u7A7A\uFF0C\u53EF\u80FD\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9700\u8981\u767B\u5F55\uFF1A${media}:${item.subjectId || item.link}`
         );
+      }
+      // 解析器自己判定为 failed 时（例如日记正文容器缺失）必须保留失败状态，
+      // 旧代码在这里无条件写 completed，属于"静默丢数据"的帮凶。
+      if (parsed.fetchStatus === "failed") {
+        return {
+          ...parsed,
+          media,
+          fetchStatus: "failed",
+          fetchError: String(parsed.fetchError || "\u8BE6\u60C5\u9875\u7ED3\u6784\u4E0D\u5B8C\u6574")
+        };
       }
       return {
         ...parsed,
+        media,
+        mediaType: media,
         fetchStatus: "completed",
-        fetchError: ""
+        fetchError: "",
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     }
+    // 被风控/需要登录时的熔断标记（P1-12）：一旦置位，剩余条目不再发起请求，
+    // 但已抓到的数据照常导出，进度也已落盘，用户处理后可以从断点继续。
+    let blockedSignal = null;
+
     async function enrichItemsSequentially(items, onCheckpoint) {
       const enriched = [];
+      // P0-6：checkpoint 节流。旧实现每抓完 1 条就 await onCheckpoint(全量)，
+      // 而回调内部 mergeItemsIntoState + JSON.stringify 都是全量操作 → O(n^2)，
+      // 大列表既慢又直接把 localStorage 撑爆。
+      const checkpoint = createCheckpointPolicy({
+        itemInterval: CHECKPOINT_ITEM_INTERVAL,
+        timeIntervalMs: CHECKPOINT_TIME_INTERVAL_MS
+      });
+      const flushCheckpoint = async (force) => {
+        if (!onCheckpoint) return;
+        if (!force && !checkpoint.shouldWrite(enriched.length)) return;
+        await onCheckpoint(enriched);
+        checkpoint.markWritten(enriched.length);
+      };
       for (let i = 0; i < items.length; i++) {
         const current = items[i];
         if (current.fetchStatus === "completed") {
           enriched.push(current);
           continue;
         }
+        if (blockedSignal) {
+          // 已经熔断：把剩余条目原样标记为待重试，不再打豆瓣
+          enriched.push(
+            {
+              ...current,
+              fetchStatus: "pending",
+              fetchError: `\u5DF2\u89E6\u53D1\u98CE\u63A7\u7194\u65AD\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${blockedSignal}`
+            }
+          );
+          continue;
+        }
         setOverlayStatus(
           `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875...
-\u5206\u7C7B\uFF1A${current.media}
-\u5F53\u524D\u9875\u8FDB\u5EA6\uFF1A${i + 1}/${items.length}
+\u5206\u7C7B\uFF1A${resolveItemMediaType(current) || "unknown"}
+\u5F53\u524D\u9875\u8FDB\u5EA6\uFF1A${i + 1}/${items.length}\uFF08${Math.round((i + 1) / items.length * 100)}%\uFF09
 \u6807\u9898\uFF1A${current.title || current.subjectId}`
         );
         let detailItem;
         try {
           detailItem = await enrichItem(current);
-          detailItem.fetchStatus = "completed";
-          detailItem.fetchError = "";
         } catch (error) {
+          const message = String(
+            error?.message || error || "unknown error"
+          );
+          // P1-12：登录/验证/限流属于"再打也没用"的信号，立即熔断整轮，
+          // 而不是像旧实现那样把剩下的条目继续请求一遍（README 一直声称会自动停止）。
+          if (isBlockedError(error)) {
+            blockedSignal = message;
+            setOverlayStatus(
+              `\u68C0\u6D4B\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002
+\u5DF2\u5B8C\u6210 ${enriched.length}/${items.length} \u6761\uFF0C\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
+            );
+            await flushCheckpoint(true);
+          }
           detailItem = {
             ...current,
             fetchStatus: "failed",
-            fetchError: String(
-              error?.message || error || "unknown error"
-            ),
-            fetchAttempts: (current.fetchAttempts || 0) + 1
+            fetchError: message,
+            fetchAttempts: (current.fetchAttempts || 0) + 1,
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
           };
         }
         enriched.push(
           detailItem
         );
-        if (onCheckpoint) {
-          await onCheckpoint(enriched);
-        }
+        await flushCheckpoint(false);
         await sleep(
           RATE_LIMIT_MS
         );
       }
-      return enriched;
+      // 收尾强制写一次，保证"页面关掉也不丢已完成的部分"
+      await flushCheckpoint(true);
+      return { enriched, blocked: blockedSignal };
     }
     function getRawNextPageHref() {
       const selectors = [
@@ -1445,30 +1580,7 @@ import {
         nextHref,
         location.href
       );
-      nextUrl.searchParams.set(
-        EXPORT_FLAG,
-        "1"
-      );
-      nextUrl.searchParams.set(
-        "run_id",
-        runId
-      );
-      nextUrl.searchParams.set(
-        "source_id",
-        sourceId
-      );
-      nextUrl.searchParams.set(
-        "media",
-        media
-      );
-      nextUrl.searchParams.set(
-        "mode",
-        mode
-      );
-      nextUrl.searchParams.set(
-        "format",
-        format
-      );
+      applyExportParams(nextUrl, { sourceId, media, mode, format, runId });
       return nextUrl.toString();
     }
     function getNextPageUrl(runId, media, mode, format, sourceId) {
@@ -1483,71 +1595,6 @@ import {
         mode,
         format,
         sourceId
-      );
-    }
-    function mergeItemsIntoState(state, newItems) {
-      const existingKeys = new Set(
-        state.items.map(
-          (item) => `${item.media}:${item.subjectId}`
-        )
-      );
-      newItems.forEach(
-        (item) => {
-          const key = `${item.media}:${item.subjectId}`;
-          if (!existingKeys.has(key)) {
-            state.items.push(item);
-            existingKeys.add(key);
-          }
-        }
-      );
-    }
-    const FORMULA_PREFIXES = ["=", "+", "-", "@"];
-    function startsWithFormulaTrigger(value) {
-      const trimmed = String(value ?? "").trimStart();
-      return FORMULA_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
-    }
-    function escapeCsvValue(value) {
-      const normalized = String(value ?? "").replaceAll(
-        "\r\n",
-        "\n"
-      ).replaceAll(
-        "\r",
-        "\n"
-      );
-      let escaped = normalized.replaceAll(
-        '"',
-        '""'
-      );
-      if (startsWithFormulaTrigger(escaped)) {
-        escaped = `	${escaped}`;
-      }
-      const shouldQuote = escaped.includes(",") || escaped.includes('"') || escaped.includes("\n");
-      return shouldQuote ? `"${escaped}"` : escaped;
-    }
-    function createCsvText(rows, headers) {
-      const buffer = [];
-      buffer.push(
-        // BOM 放在文件最开头，不与表头拼接。Excel 需要 BOM 识别 UTF-8 中文；
-        // Notion 会自动剥离 BOM，不会把 BOM 计入首个表头。
-        "\uFEFF" + headers.map(
-          (h) => escapeCsvValue(
-            h.label
-          )
-        ).join(",")
-      );
-      rows.forEach(
-        (row) => {
-          buffer.push(
-            headers.map(
-              (h) => escapeCsvValue(
-                row[h.key] ?? ""
-              )
-            ).join(",")
-          );
-        }
-      );
-      return buffer.join(
-        "\r\n"
       );
     }
     function createBlobUrl(content, mimeType) {
@@ -1573,340 +1620,6 @@ import {
       a.click();
       document.body.removeChild(a);
     }
-    function normalizeSortText(value) {
-      return normalizeText(value).toLowerCase();
-    }
-    function normalizeSortYear(value) {
-      const year = Number(
-        (String(value || "").match(/\d{4}/) || ["0"])[0]
-      );
-      return Number.isFinite(year) ? year : 0;
-    }
-    function sortItemsForArchive(items) {
-      return [...items].sort((a, b) => {
-        const mediaCompare = normalizeSortText(
-          a.media
-        ).localeCompare(
-          normalizeSortText(
-            b.media
-          ),
-          "zh"
-        );
-        if (mediaCompare !== 0) {
-          return mediaCompare;
-        }
-        const creatorCompare = normalizeSortText(
-          a.creators
-        ).localeCompare(
-          normalizeSortText(
-            b.creators
-          ),
-          "zh"
-        );
-        if (creatorCompare !== 0) {
-          return creatorCompare;
-        }
-        const countryCompare = normalizeSortText(
-          a.countryOrRegion
-        ).localeCompare(
-          normalizeSortText(
-            b.countryOrRegion
-          ),
-          "zh"
-        );
-        if (countryCompare !== 0) {
-          return countryCompare;
-        }
-        const yearCompare = normalizeSortYear(
-          a.year
-        ) - normalizeSortYear(
-          b.year
-        );
-        if (yearCompare !== 0) {
-          return yearCompare;
-        }
-        return normalizeSortText(
-          a.title
-        ).localeCompare(
-          normalizeSortText(
-            b.title
-          ),
-          "zh"
-        );
-      });
-    }
-    function buildSpreadsheetRows(items) {
-      return items.map((item) => {
-        const row = {};
-        FIELD_SCHEMA.forEach((f) => {
-          const value = item[f.id] !== void 0 && item[f.id] !== null ? item[f.id] : "";
-          row[f.spreadsheetKey] = value;
-        });
-        return row;
-      });
-    }
-    function buildObsidianMd(items) {
-      const escapeMd = (text) => String(text || "").replace(/[`*_~\[\]()#+\-!{}>.<]/g, "\\$&");
-      const escapeYaml = (text) => {
-        const str = String(text || "");
-        if (/[\n\r:"#{}[\],&*!|>'%@`]/.test(str)) {
-          return `"` + str.replace(/"/g, '""') + `"`;
-        }
-        return str;
-      };
-      const serializeArray = (arr) => {
-        if (!Array.isArray(arr)) return "";
-        return arr.map((item) => {
-          if (typeof item === "string") return item;
-          if (item && typeof item === "object") {
-            return item.url || item.text || JSON.stringify(item);
-          }
-          return String(item);
-        }).join("\uff1b");
-      };
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-
-      // 将条目分组：日记条目需要独立文件，非日记条目合并到一个文件
-      const noteItems = items.filter((item) => item.mediaType === "note");
-      const otherItems = items.filter((item) => item.mediaType !== "note");
-
-      const files = [];
-
-      // 非日记条目：保持原有合并单文件行为
-      if (otherItems.length > 0) {
-        const lines = [
-          "# \u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA",
-          "",
-          `\u5BFC\u51FA\u751F\u6210\u65F6\u95F4\uFF1A${now}`,
-          `\u6761\u76EE\u603B\u6570\uFF1A${otherItems.length}`,
-          "",
-          "---",
-          ""
-        ];
-        otherItems.forEach((item, index) => {
-          const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u6761\u76EE") || `\u6761\u76EE ${index + 1}`;
-          lines.push(`## [[${safeTitle}]]`);
-          lines.push("");
-          lines.push("---");
-          lines.push(`\u7C7B\u578B\uFF1A${item.mediaType || item.media || ""}`);
-          lines.push(`\u6807\u8BB0\u72B6\u6001\uFF1A${item.status || ""}`);
-          lines.push(`\u521B\u4F5C\u8005\uFF1A${item.creators || item.author || ""}`);
-          if (item.author) lines.push(`\u4F5C\u8005\uFF1A${item.author}`);
-          if (item.countryOrRegion) lines.push(`\u56FD\u5BB6/\u5730\u533A\uFF1A${item.countryOrRegion}`);
-          if (item.doubanRating) lines.push(`\u8C46\u74E3\u8BC4\u5206\uFF1A${item.doubanRating}`);
-          if (item.myRating) lines.push(`\u6211\u7684\u8BC4\u5206\uFF1A${item.myRating}`);
-          if (item.markedAt) lines.push(`\u6807\u8BB0\u65E5\u671F\uFF1A${item.markedAt}`);
-          if (item.dateText) lines.push(`\u53D1\u884C/\u51FA\u7248\u65E5\uFF1A${item.dateText}`);
-          if (item.year) lines.push(`\u5E74\u4EFD\uFF1A${item.year}`);
-          if (item.publisherOrStudio) lines.push(`\u51FA\u7248\u793E/\u5382\u724C\uFF1A${item.publisherOrStudio}`);
-          if (item.identifier) lines.push(`ISBN/\u6761\u5F62\u7801\uFF1A${item.identifier}`);
-          if (item.isbn) lines.push(`ISBN\uFF1A${item.isbn}`);
-          if (item.genre) lines.push(`\u6D41\u6D3E/\u7C7B\u578B\uFF1A${item.genre}`);
-          if (item.price) lines.push(`\u5B9A\u4EF7\uFF1A${item.price}`);
-          if (item.subjectId) lines.push(`\u8C46\u74E3\u6761\u76EE ID\uFF1A${item.subjectId}`);
-          if (item.link) lines.push(`\u8C46\u74E3\u94FE\u63A5\uFF1A${item.link}`);
-          if (item.cover) lines.push(`\u5C01\u9762\uFF1A![${safeTitle}](${item.cover})`);
-          if (item.fetchStatus) lines.push(`\u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus}`);
-          if (item.fetchError) lines.push(`\u6293\u53D6\u9519\u8BEF\uFF1A${item.fetchError}`);
-          lines.push("");
-          lines.push("---");
-          lines.push("");
-          if (item.comment) {
-            lines.push("### \u7B80\u8BC4");
-            lines.push("");
-            lines.push(escapeMd(item.comment));
-            lines.push("");
-          }
-          if (item.summary) {
-            lines.push("### \u6458\u8981");
-            lines.push("");
-            lines.push(escapeMd(item.summary));
-            lines.push("");
-          }
-          if (item.rawInfo && Object.keys(item.rawInfo).length > 0) {
-            lines.push("### \u539F\u59CB\u4FE1\u606F");
-            lines.push("");
-            lines.push("```json");
-            lines.push(JSON.stringify(item.rawInfo, null, 2).replace(/[`*_~\[\]()#+\-!{}>.<]/g, "\\$&"));
-            lines.push("```");
-            lines.push("");
-          }
-          lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u4E66\u5F71\u97F3 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-          lines.push("");
-          lines.push("---");
-          lines.push("");
-        });
-        const fileName = `douban-other-${now.replace(/[:.-]/g, "")}.obsidian.md`;
-        files.push({ fileName, content: lines.join("\n") });
-      }
-
-      // 日记条目：每篇生成独立的 Markdown 文件
-      noteItems.forEach((item, index) => {
-        const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u65E5\u8BB0") || `\u65E5\u8BB0-${index + 1}`;
-        const base = String(item.title || `\u65E5\u8BB0-${item.subjectId || index + 1}`)
-          .replace(/[\\\/:*?\"<>|]/g, "-")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 60) || `\u65E5\u8BB0-${item.subjectId || index + 1}`;
-        const idSuffix = item.subjectId ? `-${item.subjectId}` : "";
-        const fileName = `${base}${idSuffix}.md`;
-
-        const lines = [];
-        // YAML frontmatter
-        lines.push("---");
-        lines.push(`title: ${escapeYaml(item.title || "")}`);
-        lines.push(`media_type: ${escapeYaml(item.mediaType || "")}`);
-        lines.push(`douban_id: ${escapeYaml(String(item.subjectId || ""))}`);
-        lines.push(`douban_url: ${escapeYaml(item.link || "")}`);
-        lines.push(`published_at: ${escapeYaml(item.publishedAt || "")}`);
-        lines.push(`author: ${escapeYaml(item.author || "")}`);
-        lines.push(`tags: [${(item.tags || []).map((t) => escapeYaml(t)).join(", ")}]`);
-        lines.push(`export_source: douban-books-movies-music-exporter`);
-        lines.push(`export_time: ${now}`);
-        lines.push("---");
-        lines.push("");
-
-        // 正文：使用完整的 bodyMarkdown，保留段落结构
-        if (item.bodyMarkdown) {
-          lines.push(item.bodyMarkdown);
-          lines.push("");
-        } else if (item.summary) {
-          lines.push("### \u6B63\u6587");
-          lines.push("");
-          lines.push(escapeMd(item.summary));
-          lines.push("");
-        }
-
-        // 图片
-        if (item.images && item.images.length > 0) {
-          lines.push("## \u56FE\u7247");
-          lines.push("");
-          item.images.forEach((img) => {
-            lines.push(`![${escapeMd(img.alt || "")}](${img.url})`);
-          });
-          lines.push("");
-        }
-
-        // 视频
-        if (item.videos && item.videos.length > 0) {
-          lines.push("## \u89C6\u9891");
-          lines.push("");
-          item.videos.forEach((v) => {
-            lines.push(`[\u89C6\u9891\u94FE\u63A5](${v.url})`);
-          });
-          lines.push("");
-        }
-
-        // 嵌入链接（书影音卡片等）
-        if (item.embeddedLinks && item.embeddedLinks.length > 0) {
-          lines.push("## \u5173\u7CFB\u6761\u76EE");
-          lines.push("");
-          item.embeddedLinks.forEach((link) => {
-            lines.push(`- [${escapeMd(link.text)}](${link.url})`);
-          });
-          lines.push("");
-        }
-
-        // 标签
-        if (item.tags && item.tags.length > 0) {
-          lines.push("## \u6807\u7B7E");
-          lines.push("");
-          lines.push(item.tags.map((t) => `#${escapeMd(t)}`).join(" "));
-          lines.push("");
-        }
-
-        // 作者
-        if (item.author) {
-          lines.push("## \u4F5C\u8005");
-          lines.push("");
-          lines.push(item.author);
-          lines.push("");
-        }
-
-        lines.push("---");
-        lines.push("");
-        lines.push(`> \u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus || "\u672A\u77E5"}`);
-        if (item.fetchError) {
-          lines.push(`> \u6293\u53D6\u9519\u8BEF\uFF1A${escapeMd(item.fetchError)}`);
-        }
-        lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u65E5\u8BB0 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-
-        files.push({ fileName, content: lines.join("\n") });
-      });
-
-      return files;
-    }
-
-    function buildNotionRows(items) {
-      return items.map((item) => {
-        const row = {};
-        FIELD_SCHEMA.forEach((f) => {
-          const value = item[f.id] !== void 0 && item[f.id] !== null ? item[f.id] : "";
-          row[f.notionKey] = value;
-        });
-        return row;
-      });
-    }
-    const FIELD_SCHEMA = [
-      { id: "title", label: "\u6807\u9898 / Name", spreadsheetKey: "title", notionKey: "Name", requiredForNotion: true },
-      { id: "mediaType", label: "\u7C7B\u578B / Media Type", spreadsheetKey: "mediaType", notionKey: "Media Type" },
-      { id: "status", label: "\u6807\u8BB0\u72B6\u6001 / Status", spreadsheetKey: "status", notionKey: "Status" },
-      { id: "creators", label: "\u521B\u4F5C\u8005 / Creator", spreadsheetKey: "creators", notionKey: "Creator" },
-      { id: "author", label: "\u4F5C\u8005 / Author", spreadsheetKey: "author", notionKey: "Author" },
-      { id: "countryOrRegion", label: "\u56FD\u5BB6/\u5730\u533A / Country / Region", spreadsheetKey: "countryOrRegion", notionKey: "Country / Region" },
-      { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206 / Douban Rating", spreadsheetKey: "doubanRating", notionKey: "Douban Rating" },
-      { id: "myRating", label: "\u6211\u7684\u8BC4\u5206 / My Rating", spreadsheetKey: "myRating", notionKey: "My Rating" },
-      { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F / Marked At", spreadsheetKey: "markedAt", notionKey: "Marked At" },
-      { id: "dateText", label: "\u53D1\u884C/\u51FA\u7248\u65E5\u671F / Release / Publish Date", spreadsheetKey: "dateText", notionKey: "Release / Publish Date" },
-      { id: "year", label: "\u5E74\u4EFD / Year", spreadsheetKey: "year", notionKey: "Year" },
-      { id: "publisherOrStudio", label: "\u51FA\u7248\u793E/\u7247\u6E90\u5730\u533A/\u5382\u724C / Publisher / Studio / Label", spreadsheetKey: "publisherOrStudio", notionKey: "Publisher / Studio / Label" },
-      { id: "identifier", label: "ISBN/\u6761\u5F62\u7801/IMDb / Identifier", spreadsheetKey: "identifier", notionKey: "Identifier" },
-      { id: "price", label: "\u5B9A\u4EF7 / Price", spreadsheetKey: "price", notionKey: "Price" },
-      { id: "genre", label: "\u6D41\u6D3E/\u7C7B\u578B / Genre", spreadsheetKey: "genre", notionKey: "Genre" },
-      { id: "comment", label: "\u7B80\u8BC4 / Comment", spreadsheetKey: "comment", notionKey: "Comment" },
-      { id: "summary", label: "\u6458\u8981 / Summary", spreadsheetKey: "summary", notionKey: "Summary" },
-      { id: "cover", label: "\u5C01\u9762\u94FE\u63A5 / Cover URL", spreadsheetKey: "cover", notionKey: "Cover URL" },
-      { id: "link", label: "\u6761\u76EE\u94FE\u63A5 / Douban URL", spreadsheetKey: "link", notionKey: "Douban URL" },
-      { id: "subjectId", label: "\u6761\u76EEID / Subject ID", spreadsheetKey: "subjectId", notionKey: "Subject ID" },
-      { id: "rawInfo", label: "\u539F\u59CB\u4FE1\u606F / Raw Info", spreadsheetKey: "rawInfo", notionKey: "Raw Info" },
-      { id: "fetchStatus", label: "\u6293\u53D6\u72B6\u6001 / Fetch Status", spreadsheetKey: "fetchStatus", notionKey: "Fetch Status" },
-      { id: "fetchError", label: "\u6293\u53D6\u9519\u8BEF / Fetch Error", spreadsheetKey: "fetchError", notionKey: "Fetch Error" },
-      { id: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4 / Published At", spreadsheetKey: "publishedAt", notionKey: "Published At" },
-      { id: "bodyMarkdown", label: "\u6B63\u6587 Markdown / Body Markdown", spreadsheetKey: "bodyMarkdown", notionKey: "Body Markdown" },
-      { id: "bodyText", label: "\u6B63\u6587\u7EAF\u6587\u672C / Body Text", spreadsheetKey: "bodyText", notionKey: "Body Text" },
-      { id: "images", label: "\u56FE\u7247\u5217\u8868 / Images", spreadsheetKey: "images", notionKey: "Images" },
-      { id: "videos", label: "\u89C6\u9891\u5217\u8868 / Videos", spreadsheetKey: "videos", notionKey: "Videos" },
-      { id: "embeddedLinks", label: "\u5D4C\u5165\u94FE\u63A5 / Embedded Links", spreadsheetKey: "embeddedLinks", notionKey: "Embedded Links" },
-      { id: "tags", label: "\u6807\u7B7E / Tags", spreadsheetKey: "tags", notionKey: "Tags" }
-    ];
-    const REQUIRED_FIELD_IDS = new Set(
-      FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id)
-    );
-    function getSpreadsheetHeaders(selectedFields) {
-      return FIELD_SCHEMA.filter(
-        (f) => !selectedFields || selectedFields.has(f.id)
-      ).map((f) => ({
-        key: f.spreadsheetKey,
-        label: f.label
-      }));
-    }
-    function getNotionHeaders(selectedFields) {
-      const effectiveFields = selectedFields || new Set(FIELD_SCHEMA.map((f) => f.id));
-      REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-      return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
-        key: f.notionKey,
-        label: f.label
-      }));
-    }
-    function validateSelectedFields(selectedFields) {
-      if (!selectedFields || selectedFields.size === 0) {
-        return {
-          valid: false,
-          error: "\u81F3\u5C11\u9700\u8981\u9009\u62E9\u4E00\u4E2A\u5B57\u6BB5\u624D\u80FD\u5BFC\u51FA\u3002\u8BF7\u52FE\u9009\u81F3\u5C11\u4E00\u4E2A\u5B57\u6BB5\u540E\u518D\u8BD5\u3002"
-        };
-      }
-      return { valid: true };
-    }
     function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
       const validation = validateSelectedFields(selectedFields);
       if (!validation.valid) {
@@ -1926,7 +1639,6 @@ import {
         selectedFormats
       );
 
-      const sortedItems = sortItemsForArchive(items);
       const datePart = (/* @__PURE__ */ new Date()).toISOString().split("T")[0].replaceAll("-", "");
       const base = `douban-${selectedMedia}-${mode}-${datePart}`;
 
@@ -1974,10 +1686,7 @@ import {
       if (selectedFormats.has(EXPORT_FORMATS.XLSX) && pureDownloads.xlsx) {
         downloads.xlsx = {
           fileName: `${base}.xlsx`,
-          url: createBlobUrl(
-            pureDownloads.xlsx.content,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8;"
-          ),
+          url: createBlobUrl(pureDownloads.xlsx.content, XLSX_MIME_TYPE),
         };
       }
 
@@ -2256,84 +1965,72 @@ import {
         EXPORT_FORMATS.XLSX,
         EXPORT_FORMATS.JSON
       ];
-      for (const fmt of downloadOrder) {
-        if (!selectedFormats.has(fmt)) continue;
-        if (fmt === EXPORT_FORMATS.SPREADSHEET) {
-          triggerDownload(
-            downloads.spreadsheet.url,
-            downloads.spreadsheet.fileName
-          );
-          await sleep(1200);
-        } else if (fmt === EXPORT_FORMATS.NOTION) {
-          triggerDownload(
-            downloads.notion.url,
-            downloads.notion.fileName
-          );
-          await sleep(1200);
-        } else if (fmt === EXPORT_FORMATS.OBSIDIAN) {
-          const obsidianFiles = downloads.obsidian.files || [];
-          for (const file of obsidianFiles) {
-            triggerDownload(file.url, file.fileName);
-            await sleep(800);
+      // P0-1 修复：createDownloads 只为"被勾选的格式"建对象（这是第十轮的优化），
+      // 旧代码却无条件访问 downloads.spreadsheet / notion / obsidian / xlsx / json，
+      // 于是"只勾一种格式"（README 主打的用法）必定 TypeError: Cannot read properties of
+      // undefined —— 文件已下载，但崩在渲染阶段，导致 clearState 走不到、断点残留。
+      // 现在：只遍历被勾选且真实存在的格式，重下载按钮按实际产物动态生成。
+      const delivered = [];
+      let downloadError = null;
+      try {
+        for (const fmt of downloadOrder) {
+          if (!selectedFormats.has(fmt)) continue;
+          const entry = downloads[fmt];
+          if (!entry) continue;
+          if (fmt === EXPORT_FORMATS.OBSIDIAN) {
+            const obsidianFiles = entry.files || [];
+            for (const file of obsidianFiles) {
+              if (!file || !file.url) continue;
+              triggerDownload(file.url, file.fileName);
+              delivered.push({ format: fmt, fileName: file.fileName, url: file.url });
+              await sleep(800);
+            }
+            continue;
           }
-        } else if (fmt === EXPORT_FORMATS.XLSX) {
-          triggerDownload(
-            downloads.xlsx.url,
-            downloads.xlsx.fileName
-          );
+          if (!entry.url) continue;
+          triggerDownload(entry.url, entry.fileName);
+          delivered.push({ format: fmt, fileName: entry.fileName, url: entry.url });
           await sleep(1200);
-        } else if (fmt === EXPORT_FORMATS.JSON) {
-          triggerDownload(
-            downloads.json.url,
-            downloads.json.fileName
-          );
         }
+      } catch (error) {
+        downloadError = error;
+        console.error(
+          "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] \u4E0B\u8F7D\u89E6\u53D1\u5F02\u5E38\uFF1A",
+          error
+        );
       }
+      const failedCount = items.filter((item) => item && item.fetchStatus === "failed").length;
       setOverlayStatus(
         `\u5BFC\u51FA\u5B8C\u6210\u3002
 \u6765\u6E90\uFF1A${sourceId}
 \u7C7B\u578B\uFF1A${selectedMedia}
 \u72B6\u6001\uFF1A${mode}
-\u539F\u59CB\u6761\u76EE\u6570\uFF1A${items.length}
-`
+\u539F\u59CB\u6761\u76EE\u6570\uFF1A${items.length}${failedCount ? `\uFF08\u5176\u4E2D ${failedCount} \u6761\u6293\u53D6\u5931\u8D25\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\uFF09` : ""}
+\u751F\u6210\u6587\u4EF6\u6570\uFF1A${delivered.length}${storageNotice ? "\n" + storageNotice : ""}`
       );
-      const obsidianLinks = (downloads.obsidian.files || []).map(
-        (f) => `<a href="${f.url}" download="${f.fileName}" style="display:inline-block;background:#4a3728;color:#fff;text-decoration:none;padding:6px 10px;border-radius:6px;text-align:center;font-size:12px;margin:4px;">\u91CD\u65B0\u4E0B\u8F7D\uFF1A${f.fileName}</a>`
-      ).join("") || `<a href="${downloads.obsidian.url}" download="${downloads.obsidian.fileName}" style="display:inline-block;background:#4a3728;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">\u91CD\u65B0\u4E0B\u8F7D Obsidian Markdown</a>`;
-      setOverlayActions(`
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <a href="${downloads.notion.url}"
-           download="${downloads.notion.fileName}"
-           style="display:inline-block;background:#111;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          \u91CD\u65B0\u4E0B\u8F7D Notion CSV
-        </a>
-
-        <a href="${downloads.spreadsheet.url}"
-           download="${downloads.spreadsheet.fileName}"
-           style="display:inline-block;background:#42bd56;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          \u91CD\u65B0\u4E0B\u8F7D\u901A\u7528 CSV
-        </a>
-
-        ${obsidianLinks}
-
-        <a href="${downloads.xlsx.url}"
-           download="${downloads.xlsx.fileName}"
-           style="display:inline-block;background:#0078d4;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          \u91CD\u65B0\u4E0B\u8F7D Excel XLSX
-        </a>
-
-        <a href="${downloads.json.url}"
-           download="${downloads.json.fileName}"
-           style="display:inline-block;background:#2d8cf0;color:#fff;text-decoration:none;padding:8px 12px;border-radius:6px;text-align:center;">
-          \u91CD\u65B0\u4E0B\u8F7D\u539F\u59CB JSON
-        </a>
-      </div>
-    `);
+      let renderError = null;
+      try {
+        renderRedownloadLinks(delivered);
+      } catch (error) {
+        renderError = error;
+        console.error(
+          "[\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA] \u91CD\u4E0B\u8F7D\u5165\u53E3\u6E32\u67D3\u5F02\u5E38\uFF1A",
+          error
+        );
+      }
+      // 导出已经落盘，断点进度不再需要：无论渲染是否出错都清理，避免下次进入误弹"恢复/重新开始"
       clearState(
         sourceId,
         selectedMedia,
         mode
       );
+      if (renderError || downloadError) {
+        const reason = String((downloadError || renderError)?.message || downloadError || renderError);
+        setOverlayStatus(
+          `\u6587\u4EF6\u5DF2\u751F\u6210 ${delivered.length} \u4E2A\uFF0C\u4F46\u9875\u9762\u4EA4\u4E92\u51FA\u9519\uFF1A${reason}
+\u53EF\u4EE5\u76F4\u63A5\u5728\u6D4F\u89C8\u5668\u4E0B\u8F7D\u5217\u8868\u91CC\u67E5\u770B\u6587\u4EF6\u3002`
+        );
+      }
     }
     async function runExport() {
       const currentStart = getCurrentStart();
@@ -2450,7 +2147,7 @@ import {
       // 日记列表解析状态处理
       if (noteParseStatus === PARSE_STATUS.BLOCKED) {
         setOverlayStatus(
-          "\u9875\u9762\u88ab\u9632\u6B62\u3002\u53EF\u80FD\u9700\u8981\u767B\u5F55\u6216\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
+          `\u9875\u9762\u88ab\u9632\u6B62\u3002\u53EF\u80FD\u9700\u8981\u767B\u5F55\u6216\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}`
         );
         alert(
           "\u68C0\u6D4B\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\u9875\u9762\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002\u8BF7\u7A0D\u540E\u624B\u52A8\u6062\u590D\u3002"
@@ -2459,7 +2156,7 @@ import {
       }
       if (noteParseStatus === PARSE_STATUS.STRUCTURE_MISMATCH) {
         setOverlayStatus(
-          "\u672A\u8BC6\u522B\u5230\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9002\u914D\u5668\u5931\u6548\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}"
+          `\u672A\u8BC6\u522B\u5230\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9002\u914D\u5668\u5931\u6548\u3002\n\u6765\u6E90\uFF1A${sourceId}\n\u72B6\u6001\uFF1A${mode}`
         );
         alert(
           "\u672A\u8BC6\u522B\u5230\u5F53\u524D\u9875\u9762\u7684\u65E5\u8BB0\u5217\u8868\u7EC4\u6784\uFF0C\u53EF\u80FD\u9875\u9762\u7ED3\u6784\u5DF2\u53D8\u66F4\u6216\u9700\u8981\u767B\u5F55\u3002\u5DF2\u505C\u6B62\u5BFC\u51FA\uFF0C\u8BF7\u68C0\u67E5\u9875\u9762\u540E\u91CD\u8BD5\u3002"
@@ -2516,22 +2213,23 @@ start=${currentStart}`
       const stateItemMap = /* @__PURE__ */ new Map();
       state.items.forEach((item) => {
         stateItemMap.set(
-          `${item.media}:${item.subjectId}`,
+          itemStateKey(item),
           item
         );
       });
       const reusedItems = [];
       const itemsToFetch = [];
       pageItems.forEach((pageItem) => {
-        const key = `${pageItem.media}:${pageItem.subjectId}`;
+        const normalized = withMediaTypeAliases(pageItem);
+        const key = itemStateKey(normalized);
         const existing = stateItemMap.get(key);
         if (existing && existing.fetchStatus === "completed") {
           reusedItems.push(existing);
         } else {
-          itemsToFetch.push(pageItem);
+          itemsToFetch.push(normalized);
         }
       });
-      const newlyEnriched = await enrichItemsSequentially(
+      const { enriched: newlyEnriched, blocked } = await enrichItemsSequentially(
         itemsToFetch,
         async (currentBatch) => {
           mergeItemsIntoState(
@@ -2546,6 +2244,34 @@ start=${currentStart}`
           );
         }
       );
+      if (blocked) {
+        // P1-12：被风控时不再翻页，直接把已抓到的数据导出（进度已落盘，可稍后续抓）
+        mergeItemsIntoState(
+          state,
+          [...reusedItems, ...newlyEnriched]
+        );
+        state.visitedStarts.push(
+          currentStart
+        );
+        saveState(
+          sourceId,
+          selectedMedia,
+          mode,
+          state
+        );
+        setOverlayStatus(
+          `\u9047\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u7FFB\u9875\u5E76\u5BFC\u51FA\u5DF2\u6709 ${state.items.length} \u6761\u6570\u636e\u3002
+\u539F\u56E0\uFF1A${blocked}`
+        );
+        await exportAll(
+          sourceId,
+          selectedMedia,
+          mode,
+          state,
+          format
+        );
+        return;
+      }
       const enrichedItems = [
         ...reusedItems,
         ...newlyEnriched

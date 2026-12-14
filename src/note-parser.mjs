@@ -4,25 +4,35 @@
 // 生产代码（script.js）与测试代码必须共同导入此模块，禁止维护两套复制的解析逻辑。
 
 // ============================================================
+// DOM 节点类型常量
+// ============================================================
+
+// P2-11：旧实现直接读全局 `NODE_TYPE_TEXT` / `NODE_TYPE_ELEMENT`，
+// 于是本模块虽自称"可在 Node 中导入测试"，实际必须先由测试注入 global.Node 垫片。
+// 节点类型是 DOM 规范里的固定数值，直接用常量即可（浏览器/Node 行为一致）。
+const NODE_TYPE_ELEMENT = 1;
+const NODE_TYPE_TEXT = 3;
+
+// ============================================================
 // 文本规范化
 // ============================================================
 
-export function normalizeText(text) {
-  return String(text || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// normalizeText 在 export-pure.mjs 里有一份完全相同的实现（产物里表现为
+// normalizeText / normalizeText2 两份），现在统一从那里导入并再导出，
+// 保持 `import { normalizeText } from './note-parser.mjs'` 的既有调用方不破。
+import { normalizeText } from './export-pure.mjs';
+
+export { normalizeText };
 
 // ============================================================
 // DOM 选择器辅助（与浏览器原生 querySelector/querySelectorAll 保持一致）
 // ============================================================
 
-export function qs(selector, root = document) {
+export function qs(selector, root = globalThis.document) {
   return root.querySelector(selector);
 }
 
-export function qsa(selector, root = document) {
+export function qsa(selector, root = globalThis.document) {
   return Array.from(root.querySelectorAll(selector));
 }
 
@@ -53,12 +63,12 @@ export function elementToMarkdown(el) {
   ]);
 
   const walk = (node, depth = 0) => {
-    if (node.nodeType === Node.TEXT_NODE) {
+    if (node.nodeType === NODE_TYPE_TEXT) {
       lines.push(node.textContent);
       return;
     }
 
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.nodeType !== NODE_TYPE_ELEMENT) return;
 
     const tag = node.tagName ? node.tagName.toLowerCase() : '';
 
@@ -125,12 +135,12 @@ export function elementToMarkdown(el) {
         const href = node.getAttribute('href') || '';
         const text = [];
         for (const child of node.childNodes) {
-          if (child.nodeType === Node.TEXT_NODE) text.push(child.textContent);
-          else if (child.nodeType === Node.ELEMENT_NODE) {
+          if (child.nodeType === NODE_TYPE_TEXT) text.push(child.textContent);
+          else if (child.nodeType === NODE_TYPE_ELEMENT) {
             const inner = [];
             const collect = (n) => {
-              if (n.nodeType === Node.TEXT_NODE) inner.push(n.textContent);
-              else if (n.nodeType === Node.ELEMENT_NODE) {
+              if (n.nodeType === NODE_TYPE_TEXT) inner.push(n.textContent);
+              else if (n.nodeType === NODE_TYPE_ELEMENT) {
                 for (const c of n.childNodes) collect(c);
               }
             };
@@ -259,23 +269,68 @@ export function yamlEscape(value) {
 // 清理非法字符，处理重复标题，使用日记 ID 作为稳定唯一标识
 // ============================================================
 
-export function sanitizeFileName(title, subjectId, index) {
-  let base;
-  let idSuffix = '';
+// Windows / macOS 保留名（不区分大小写，含带扩展名形式，如 CON.txt）
+const RESERVED_BASENAMES = new Set([
+  'con', 'prn', 'aux', 'nul',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+]);
 
-  if (title && title.trim()) {
-    base = String(title)
-      .replace(/[\\/:*?"<>|]/g, '-')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 80);
-    // 使用日记 ID 作为后缀，确保唯一性，避免重名覆盖
-    idSuffix = subjectId ? `-${subjectId}` : '';
-  } else {
-    base = `日记-${subjectId || index + 1}`;
-  }
+/**
+ * 把任意标题变成安全文件名主干。
+ *
+ * 修复点（CODE_REVIEW.md P1-8）：
+ *   - 旧实现 `.slice(0, 80)` 按 UTF-16 码元截断，emoji/代理对会被切成孤立代理项 → 文件名损坏；
+ *     现在用 Array.from 按码点截断，并丢掉结尾的孤立代理项。
+ *   - 去掉控制字符（\u0000-\u001F、\u007F-\u009F）。
+ *   - 处理 Windows 保留名（CON → _CON）与结尾的点号/空格（Windows 不允许）。
+ *   - 长度上限可通过 maxLen 参数统一（导出层与日记层共用一份实现，不再各写一份）。
+ */
+export function normalizeFileBaseName(title, { maxLen = 80, fallback = 'untitled' } = {}) {
+  const raw = String(title ?? '');
+  // 控制字符 + 路径非法字符
+  let cleaned = raw
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/[\\/:*?"<>|]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
 
+  if (!cleaned) return fallback;
+
+  // 按码点截断，避免拆坏代理对
+  const chars = Array.from(cleaned).slice(0, maxLen);
+  let base = chars.join('');
+  // 丢掉头尾孤立代理项（Array.from 不会产生，但输入本身可能已经带）
+  base = base.replace(/[\uD800-\uDBFF]$/, '').replace(/^[\uDC00-\uDFFF]$/, '');
+  // Windows 不允许结尾点号/空格
+  base = base.replace(/[.\s]+$/, '');
+  if (!base) return fallback;
+  // 保留名冲突
+  const head = base.split('.')[0].toLowerCase();
+  if (RESERVED_BASENAMES.has(head)) base = `_${base}`;
+  return base;
+}
+
+/**
+ * 日记 .md 文件名：标题主干 + 日记 ID 后缀（ID 保证同名标题不会互相覆盖）。
+ * 这是**全仓库唯一**的日记文件名生成入口，export-builder.mjs 也必须调用它。
+ */
+export function buildNoteFileName(item, index = 0, { maxLen = 80 } = {}) {
+  const subjectId = String((item && item.subjectId) || '');
+  const title = item && item.title ? String(item.title) : '';
+  // 标题为空时退化成 "日记-<ID>"，此时 ID 已经在主干里，不能再追加一次后缀
+  const idAlreadyInBase = !title.trim();
+  const base = normalizeFileBaseName(title, {
+    maxLen,
+    fallback: `日记-${subjectId || index + 1}`,
+  });
+  if (idAlreadyInBase) return `${base}.md`;
+  const idSuffix = subjectId ? `-${subjectId}` : '';
   return `${base}${idSuffix}.md`;
+}
+
+export function sanitizeFileName(title, subjectId, index) {
+  return buildNoteFileName({ title, subjectId }, index);
 }
 
 // ============================================================
@@ -315,7 +370,6 @@ function isBlockedPage(doc) {
     'img[src*="captcha"]',
     '[class*="captcha-image"]',
     '[id*="captcha-image"]',
-    'input[name="captcha-solution"]',
     'input[name="captcha-solution"]',
   ];
   for (const sel of captchaSelectors) {
@@ -367,8 +421,7 @@ export function parseNoteItems(doc, mode) {
     return { items: [], status: PARSE_STATUS.STRUCTURE_MISMATCH };
   }
 
-  // 容器存在但没有可提取的条目：真正的空列表
-  let extractedAny = false;
+  // 容器存在但没有可提取的条目：真正的空列表（下方 items.length===0 时返回 EMPTY）
 
   for (const node of containers) {
     let noteId = '';
@@ -449,6 +502,8 @@ export function parseNoteItems(doc, mode) {
       title,
       link,
       subjectId: noteId,
+      media: 'note',
+      media: 'note',
       mediaType: 'note',
       status: '日记',
       markedAt,
@@ -515,6 +570,7 @@ export function parseNoteDetail(doc, item) {
       embeddedLinks: [],
       author: '',
       tags: [],
+      media: 'note',
       mediaType: 'note',
       fetchStatus: 'failed',
       fetchError: '日记详情页标题未找到：DOM 选择器失效或页面结构已变更',
@@ -619,6 +675,7 @@ export function parseNoteDetail(doc, item) {
       embeddedLinks: [],
       author: '',
       tags: [],
+      media: 'note',
       mediaType: 'note',
       fetchStatus: 'failed',
       fetchError: '日记正文容器未找到：DOM 选择器失效、登录页、验证码页或页面结构已变更',
