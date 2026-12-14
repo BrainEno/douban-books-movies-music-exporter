@@ -309,7 +309,9 @@ CI 触发分支改为 `push: [main, 'arena/**']` + `pull_request: [main]`；`pac
 
 ### 7.1 结论
 
-阶段 0 立起来的 **10 条红灯全部转绿**，端到端从「7 场景 / 15 断言」扩展到「9 场景 / 20 断言」，
+阶段 0 立起的 **10 条红灯（E2E.1、E2E.2、E2E.4、E2E.5、E2E.8、E2E.9、E2E.10、E2E.12、E2E.13、E2E.14）全部转绿**，
+端到端从「7 场景 / 15 断言」扩展到「9 场景 / 20 断言」（阶段 1 期间断言编号有拆分与重排，
+对照关系见 `STAGE0_VALIDATION.md` 附录 C.2），
 `npm test` 现在是 **173 个单元/集成测试 + 20 条端到端断言，0 失败**。
 CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同时新增产物漂移检查。
 
@@ -362,11 +364,11 @@ CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同
 | 编号 | 内容 | 状态 | 落点 |
 |---|---|---|---|
 | P0-1 | 单选格式导出收尾 TypeError / 不清存档 | ✅ 已修 | `userscript-entry.js` `exportAll` + E2E.1/E2E.2 |
-| P0-2 | 日记详情分支从未执行（正文全丢） | ✅ 已修 | `enrichItem` 按 `resolveItemMediaType` 分派 + E2E.7/8/9 |
-| P0-3 | 混合媒介「类型」列为空 | ✅ 已修 | `media` 为唯一真源 + E2E.4/E2E.15 |
+| P0-2 | 日记详情分支从未执行（正文全丢） | ✅ 已修 | `enrichItem` 按 `resolveItemMediaType` 分派 + E2E.8/E2E.9（E2E.7 文件切分原本即绿） |
+| P0-3 | 混合媒介「类型」列为空 | ✅ 已修 | `media` 为唯一真源 + E2E.4/E2E.15/E2E.16（原红灯编号为 E2E.4 / E2E.14） |
 | P0-4 | 原始信息列 `[object Object]` | ✅ 已修 | `toCellText()` + E2E.5 |
 | P0-5 | 重试成功的条目被丢弃 | ✅ 已修 | `mergeItemsIntoState` / `fetchStatusRank` + E2E.10 |
-| P0-6 | 一次 QuotaExceeded 中断整轮 | ✅ 已修 | 新增 `src/state.mjs` 三级降级 + E2E.11–14 / test_state |
+| P0-6 | 一次 QuotaExceeded 中断整轮 | ✅ 已修 | 新增 `src/state.mjs` 三级降级 + E2E.12/E2E.13/E2E.14（E2E.11 为驱动器自检） / test_state |
 | P0-7 | 根因：入口是回粘的 esbuild 产物（双实现漂移） | ✅ 结构性消除 | 入口 2745→2344 行，删 ~399 行重复实现，对话框与导出层共用同一 schema |
 | P1-1 | 模板字符串里的字面 `\\u` 转义 | ✅ 已修 | — |
 | P1-2 | 面板无 XLSX 选项（README 承诺落空） | ✅ 已修 | E2E.18 |
