@@ -51,6 +51,7 @@ import {
 // 字段对话框读的是那份、CSV/XLSX 生成读的是这份，两者已经漂移。现在对话框与导出层共用同一 schema。
 import {
   FIELD_SCHEMA,
+  NOTE_FIELD_SCHEMA,
   validateSelectedFields,
   mergeItemsIntoState,
   detectEncodingIssues,
@@ -116,7 +117,10 @@ import {
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
     // 偏好记忆的 schema 版本：字段表增删时 +1，旧选择整体作废（见 dialog.mjs 的失效规则）
-    const FIELD_PREF_VERSION = 1;
+    // 偏好结构版本：v2 起字段表多了「正文 / 标签 / 发布时间 / 图片 / 视频 / 关联条目」
+    // 六列（仅当本次导出含日记时出现）。老用户存下的勾选里没有这些 id，
+    // 继续沿用会把新增内容静默过滤掉 —— 所以 bump 版本让记忆作废一次。
+    const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
     const REQUEST_TIMEOUT_MS = 2e4;
@@ -396,6 +400,25 @@ import {
       });
       applyState(loadCollapsedState(storageKey, defaultCollapsed), false);
     }
+    // 面板「导出格式」下拉的唯一选项来源。
+    // 原来这段 <option> HTML 在三个面板构建函数（书影音 / 豆列 / 日记）里各贴了一份，
+    // 加一种格式要改三处 —— 正是 CODE_REVIEW.md P0-7 那类"重复实现各自演化"。
+    const PANEL_FORMAT_OPTIONS = [
+      ["all", "\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Word DOCX + Obsidian Markdown + JSON\uFF09"],
+      ["spreadsheet", "\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV"],
+      ["notion", "\u53EA\u5BFC\u51FA Notion CSV"],
+      ["xlsx", "\u53EA\u5BFC\u51FA Excel XLSX"],
+      ["docx", "\u53EA\u5BFC\u51FA Word \u6587\u6863\uFF08\u65E5\u8BB0\u542B\u6B63\u6587\uFF0C\u9002\u5408\u6253\u5370/\u4EA4\u4ED8\uFF09"],
+      ["obsidian", "\u53EA\u5BFC\u51FA Obsidian Markdown"],
+      ["json", "\u53EA\u5BFC\u51FA\u539F\u59CB JSON"],
+    ];
+    function formatSelectOptions() {
+      return PANEL_FORMAT_OPTIONS.map(
+        (pair) =>
+          `        <option value="${pair[0]}"${pair[0] === "all" ? " selected" : ""}>${pair[1]}</option>`
+      ).join("\n");
+    }
+
     function createFloatingPanel() {
       let panel = document.getElementById("douban-media-export-panel");
       if (panel) return panel;
@@ -639,12 +662,7 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
@@ -722,12 +740,7 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <button id="douban-doulist-export-button"
@@ -758,12 +771,7 @@ import {
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        <option value="all" selected>\u5168\u90E8\u5BFC\u51FA\uFF08\u8868\u683C CSV + Notion CSV + Excel XLSX + Obsidian Markdown + JSON\uFF09</option>
-        <option value="spreadsheet">\u53EA\u5BFC\u51FA\u901A\u7528\u8868\u683C CSV</option>
-        <option value="notion">\u53EA\u5BFC\u51FA Notion CSV</option>
-        <option value="xlsx">\u53EA\u5BFC\u51FA Excel XLSX</option>
-        <option value="obsidian">\u53EA\u5BFC\u51FA Obsidian Markdown</option>
-        <option value="json">\u53EA\u5BFC\u51FA\u539F\u59CB JSON</option>
+        ${formatSelectOptions()}
       </select>
 
       <button id="douban-note-export-button"
@@ -1804,11 +1812,31 @@ import {
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
+        // bundle 存在（>1 篇）时优先给**一个 zip**：
+        // 逐篇下载在 100 篇的日记上要发 100 次请求、耗 80 秒，还会被
+        // 浏览器的"该网站想要下载多个文件"拦下来 —— 用户根本不知道少了什么。
+        const bundle = pureDownloads.obsidian.bundle;
         downloads.obsidian = {
-          files: pureDownloads.obsidian.files.map((f) => ({
+          bundle: bundle
+            ? {
+                fileName: bundle.fileName,
+                url: createBlobUrl(bundle.content, "application/zip"),
+              }
+            : null,
+          files: (pureDownloads.obsidian.files || []).map((f) => ({
             fileName: f.fileName,
             url: createBlobUrl(f.content, "text/markdown;charset=utf-8;"),
           })),
+          count: pureDownloads.obsidian.count || 0,
+        };
+      }
+
+      if (selectedFormats.has(EXPORT_FORMATS.DOCX) && pureDownloads.docx) {
+        // content 是 Uint8Array：必须原样进 Blob，不能走字符串（否则 Word 报"文件已损坏"）
+        downloads.docx = {
+          fileName: pureDownloads.docx.fileName,
+          url: createBlobUrl(pureDownloads.docx.content, pureDownloads.docx.mimeType),
+          stats: pureDownloads.docx.stats,
         };
       }
 
@@ -1831,12 +1859,26 @@ import {
 
       return downloads;
     }
-    function collectFieldOptions() {
-      return FIELD_SCHEMA.map((f) => ({
+    function collectFieldOptions(selectedMedia) {
+      const options = FIELD_SCHEMA.map((f) => ({
         key: f.id,
         label: f.label,
         required: f.requiredForNotion
       }));
+      // 日记导出必须能勾"正文 / 标签 / 发布时间"这几列。
+      // 漏掉这一步的后果很隐蔽：表头过滤是 selectedFields.has(id)，
+      // 对话框里没有这个 id ⇒ 永远勾不上 ⇒ 新增的正文列在真实流程里被静默过滤掉，
+      // 单元测试（selectedFields=null）全绿而线上等于没修。
+      if (selectedMedia === "note") {
+        NOTE_FIELD_SCHEMA.forEach((f) => {
+          options.push({
+            key: f.id,
+            label: `${f.label}\uFF08\u65E5\u8BB0\uFF09`,
+            required: f.id === "bodyMarkdown",
+          });
+        });
+      }
+      return options;
     }
     // ============================================================
     // 三个模态框（阶段 5-a：收敛到 src/dialog.mjs）
@@ -1847,20 +1889,24 @@ import {
     //   没有全选/反选，勾 30 个字段要点 30 次；每次导出都要重新勾一遍。
     // 现在统一由 openDialog() 提供语义与焦点行为，本层只负责"选完之后怎么办"。
     // ============================================================
+    // 选错格式的代价是"导出来的东西用不上"，所以把每种格式的适用场景直接写进对话框。
+    const FORMAT_HINT =
+      "\u9009\u62E9\u53C2\u8003\uFF1A\u65E5\u8BB0\u8981\u6253\u5370/\u53D1\u7ED9\u522B\u4EBA \u2192 Word\uFF1B\u8981\u5165\u77E5\u8BC6\u5E93 \u2192 Markdown\uFF1B\u8981\u7B5B\u9009\u7EDF\u8BA1 \u2192 CSV / XLSX / Notion\uFF1B\u8981\u957F\u671F\u5907\u4EFD \u2192 JSON\u3002";
     const FORMAT_OPTIONS = [
       { key: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
       { key: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
       { key: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
       { key: EXPORT_FORMATS.XLSX, label: "Excel XLSX" },
+      { key: EXPORT_FORMATS.DOCX, label: "Word \u6587\u6863 DOCX" },
       { key: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" },
     ];
     function prefStorage() {
       // 偏好读写失败不影响导出（createSelectionMemory 内部已吞异常）
       return typeof localStorage === "undefined" ? null : localStorage;
     }
-    function promptFieldSelection() {
+    function promptFieldSelection(selectedMedia) {
       return new Promise((resolve) => {
-        const options = collectFieldOptions();
+        const options = collectFieldOptions(selectedMedia);
         const allIds = options.map((o) => o.key);
         const requiredIds = options.filter((o) => o.required).map((o) => o.key);
         const memory = createSelectionMemory(prefStorage(), {
@@ -1924,7 +1970,7 @@ import {
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description:
-            "\u53EF\u591A\u9009\u3002\u53EA\u52FE\u4E00\u79CD\u4E5F\u53EF\u4EE5\u6B63\u5E38\u5BFC\u51FA\uFF08\u65E7\u7248\u5728\u8FD9\u79CD\u60C5\u51B5\u4F1A\u5D29\u5728\u6536\u5C3E\uFF09\u3002",
+            FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
           contentNodes: [group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -1998,7 +2044,7 @@ import {
         );
         return;
       }
-      const selectedFields = await promptFieldSelection();
+      const selectedFields = await promptFieldSelection(selectedMedia);
       if (selectedFields === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
@@ -2029,8 +2075,9 @@ import {
       const downloadOrder = [
         EXPORT_FORMATS.SPREADSHEET,
         EXPORT_FORMATS.NOTION,
-        EXPORT_FORMATS.OBSIDIAN,
         EXPORT_FORMATS.XLSX,
+        EXPORT_FORMATS.DOCX,
+        EXPORT_FORMATS.OBSIDIAN,
         EXPORT_FORMATS.JSON
       ];
       // P0-1 修复：createDownloads 只为"被勾选的格式"建对象（这是第十轮的优化），
@@ -2046,12 +2093,24 @@ import {
           const entry = downloads[fmt];
           if (!entry) continue;
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
+            if (entry.bundle && entry.bundle.url) {
+              triggerDownload(entry.bundle.url, entry.bundle.fileName);
+              delivered.push({
+                format: fmt,
+                fileName: entry.bundle.fileName,
+                url: entry.bundle.url,
+                note: `${entry.count || (entry.files || []).length} \u7BC7\u65E5\u8BB0\u5DF2\u6253\u5305`,
+              });
+              await sleep(600);
+              continue;
+            }
             const obsidianFiles = entry.files || [];
             for (const file of obsidianFiles) {
               if (!file || !file.url) continue;
               triggerDownload(file.url, file.fileName);
               delivered.push({ format: fmt, fileName: file.fileName, url: file.url });
-              await sleep(800);
+              // 只有一篇时这里不会循环多次；多篇且无 zip 是异常兜底路径
+              await sleep(400);
             }
             continue;
           }

@@ -1,64 +1,36 @@
-// CRC32 算法（标准 ZIP 使用的，多项式 0xEDB88320 反转形式）
-const crc32Table = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let j = 0; j < 8; j++) {
-      c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c;
-  }
-  return table;
-})();
+// 豆瓣书影音导出工具 - XLSX 构建模块（真实 OOXML 二进制）
+//
+// ZIP 包结构、CRC32、XML 控制字符清理、base64 等**字节层**能力全部来自 src/zip-builder.mjs，
+// 本文件只负责"Excel 需要哪些 part、sheet XML 怎么写"。
+// 之前这里自带一份 ZIP 写入实现，而 DOCX 又要再写一份 —— 那正是 CODE_REVIEW.md P0-7
+// 那类"两份实现各自演化"的起点，所以现在合并成一处。
 
-function crc32(data) {
-  let crc = 0xFFFFFFFF;
-  for (let i = 0; i < data.length; i++) {
-    crc = crc32Table[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xFFFFFFFF) >>> 0;
-}
+import {
+  crc32,
+  cleanXmlControlChars,
+  createZip,
+  parseZip,
+  utf8Bytes,
+  base64FromBytes,
+  dataUrlToBytes as zipDataUrlToBytes,
+} from './zip-builder.mjs';
+
+export { cleanXmlControlChars };
 
 // ============================================================
-// XML 1.0 非法控制字符清理
-// XML 1.0 禁止以下字符：
-//   U+0000 - U+0008, U+000B, U+000C, U+000E - U+001F
-//   U+007F - U+009F
-// 保留合法字符：制表符 (U+0009)、换行 (U+000A)、回车 (U+000D)
-// 以及 U+0020 及以上的字符
-// ============================================================
-const XML_ILLEGAL_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-
-export function cleanXmlControlChars(text) {
-  if (text === null || text === undefined) return '';
-  return String(text).replace(XML_ILLEGAL_CONTROL_RE, '');
-}
-
 // ============================================================
 // 严格 ZIP 结构校验
 // 遍历每个 ZIP entry，验证本地文件头、中央目录条目、EOCD，
 // 重新计算 CRC32 并与记录值比对。
 // ============================================================
 
-function readU16(buf, off) {
-  return buf[off] | (buf[off + 1] << 8);
-}
+// readU16/readU32 由 zip-builder 提供；这里只在 validateXlsxZip 内部使用
+const readU16 = (buf, off) => buf[off] | (buf[off + 1] << 8);
+const readU32 = (buf, off) => (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
 
-function readU32(buf, off) {
-  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
-}
-
-// 将 data URL 转换为 Uint8Array。
-// 兼容直接传入 Uint8Array（buildXlsx 现在返回的就是字节），便于测试与旧调用点平滑迁移。
+// 将 data URL 转换为 Uint8Array（实现见 zip-builder；这里保留同名导出，测试与旧调用点不用改）。
 export function dataUrlToBytes(dataUrl) {
-  if (dataUrl instanceof Uint8Array) return dataUrl;
-  const base64 = dataUrl.split(',')[1];
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
+  return zipDataUrlToBytes(dataUrl);
 }
 
 // 严格验证 XLSX ZIP 文件结构
@@ -429,106 +401,8 @@ export function buildXlsx(rows, headers) {
     { name: 'xl/sharedStrings.xml', content: sstXml },
   ];
 
-  // 构建 ZIP（未压缩，方法 0）
-  const entries = [];
-  let offset = 0;
-
-  const writeU16 = (buf, off, val) => { buf[off] = val & 0xff; buf[off + 1] = (val >> 8) & 0xff; };
-  const writeU32 = (buf, off, val) => { buf[off] = val & 0xff; buf[off + 1] = (val >> 8) & 0xff; buf[off + 2] = (val >> 16) & 0xff; buf[off + 3] = (val >> 24) & 0xff; };
-
-  for (const file of files) {
-    const fileData = new TextEncoder().encode(file.content);
-    const fileNameBytes = new TextEncoder().encode(file.name);
-
-    // 本地文件头
-    const localHeader = new Uint8Array(30 + fileNameBytes.length);
-    let lv = 0;
-
-    localHeader[lv++] = 0x50; localHeader[lv++] = 0x4b; localHeader[lv++] = 0x03; localHeader[lv++] = 0x04; // 签名
-    writeU16(localHeader, lv, 20); lv += 2; // 版本
-    writeU16(localHeader, lv, 0); lv += 2; // 标志
-    writeU16(localHeader, lv, 0); lv += 2; // 压缩方法（0=未压缩）
-    writeU16(localHeader, lv, 0); lv += 2; // 修改时间
-    writeU16(localHeader, lv, 0); lv += 2; // 修改日期
-    const fileCrc = crc32(fileData);
-    writeU32(localHeader, lv, fileCrc); lv += 4; // CRC32
-    writeU32(localHeader, lv, fileData.length); lv += 4; // 压缩大小
-    writeU32(localHeader, lv, fileData.length); lv += 4; // 未压缩大小
-    writeU16(localHeader, lv, fileNameBytes.length); lv += 2; // 文件名长度
-    writeU16(localHeader, lv, 0); lv += 2; // 额外字段长度
-    localHeader.set(fileNameBytes, lv);
-
-    // 中央目录条目
-    const cdEntry = new Uint8Array(46 + fileNameBytes.length);
-    let cv = 0;
-    cdEntry[cv++] = 0x50; cdEntry[cv++] = 0x4b; cdEntry[cv++] = 0x01; cdEntry[cv++] = 0x02;
-    writeU16(cdEntry, cv, 20); cv += 2;
-    writeU16(cdEntry, cv, 20); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU32(cdEntry, cv, fileCrc); cv += 4;
-    writeU32(cdEntry, cv, fileData.length); cv += 4;
-    writeU32(cdEntry, cv, fileData.length); cv += 4;
-    writeU16(cdEntry, cv, fileNameBytes.length); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2;
-    writeU16(cdEntry, cv, 0); cv += 2; // 内部文件属性（2 字节）
-    writeU32(cdEntry, cv, 0); cv += 4; // 外部文件属性（4 字节）
-    writeU32(cdEntry, cv, offset); cv += 4; // 本地头偏移（4 字节）
-    cdEntry.set(fileNameBytes, cv);
-
-    entries.push({ localHeader, fileData, cdEntry });
-    offset += localHeader.length + fileData.length;
-  }
-
-  // 计算中央目录总大小
-  let cdTotalSize = 0;
-  for (const e of entries) {
-    cdTotalSize += e.cdEntry.length;
-  }
-
-  // 结束中央目录记录
-  const eocd = new Uint8Array(22);
-  let ev = 0;
-  eocd[ev++] = 0x50; eocd[ev++] = 0x4b; eocd[ev++] = 0x05; eocd[ev++] = 0x06;
-  writeU16(eocd, ev, 0); ev += 2; // 当前磁盘号
-  writeU16(eocd, ev, 0); ev += 2; // 中央目录起始磁盘号
-  writeU16(eocd, ev, files.length); ev += 2; // 当前磁盘条目数
-  writeU16(eocd, ev, files.length); ev += 2; // 总条目数
-  writeU32(eocd, ev, cdTotalSize); ev += 4; // 中央目录大小
-  writeU32(eocd, ev, offset); ev += 4; // 中央目录偏移
-  writeU16(eocd, ev, 0); ev += 2; // 注释长度
-
-  // ZIP 结构：所有本地文件头+数据，然后是所有中央目录条目，最后是 EOCD
-  let dataOffset = 0;
-  for (const e of entries) {
-    e.dataOffset = dataOffset;
-    dataOffset += e.localHeader.length + e.fileData.length;
-  }
-
-  const cdStart = dataOffset;
-  const totalSize = dataOffset + cdTotalSize + eocd.length;
-  const zipBytes = new Uint8Array(totalSize);
-  let pos = 0;
-
-  // 写入所有本地文件头 + 数据
-  for (const e of entries) {
-    zipBytes.set(e.localHeader, pos); pos += e.localHeader.length;
-    zipBytes.set(e.fileData, pos); pos += e.fileData.length;
-  }
-
-  // 写入所有中央目录条目
-  for (const e of entries) {
-    zipBytes.set(e.cdEntry, pos); pos += e.cdEntry.length;
-  }
-
-  // 写入 EOCD
-  zipBytes.set(eocd, pos);
-
-  return zipBytes;
+  // ZIP 包结构交给 zip-builder（STORED，方法 0）；UTF-8 文件名标志位也在那里统一处理。
+  return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
 }
 
 // ============================================================
@@ -550,15 +424,8 @@ export function xlsxToDataUrl(bytes) {
 
 export const XLSX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-export function base64FromBytes(bytes) {
-  if (typeof btoa === 'function') {
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    return btoa(binary);
-  }
-  // Node（测试环境）没有全局 btoa 时的兜底
-  return Buffer.from(bytes).toString('base64');
-}
+// base64 工具的唯一实现在 zip-builder（DOCX 也要用），这里只做同名转发。
+export { base64FromBytes };
 
 // 兼容旧命名：以前 buildXlsx 返回 data URL，测试里用 dataUrlToBytes 还原字节。
 // 现在 buildXlsx 直接返回字节，这里保留为幂等的归一化工具，两种入参都能吃。

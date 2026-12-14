@@ -15,7 +15,7 @@
   "scripts": {
     "lint": "node --check script.js",
     "test": "npm run test:unit && npm run test:e2e",
-    "test:unit": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs && node test_scheduler.mjs && node test_dialog.mjs && node test_list_scope.mjs",
+    "test:unit": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs && node test_scheduler.mjs && node test_dialog.mjs && node test_list_scope.mjs && node test_zip_builder.mjs && node test_docx.mjs",
     "test:quick": "node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs",
     "test:e2e": "node test_e2e.mjs",
     "test:state": "node test_state.mjs",
@@ -24,11 +24,14 @@
     "test:scheduler": "node test_scheduler.mjs",
     "test:dialog": "node test_dialog.mjs",
     "test:scope": "node test_list_scope.mjs",
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test:docx": "node test_docx.mjs",
+    "test:zip": "node test_zip_builder.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
     "jsdom": "^31.0.1",
+    "mammoth": "^1.8.0",
     "xlsx": "^0.18.5",
     "yaml": "^2.9.1"
   }
