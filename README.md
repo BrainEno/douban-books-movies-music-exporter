@@ -345,6 +345,7 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `tools/lint-src.mjs`：对 src/ 与 tools/ 下所有 JS/MJS 跑 `node --check`
 - `tools/check-test-await.mjs`：检查套件里的 `test()` 调用是否都带 `await`（漏 await 会让"全绿"变成假象）
 - `tools/check-bundle-esm.mjs`：CI 侧的产物守卫入口
+- `tools/check-bundle-modules.mjs`：模块接线检查（入口与 export-builder 的直接依赖 + 代表符号是否真的进了产物）
 - `tools/mutation-check.mjs`：变异检验——把已修的缺陷改回去，要求对应测试必须变红
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）

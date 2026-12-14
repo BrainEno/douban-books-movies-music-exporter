@@ -655,7 +655,7 @@ localStorage 断点存档"模型，复用 `loadState/saveState/visitedStarts/pro
 promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并发或抓取系统**
 （广播列表自带正文，不需要逐条补抓详情页）。
 
-### 10.2 本轮发现并修掉的缺陷
+### 10.2 本轮发现并修掉的缺陷（R5-12 由 CI 抓出，其余由测试抓出）
 
 | 编号 | 缺陷 | 怎么被抓到 | 修法 |
 | --- | --- | --- | --- |
@@ -670,6 +670,8 @@ promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并�
 | R5-9 | `build.mjs` / CI 的 ESM 判定用子串匹配，`const from = ...` 就报警 → "永远在叫的警报等于没有警报" | 加广播模块后每次构建都报红 | 判定收敛到 `src/build-guard.mjs`（看语法位置），CI 改跑 `tools/check-bundle-esm.mjs` |
 | R5-10 | 混合导出时广播正文列与日记正文列同 id（`bodyMarkdown`），不去重会出现两个同名表头，Notion 自动改名成 "… (1)" | `test_broadcast_export` A.3 | `effectiveSchema()` 合并 + 按 id 去重 |
 | R5-11 | 上游遗留：`src/note-parser.mjs` 里 `media: 'note'` 写了两遍（esbuild 每次构建告警） | 构建输出 | 删掉重复键 |
+
+| R5-12 | **我自己改 CI 时写错了接线清单**：把 `zip-builder` / `docx-builder`（经 `export-builder` 间接进入）与 `build-guard`（构建期工具，不该进产物）列成"入口必须直接导入"，CI 11 秒报红 | CI 真跑了才暴露（本地当时只跑了 `npm run test:unit`，没模拟 CI 的 shell 步骤） | 新增 `tools/check-bundle-modules.mjs`：分两层检查"某文件必须直接导入哪些模块"+"每个模块的代表符号必须出现在产物里"，并接进 `npm run lint` 与 CI，替换掉原来那条 grep |
 
 另有 PR #7 收尾两项已在前两个提交里落地（ZIP 的 DOS 时间非法、Blob URL 生命周期与格式优先级），
 详见 `d762ac6` / `3012ca2` 与 §9。

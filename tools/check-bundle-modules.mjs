@@ -1,0 +1,112 @@
+// 模块接线检查：确认生产模块真的进了构建产物
+//
+// 为什么换掉 CI 里那段 `grep <模块名> src/userscript-entry.js`：
+// 本轮我往那个列表里加了 zip-builder / docx-builder / build-guard，CI 立刻报红 ——
+// 因为它们**本来就不该**由入口直接 import（zip-builder 与 docx-builder 经 export-builder
+// 间接进入，build-guard 只在构建期用、根本不该进产物）。也就是说旧检查的语义是错的：
+// 它把"间接依赖"当成缺陷，又抓不到"符号被 tree-shake 掉了"这种真问题。
+//
+// 现在分两层检查：
+//   1. 入口必须**直接**导入的模块（装配层自己要用的那些）；
+//   2. 每个生产模块的代表符号必须出现在 script.js 里（证明确实被打进产物）。
+// 第二层才是真正要保证的事：源码里有 import 但产物里没有，等于功能没上线。
+//
+// 用法：node tools/check-bundle-modules.mjs
+// 退出码：0 = 接线完整；1 = 有缺失
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const ENTRY = path.join(ROOT, 'src', 'userscript-entry.js');
+const BUNDLE = path.join(ROOT, 'script.js');
+
+// 每个源文件必须**直接**导入的生产模块。
+// 分两层写是因为旧检查把这两件事混成一句话（grep 入口文件名），
+// 于是 zip-builder / docx-builder 这种"经 export-builder 间接进入"的合法接线被当成缺陷，
+// 而真正的故障（入口没接上模块、或符号被摇掉了）反而看不见。
+const REQUIRED_IMPORTS = {
+  'src/userscript-entry.js': [
+    'note-parser',
+    'export-builder',
+    'export-pure',
+    'state',
+    'fetch-scheduler',
+    'dialog',
+    'list-scope',
+    'time-filter',
+    'broadcast-parser',
+    'broadcast-flow',
+  ],
+  'src/export-builder.mjs': [
+    'xlsx-builder',
+    'docx-builder',
+    'zip-builder',
+    'export-pure',
+    'note-parser',
+  ],
+};
+
+// 模块 → 一个只有它自己导出的代表性符号（用来证明"确实进了 bundle"）
+const BUNDLE_SYMBOLS = {
+  'note-parser': 'parseNoteItems',
+  'export-builder': 'buildBroadcastMarkdown',
+  'export-pure': 'effectiveSchema',
+  'xlsx-builder': 'buildXlsx',
+  'zip-builder': 'createZip',
+  'docx-builder': 'buildNotesDocx',
+  'state': 'createSerializedTask',
+  'fetch-scheduler': 'createRateGate',
+  'dialog': 'resolveFormatSelection',
+  'list-scope': 'pickListScope',
+  'time-filter': 'decideStopPaging',
+  'broadcast-parser': 'parseBroadcastItems',
+  'broadcast-flow': 'mergeBroadcastPage',
+  'build-guard': null, // 只在构建期使用，**不该**进产物
+};
+
+const problems = [];
+
+/** 取出某个文件里 `from './x.mjs'` 形式的模块名 */
+function directImports(file) {
+  const src = fs.readFileSync(path.join(ROOT, file), 'utf-8');
+  return [...src.matchAll(/from\s+['"]\.\/([^'.]+)\.mjs['"]/g)].map((m) => m[1]);
+}
+for (const [file, mods] of Object.entries(REQUIRED_IMPORTS)) {
+  const got = directImports(file);
+  for (const mod of mods) {
+    if (!got.includes(mod)) problems.push(`${file} 未直接导入 src/${mod}.mjs`);
+  }
+}
+
+if (!fs.existsSync(BUNDLE)) {
+  problems.push('找不到 script.js，请先 npm run build');
+} else {
+  const bundle = fs.readFileSync(BUNDLE, 'utf-8');
+  for (const [mod, symbol] of Object.entries(BUNDLE_SYMBOLS)) {
+    if (symbol === null) {
+      // build-guard 只被 build.mjs 与 CI 用，进产物等于把开发期工具塞给用户
+      if (bundle.includes('checkBundleIsUserscriptSafe')) {
+        problems.push('src/build-guard.mjs 不该被打进产物（它是构建期工具）');
+      }
+      continue;
+    }
+    if (!bundle.includes(symbol)) problems.push(`产物里找不到 ${mod} 的导出符号 ${symbol}（可能被 tree-shake 或接线断了）`);
+  }
+  // 广播相关的用户可见字符串必须在产物里（比"符号名在"更接近"功能真的在"）：
+  // 中文界面文案、Markdown 落盘目录、列表页路径
+  for (const needle of ['\u5E7F\u64AD', 'broadcasts/', '/statuses']) {
+    const label = needle === '\u5E7F\u64AD' ? '「广播」文案' : needle;
+    if (!bundle.includes(needle) && !new RegExp(needle).test(bundle)) {
+      problems.push(`产物里找不到广播接线标记：${label}`);
+    }
+  }
+}
+
+const directTotal = Object.values(REQUIRED_IMPORTS).reduce((n, list) => n + list.length, 0);
+console.log(`check-bundle-modules: 接线声明 ${directTotal} 项（${Object.keys(REQUIRED_IMPORTS).length} 个文件），产物符号核对 ${Object.keys(BUNDLE_SYMBOLS).length} 项`);
+if (problems.length) {
+  problems.forEach((p) => console.error(`  ✗ ${p}`));
+  process.exit(1);
+}
+console.log('check-bundle-modules: 接线完整');
