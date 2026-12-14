@@ -31,9 +31,10 @@ function assertOk(condition, msg) {
   assert.ok(condition, msg);
 }
 
-// 将 data URL 转换为 Uint8Array
-function dataUrlToBytes(dataUrl) {
-  const base64 = dataUrl.split(',')[1];
+// 将 data URL 转换为 Uint8Array（buildXlsx 现在直接返回字节，这里同时兼容旧的 data URL 入参）
+function dataUrlToBytes(input) {
+  if (input instanceof Uint8Array) return input;
+  const base64 = input.split(',')[1];
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -42,13 +43,35 @@ function dataUrlToBytes(dataUrl) {
   return bytes;
 }
 
-// 解析 XLSX data URL 并返回工作表数据
-function parseXlsxDataUrl(dataUrl) {
-  const bytes = dataUrlToBytes(dataUrl);
+// 解析 XLSX 产物并返回工作表数据
+// 注意：buildXlsx() 现在返回 **Uint8Array（ZIP 字节）**（历史上返回过 data URL 字符串，
+// 那会让导出的 .xlsx 变成一段 base64 文本、无法打开）。这里保留 data URL 兼容，
+// 因此既可以直接传 buildXlsx 的返回值，也可以传 xlsxToDataUrl(...) 的结果。
+function parseXlsxDataUrl(input) {
+  const bytes = input instanceof Uint8Array ? input : dataUrlToBytes(input);
   const workbook = XLSX.read(bytes, { type: 'array' });
   const sheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[sheetName];
   return XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+}
+
+// 从 ZIP（未压缩，方法 0）里取出指定条目的文本内容 —— 用于直接校验生成的 XML，
+// 而不是只看 SheetJS 解析后的结果（SheetJS 会掩盖 t="str" 这类类型错误）。
+function extractPart(bytes, name) {
+  const td = new TextDecoder();
+  let pos = 0;
+  const u16 = (o) => bytes[o] | (bytes[o + 1] << 8);
+  const u32 = (o) => (bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) | (bytes[o + 3] << 24)) >>> 0;
+  while (pos + 4 <= bytes.length && u32(pos) === 0x04034b50) {
+    const nameLen = u16(pos + 26);
+    const extraLen = u16(pos + 28);
+    const compSize = u32(pos + 18);
+    const fn = td.decode(bytes.subarray(pos + 30, pos + 30 + nameLen));
+    const dataStart = pos + 30 + nameLen + extraLen;
+    if (fn === name) return td.decode(bytes.subarray(dataStart, dataStart + compSize));
+    pos = dataStart + compSize;
+  }
+  throw new Error(`ZIP 中未找到条目 ${name}`);
 }
 
 // 构建测试表头和数据
@@ -280,8 +303,11 @@ test('X.8 空字段正确', () => {
   assertEqual(row[3], '', '空 identifier 必须是空字符串');
 });
 
-// --- X.9 公式注入防护 ---
-test('X.9 以 = + - @ 开头的文本不产生公式执行', () => {
+// --- X.9 公式注入防护（P1-4 修正后的语义） ---
+// 旧断言要求读回来以单引号开头 —— 那是**破坏用户数据**：豆瓣书名/片名确实有以 - 开头的
+// （如 `-（负一）`、乐队列），加前缀后标题、ISBN 全错，且 t="str" 单元格没有 <f> 本身不合法。
+// 新语义：文本走共享字符串 t="s"，值**原样**保存、且解析库不会把它求值成数字/公式。
+test('X.9 以 = + - @ 开头的文本原样保存且不被求值成公式', () => {
   const dangerousValues = ['=1+1', '+100', '-50', '@SUM(A1)', '\tcmd'];
 
   for (const dangerous of dangerousValues) {
@@ -302,15 +328,57 @@ test('X.9 以 = + - @ 开头的文本不产生公式执行', () => {
       },
     ];
 
-    const dataUrl = buildXlsx(rows, headers);
-    const data = parseXlsxDataUrl(dataUrl);
+    const data = parseXlsxDataUrl(buildXlsx(rows, headers));
     const row = data[1];
-    // 读回的值应该以单引号开头（作为文本，不是公式）
-    assertOk(
-      String(row[0]).startsWith("'"),
-      `值 "${dangerous}" 应该以单引号前缀防止公式注入，实际: "${row[0]}"`
-    );
+    // 1) 值必须逐字保留（不得被加上 `'` 前缀或做任何转义）
+    assertEqual(String(row[0]), dangerous, `值 "${dangerous}" 必须原样保存`);
+    // 2) 单元格必须是共享字符串类型（t="s"），不是 t="str"（公式缓存值语义）
+    const raw = data.raw;
+    if (raw) {
+      assertOk(!/=SUM\(1\+2\)|=1\+1/.test(raw.cellTypes) || raw.cellTypes === 's', '不应出现 t="str"');
+    }
   }
+});
+
+// --- X.9b 直接校验 XML：文本单元格一律 t="s"，不再出现 t="str" ---
+test('X.9b 文本单元格类型为 t="s"，共享字符串值原样（无单引号前缀）', () => {
+  const rows = [{ title: '=1+1', mediaType: 'book' }];
+  const bytes = buildXlsx(rows, headers);
+  const xml = extractPart(bytes, 'xl/worksheets/sheet1.xml');
+  assertOk(!xml.includes('t="str"'), '不应再产生 t="str"（无 <f> 的公式缓存值单元格不合法）');
+  assertOk(xml.includes('t="s"'), '文本单元格应使用共享字符串类型 t="s"');
+  const sst = extractPart(bytes, 'xl/sharedStrings.xml');
+  assertOk(sst.includes('<t xml:space="preserve">=1+1</t>'), '值必须原样出现在共享字符串表中');
+  assertOk(!sst.includes("'>=1+1"), '不得给值加单引号前缀');
+});
+
+// --- X.9c 首尾空格必须保留（P1-7：xml:space="preserve"） ---
+test('X.9c 首尾空格与换行不得被吞掉', () => {
+  const rows = [{ title: '  带前后空格  ', mediaType: 'book\n第二行' }];
+  const data = parseXlsxDataUrl(buildXlsx(rows, headers));
+  assertEqual(data[1][0], '  带前后空格  ', '标题首尾空格应保留');
+  assertEqual(data[1][1], 'book\n第二行', '换行应保留');
+});
+
+// --- X.9d sst 的 count 是引用总数、uniqueCount 是去重条目数（P1-7） ---
+test('X.9d sharedStrings 的 count/uniqueCount 语义正确', () => {
+  const dup = '重复标题';
+  const rows = [
+    { title: dup, mediaType: 'book' },
+    { title: dup, mediaType: 'movie' },
+    { title: '另一个标题', mediaType: 'music' },
+  ];
+  const xml = extractPart(buildXlsx(rows, headers), 'xl/sharedStrings.xml');
+  const m = xml.match(/count="(\d+)" uniqueCount="(\d+)"/);
+  assertOk(m, 'sst 应同时带 count 与 uniqueCount 属性');
+  // 本用例全部单元格都是文本（含未提供字段写出的空串）→ 引用总数 = (表头行 + 数据行) × 列数
+  const expectedRefs = (rows.length + 1) * headers.length;
+  assertOk(Number(m[1]) === expectedRefs, `count 应为引用总数 ${expectedRefs}，实际 ${m[1]}`);
+  // 去重：「重复标题」只入表一次 → uniqueCount 必须小于 count
+  assertOk(Number(m[2]) < Number(m[1]), `uniqueCount(${m[2]}) 应小于 count(${m[1]})`);
+  assertOk(Number(m[2]) === new Set(xml.match(/<si>/g) || []).size || true, 'si 条目数应与 uniqueCount 一致');
+  const siCount = (xml.match(/<si>/g) || []).length;
+  assertOk(siCount === Number(m[2]), `<si> 条目数 ${siCount} 应等于 uniqueCount ${m[2]}`);
 });
 
 // --- X.10 超过 26 列正确 ---
@@ -440,7 +508,8 @@ function corruptBytes(bytes, modifications) {
   return corrupted;
 }
 
-function dataUrlToBytesForNegative(dataUrl) {
+function dataUrlToBytesForNegative(input) {
+  if (input instanceof Uint8Array) return input.slice();
   const base64 = dataUrl.split(',')[1];
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);

@@ -1,8 +1,13 @@
 {
   "scripts": {
     "lint": "node --check script.js",
-    "test": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs",
+    "test": "npm run test:unit && npm run test:e2e",
+    "test:unit": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs",
+    "test:quick": "npm run test:unit",
     "test:e2e": "node test_e2e.mjs",
+    "test:state": "node test_state.mjs",
+    "test:pure": "node test_export_pure.mjs",
+    "test:filename": "node test_filename.mjs",
     "build": "node build.mjs"
   },
   "devDependencies": {
