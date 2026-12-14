@@ -2,7 +2,10 @@
 // 提取自 script.js 的纯数据构造逻辑，供 Userscript 生产代码和测试共同导入。
 // 禁止在测试文件中重新复制此处的业务实现。
 
-import { buildXlsx } from './xlsx-builder.mjs';
+import { buildXlsx, XLSX_MIME_TYPE } from './xlsx-builder.mjs';
+
+// 入口层直接引用这个常量，避免两处写死同一串 MIME（旧代码里还多带了个无效的 ;charset=utf-8）。
+export { XLSX_MIME_TYPE }; // eslint-disable-line no-redeclare
 import {
   escapeCsvValue,
   createCsvText,
@@ -12,13 +15,15 @@ import {
   validateSelectedFields,
   buildSpreadsheetRows,
   buildNotionRows,
+  isNoteItem,
+  resolveItemMediaType,
 } from './export-pure.mjs';
 
-export { buildSpreadsheetRows, buildNotionRows };
+export { buildSpreadsheetRows, buildNotionRows, resolveItemMediaType };
 import {
   yamlSerializeString,
   yamlSerializeArray,
-  sanitizeFileName,
+  buildNoteFileName,
 } from './note-parser.mjs';
 
 const EXPORT_FORMATS = {
@@ -39,9 +44,11 @@ export function buildObsidianMd(items) {
 
   const now = new Date().toISOString();
 
-  // 将条目分组：日记条目需要独立文件，非日记条目合并到一个文件
-  const noteItems = items.filter((item) => item.mediaType === 'note');
-  const otherItems = items.filter((item) => item.mediaType !== 'note');
+  // 将条目分组：日记条目需要独立文件，非日记条目合并到一个文件。
+  // 统一走 isNoteItem（media 为真源、mediaType 为别名），
+  // 避免旧实现只认 mediaType 导致的"日记被当成普通条目合并导出"。
+  const noteItems = items.filter(isNoteItem);
+  const otherItems = items.filter((item) => !isNoteItem(item));
 
   const files = [];
 
@@ -61,7 +68,7 @@ export function buildObsidianMd(items) {
       lines.push(`## [[${safeTitle}]]`);
       lines.push('');
       lines.push('---');
-      lines.push(`类型：${item.mediaType || item.media || ''}`);
+      lines.push(`类型：${resolveItemMediaType(item)}`);
       lines.push(`标记状态：${item.status || ''}`);
       lines.push(`创作者：${item.creators || item.author || ''}`);
       if (item.author) lines.push(`作者：${item.author}`);
@@ -116,19 +123,15 @@ export function buildObsidianMd(items) {
   // 日记条目：每篇生成独立的 Markdown 文件
   noteItems.forEach((item, index) => {
     const safeTitle = escapeMd(item.title || '未命名日记') || `日记-${index + 1}`;
-    const base = String(item.title || `日记-${item.subjectId || index + 1}`)
-      .replace(/[\\/:*?"<>|]/g, '-')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 60) || `日记-${item.subjectId || index + 1}`;
-    const idSuffix = item.subjectId ? `-${item.subjectId}` : '';
-    const fileName = `${base}${idSuffix}.md`;
+    // 文件名生成已收敛到 note-parser 的单一实现（旧实现在这里另写了一份 slice(0,60)，
+    // 与 sanitizeFileName 的 slice(0,80) 不一致，且都可能切坏 emoji 代理对）。
+    const fileName = buildNoteFileName(item, index);
 
     const lines = [];
     // YAML frontmatter —— 使用正确的 YAML 字符串序列化
     lines.push('---');
     lines.push(`title: ${yamlSerializeString(item.title || '')}`);
-    lines.push(`media_type: ${yamlSerializeString(item.mediaType || '')}`);
+    lines.push(`media_type: ${yamlSerializeString(resolveItemMediaType(item))}`);
     lines.push(`douban_id: ${yamlSerializeString(String(item.subjectId || ''))}`);
     lines.push(`douban_url: ${yamlSerializeString(item.link || '')}`);
     lines.push(`published_at: ${yamlSerializeString(item.publishedAt || '')}`);
@@ -265,11 +268,13 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
 
   if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
     const spreadsheetRows = buildSpreadsheetRows(sortedItems);
+    // 注意：这里是 **Uint8Array 二进制内容**，下游必须用 new Blob([bytes]) 原样写出。
+    // 一旦把它当字符串处理（或退回成 data URL），下载下来的 .xlsx 就打不开。
     const spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
     downloads.xlsx = {
       fileName: `${base}.xlsx`,
       content: spreadsheetXlsx,
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8;',
+      mimeType: XLSX_MIME_TYPE,
     };
   }
 

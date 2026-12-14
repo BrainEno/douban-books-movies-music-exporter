@@ -56,6 +56,76 @@ export function normalizeText(text) {
 }
 
 // ============================================================
+// 媒体类型统一（P0-2 / P0-3 的共同根因：字段命名双轨）
+// ============================================================
+
+// 历史原因导致条目对象同时存在两种写法：
+//   - 书影音链路（parseCurrentPageItems / parseDetailByMedia / buildEmptyItem）写 `media`
+//   - 日记链路（parseNoteItems / parseNoteDetail）写 `mediaType`
+// 约定：**`media` 是唯一真源**，`mediaType` 只作为导出列别名存在，
+// 由本模块在生成行数据时派生，任何新增生产者都必须写 `media`。
+export const NOTE_MEDIA = 'note';
+
+export function resolveItemMediaType(item) {
+  if (!item || typeof item !== 'object') return '';
+  const primary = item.media;
+  const alias = item.mediaType;
+  const raw = primary !== undefined && primary !== null && String(primary).trim() !== ''
+    ? primary
+    : alias;
+  return String(raw || '').trim().toLowerCase();
+}
+
+export function isNoteItem(item) {
+  return resolveItemMediaType(item) === NOTE_MEDIA;
+}
+
+// 给条目补齐 media / mediaType 两个字段（不改动其它字段），用于状态归一化与持久化。
+export function withMediaTypeAliases(item) {
+  const media = resolveItemMediaType(item);
+  if (!media) return item;
+  return Object.assign({}, item, { media, mediaType: media });
+}
+
+// ============================================================
+// 单元格取值与序列化（P0-3 / P0-4）
+// ============================================================
+
+// 表格类导出（CSV / Notion CSV / XLSX）里不能出现 [object Object]：
+// 对象与数组统一序列化为 JSON 字符串，保持数据可被下游重新解析；
+// 字符串/数字/布尔原样透传。
+// 注意：只影响"导出的单元格值"，JSON 备份仍保留原始对象形态（不改数据源）。
+export function toCellText(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch (_) {
+      // 循环引用等极端情况：退化为可读标记而不是抛错中断整次导出
+      return '[unserializable]';
+    }
+  }
+  // 原始类型保持原样：数字/布尔交给 CSV 与 XLSX 层自行处理，
+  // 免得把 0 变成 "0" 之后下游（如 Excel 数值列）反而失去类型。
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return value;
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') return String(value);
+  return String(value);
+}
+
+// 统一的字段取值入口：mediaType 由 media 派生，其它字段直接读取并按类型序列化。
+export function getFieldValue(item, fieldId) {
+  if (!item || typeof item !== 'object') return '';
+  if (fieldId === 'mediaType') {
+    const alias = toCellText(item.mediaType);
+    return alias !== '' ? alias : resolveItemMediaType(item);
+  }
+  return toCellText(item[fieldId]);
+}
+
+// ============================================================
 // 统一字段 Schema
 // ============================================================
 
@@ -81,6 +151,7 @@ export const FIELD_SCHEMA = [
   { id: 'link', label: '条目链接 / Douban URL', spreadsheetKey: 'link', notionKey: 'Douban URL' },
   { id: 'subjectId', label: '条目ID / Subject ID', spreadsheetKey: 'subjectId', notionKey: 'Subject ID' },
   { id: 'rawInfo', label: '原始信息 / Raw Info', spreadsheetKey: 'rawInfo', notionKey: 'Raw Info' },
+  { id: 'encodingStatus', label: '编码状态 / Encoding Status', spreadsheetKey: 'encodingStatus', notionKey: 'Encoding Status' },
   { id: 'fetchStatus', label: '抓取状态 / Fetch Status', spreadsheetKey: 'fetchStatus', notionKey: 'Fetch Status' },
   { id: 'fetchError', label: '抓取错误 / Fetch Error', spreadsheetKey: 'fetchError', notionKey: 'Fetch Error' },
 ];
@@ -99,8 +170,10 @@ export function getSpreadsheetHeaders(selectedFields) {
 }
 
 export function getNotionHeaders(selectedFields) {
+  // 必须拷贝：早期实现把必填字段 add 进调用方传入的 Set，
+  // 导致用户"只勾选 Comment"也会导出 title/summary（实测 P1-3）。
   const effectiveFields =
-    selectedFields || new Set(FIELD_SCHEMA.map((f) => f.id));
+    selectedFields ? new Set(selectedFields) : new Set(FIELD_SCHEMA.map((f) => f.id));
   REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
   return FIELD_SCHEMA.filter((f) => effectiveFields.has(f.id)).map((f) => ({
     key: f.notionKey,
@@ -126,11 +199,7 @@ export function buildSpreadsheetRows(items) {
   return items.map((item) => {
     const row = {};
     FIELD_SCHEMA.forEach((f) => {
-      const value =
-        item[f.id] !== undefined && item[f.id] !== null
-          ? item[f.id]
-          : '';
-      row[f.spreadsheetKey] = value;
+      row[f.spreadsheetKey] = getFieldValue(item, f.id);
     });
     return row;
   });
@@ -140,11 +209,7 @@ export function buildNotionRows(items) {
   return items.map((item) => {
     const row = {};
     FIELD_SCHEMA.forEach((f) => {
-      const value =
-        item[f.id] !== undefined && item[f.id] !== null
-          ? item[f.id]
-          : '';
-      row[f.notionKey] = value;
+      row[f.notionKey] = getFieldValue(item, f.id);
     });
     return row;
   });
@@ -191,24 +256,90 @@ export function isRetryableError(error) {
   return false;
 }
 
+// 被风控 / 需要登录 / 限流一类的"别再打了"信号（P1-12）。
+// 与 isRetryableError 互斥：这类错误重试没有意义，应当停止整轮并保留进度。
+const BLOCKED_PATTERNS = [
+  /\u767B\u5F55/, /\u9A8C\u8BC1/, /\u9650\u6D41/, /\u98CE\u63A7/, /\u8BBF\u95EE\u53D7\u9650/, /\u5F02\u5E38\u8BF7\u6C42/,
+  /captcha/i, /login/i, /verif/i, /robot/i, /blocked/i,
+  /HTTP 403/, /HTTP 401/, /HTTP 418/, /HTTP 429/,
+];
+
+export function isBlockedError(error) {
+  const msg = String((error && error.message) || error || '');
+  return BLOCKED_PATTERNS.some((re) => re.test(msg));
+}
+
 // ============================================================
 // 状态合并（去重）
 // ============================================================
 
-// 按 media + subjectId 去重合并新条目到状态。
-// 已存在的键不会被覆盖，确保不丢失已抓取的详情数据。
-export function mergeItemsIntoState(state, newItems) {
-  const existingKeys = new Set(
-    state.items.map((item) => `${item.media}:${item.subjectId}`),
-  );
+// 条目唯一键：媒体类型 + 条目 ID（日记同样走这条键，media='note'）。
+export function itemStateKey(item) {
+  return `${resolveItemMediaType(item)}:${item && item.subjectId ? item.subjectId : item && item.link ? item.link : ''}`;
+}
 
-  newItems.forEach((item) => {
-    const key = `${item.media}:${item.subjectId}`;
-    if (!existingKeys.has(key)) {
-      state.items.push(item);
-      existingKeys.add(key);
+// 抓取状态的"新旧"排序：completed > failed > pending > 未知。
+const FETCH_STATUS_RANK = { pending: 0, failed: 1, completed: 2 };
+
+export function fetchStatusRank(item) {
+  const status = String((item && item.fetchStatus) || '').toLowerCase();
+  return status in FETCH_STATUS_RANK ? FETCH_STATUS_RANK[status] : -1;
+}
+
+// 是否应当用 newItem 覆盖已存在的 oldItem，判定顺序（自上而下短路）：
+//   1) 抓取状态等级：completed > failed > pending > 未知
+//      —— 修复 P0-5「重试成功的结果被 state 里旧的 failed 记录挡掉」；
+//   2) 详情完整度：绝不允许用空壳（无 title 且无 link）覆盖已有详情；
+//      反过来旧条目是空壳、新条目有详情时，新条目胜出；
+//   3) 时间戳：带 updatedAt / timestamp 时，较新者胜出；
+//   4) 以上全部并列 → 保留已在 state 中的条目（分页去重语义，同一页出现两次同一条目
+//      不应来回覆盖；test_export.mjs #10 依赖该行为）。
+export function shouldReplaceStateItem(oldItem, newItem) {
+  const rankOld = fetchStatusRank(oldItem);
+  const rankNew = fetchStatusRank(newItem);
+  if (rankNew !== rankOld) return rankNew > rankOld;
+
+  const hasDetailOld = String((oldItem && (oldItem.title || oldItem.link)) || '') !== '';
+  const hasDetailNew = String((newItem && (newItem.title || newItem.link)) || '') !== '';
+  if (!hasDetailNew && hasDetailOld) return false;
+  if (hasDetailNew && !hasDetailOld) return true;
+
+  const timeOld = Date.parse((oldItem && (oldItem.updatedAt || oldItem.timestamp)) || '') || 0;
+  const timeNew = Date.parse((newItem && (newItem.updatedAt || newItem.timestamp)) || '') || 0;
+  if (timeOld && timeNew && timeOld !== timeNew) return timeNew > timeOld;
+
+  return false;
+}
+
+// 返回 { added, replaced, skipped } 便于上层记录与测试断言。
+export function mergeItemsIntoState(state, newItems) {
+  const indexByKey = new Map();
+  state.items.forEach((item, index) => {
+    indexByKey.set(itemStateKey(item), index);
+  });
+
+  const stats = { added: 0, replaced: 0, skipped: 0 };
+
+  (newItems || []).forEach((item) => {
+    const normalized = withMediaTypeAliases(item);
+    const key = itemStateKey(normalized);
+    if (!indexByKey.has(key)) {
+      state.items.push(normalized);
+      indexByKey.set(key, state.items.length - 1);
+      stats.added += 1;
+      return;
+    }
+    const index = indexByKey.get(key);
+    const existing = state.items[index];
+    if (shouldReplaceStateItem(existing, normalized)) {
+      state.items[index] = normalized;
+      stats.replaced += 1;
+    } else {
+      stats.skipped += 1;
     }
   });
+
+  return stats;
 }
 
 // ============================================================

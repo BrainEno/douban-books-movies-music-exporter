@@ -1,3 +1,7 @@
+> **本报告是阶段 0 的历史记录（红灯快照），不要单独引用其数字。**
+> 阶段 1 已把这 10 条红灯全部修绿，并把断言扩展到 20 条；
+> 最新数字见文末 **附录 C：阶段 1 复跑结果**，缺陷状态总表见 `CODE_REVIEW.md` 第 7.3 节。
+
 # 阶段 0 验证报告（E2E 测试网 · 第二轮返工后）
 
 生成时间：2026-12-13（UTC） · 仓库 `BrainEno/douban-books-movies-music-exporter`
@@ -244,3 +248,73 @@ $ echo $?
 ===== YAML Frontmatter 真正 YAML Parser 验证测试 =====
 ===== YAML Frontmatter 测试结果: 13 通过, 0 失败 =====
 ```
+
+---
+
+## 附录 C：阶段 1 复跑结果（2026-12-13）
+
+阶段 1 的目标是把上面 10 条红灯全部修绿，同时保证**测试网本身仍然是诚实的**：
+每条红灯转绿都要能指回一个具体的产品代码改动，注入类场景要能证明注入点落在声称的阶段。
+
+### C.1 数字对比
+
+| 项目 | 阶段 0（本报告正文） | 阶段 1（现在） |
+|---|---|---|
+| `npm test` | 6 套件 / 101 通过 | **9 套件 / 174 通过 / 0 失败**（新增 test_state 24、test_export_pure 30、test_filename 15，test_xlsx 19→23） |
+| `npm run test:e2e` | 7 场景 / 15 断言 / 5 通过 10 失败 | **9 场景 / 20 断言 / 20 通过 0 失败**，exit 0 |
+| CI 中 e2e 的定位 | `continue-on-error: true`（观测网，红灯被吞） | **强制关卡**，`npm test` = `test:unit` + `test:e2e` |
+| 产物漂移 | 无检查 | CI 新增「构建产物与源码一致性检查」（`npm run build` 后 `git diff --exit-code script.js`） |
+
+### C.2 红灯 → 绿灯对照（每条都能指回具体改动）
+
+阶段 0 正文 4.1 列出的 **10 条红灯是：E2E.1、E2E.2、E2E.4、E2E.5、E2E.8、E2E.9、E2E.10、E2E.12、E2E.13、E2E.14**。
+阶段 1 期间断言编号有调整，先给对照关系，避免按编号对不上：
+
+- 原 **E2E.14**（豆列混合导出类型列为空）→ 现在拆成 **E2E.15**（豆列逐行区分书/电影）与 **E2E.16**（豆列标记状态）；
+- 原 **E2E.12 / E2E.13**（配额中断 / 进度未留）→ 现在为 **E2E.12 / E2E.13 / E2E.14**
+  （拆出「存档降级不得影响导出内容」，并把场景 6 分成 6A 容量受限 / 6B 存档完全不可用两次运行）；
+- **E2E.7**（每篇日记独立 `.md`）在阶段 0 就是绿灯：文件切分本身没问题，丢正文的是 E2E.8/E2E.9；
+  **E2E.11** 是驱动器自检，也一直是绿灯；
+- **E2E.17 / E2E.18 / E2E.19**（P1-15 旧标记兼容 / P1-2 面板缺 XLSX 选项 / P1-10 encodingStatus）
+  与 **E2E.20**（阶段 1 新发现的下载损坏缺陷）是阶段 1 **新增**断言，不属于那 10 条红灯；
+- 收尾口径：**10 条原红灯全部转绿 + 5 条原有绿灯保持绿 + 5 条新增断言全绿 = 20 通过 / 0 失败**。
+
+| 红灯（阶段 0 编号） | 现状编号 | 缺陷 | 转绿所依赖的产品改动 |
+|---|---|---|
+| E2E.1 / E2E.2 | 同名 | P0-1 | `exportAll()` 收尾改为按 `selectedFormats` 判空取用 `downloads[fmt]`，且 `finally` 里必定 `clearState()` |
+| E2E.8 / E2E.9 | 同名（E2E.7 原本即绿） | P0-2 | `enrichItem` 改为按 `resolveItemMediaType(item)` 分派（**不再按本轮 `mediaType`**）；日记条目抓取失败时保留失败状态而不是覆盖；`parseNoteDetail` 输出 `media: 'note'` |
+| E2E.4 / E2E.14 | E2E.4 / E2E.15 + 新增 E2E.16 | P0-3 | `media` 成为唯一真源，`mediaType` 降级为派生别名（`withMediaTypeAliases`） |
+| E2E.5 | 同名 | P0-4 | `toCellText()`：对象/数组序列化为 JSON 并防循环引用；**原始类型原样返回**（`0` 不再变空、`false` 不再变空） |
+| E2E.10 | 同名 | P0-5 | `mergeItemsIntoState()` + `shouldReplaceStateItem()` / `fetchStatusRank()`：重试成功的条目覆盖旧的失败记录 |
+| E2E.12 / E2E.13 | E2E.12 / E2E.13 / E2E.14（E2E.11 是自检，原本即绿） | P0-6 | 新增 `src/state.mjs`：`full → lite → minimal` **严格递减**三级体积降级、`persistState()` 永不抛异常、只告警一次；导出与内存数据不受存档失败影响 |
+| 新增 | E2E.17 | P1-15 | 导出标记改为 `?dexport=1`，同时保留旧键 `?douban_media_export=1` 一个版本 |
+| 新增 | E2E.18 | P1-2 | 面板「导出格式」下拉补齐 xlsx 选项（原缺陷：选了 XLSX 也无法单独导出，README 承诺落空） |
+| 新增 | E2E.19 | P1-10 | `encodingStatus` 纳入导出列，CSV 与 JSON 口径一致 |
+
+### C.3 阶段 1 期间新发现的阻断级缺陷（原评审没有覆盖）
+
+| 编号 | 缺陷 | 为什么原测试网没抓到 |
+|---|---|---|
+| **P1-4b** | `buildXlsx()` 返回 `data:...;base64,` 字符串，导出层 `new Blob([字符串])` → **下载的 .xlsx 是一段 base64 文本，Excel / Numbers / WPS 打不开** | `test_xlsx.mjs` 用 `content.split(',')[1]` 再 base64 解码后交给 SheetJS，等于自己把 data URL 还原了一遍；`test_e2e.mjs` 的旧断言甚至写成「必须以 `data:` 开头」，把缺陷固化成了预期行为 |
+| P1-5 | `test_xlsx.mjs` X.9 断言「读回来的值要以 `'` 开头」 | 测试在保护 bug（详见 `CODE_REVIEW.md` P1-4 小节） |
+
+两处都做了**改坏旧断言**的处理，理由与验证方式记录在 `CODE_REVIEW.md` 第 7.2 节。
+
+### C.4 变异验证（证明新断言不是摆设）
+
+| 变异 | 预期 | 实测 |
+|---|---|---|
+| 把 `buildXlsx()` 的返回值改回 `data:` 字符串 → `npm run build` → `node test_e2e.mjs` | E2E.20 变红 | ✅ `✗ E2E.20 …：ZIP 本地文件头应为 PK\x03\x04（真实二进制，不是 base64 文本）`，同时 E2E.6 也红（两道独立防线），结果 18 通过 / 2 失败 |
+| 还原后重新构建 | 全绿 | ✅ 20 通过 / 0 失败；`test_xlsx` 23 通过 / 0 失败 |
+| 把 `MINIMAL_FIELDS` 改回继承展示字段（minimal 反而比 lite 大） | test_state D.2/D.3 变红 | ✅ 阶段 1 开发过程中真实出现过，`minimal 409 B > lite 403 B` 导致降级梯子有一级是死的，修好后转绿 |
+| 让 `toCellText(0)` 返回 `'0'` | test_export_pure B.1 变红 | ✅ 阶段 1 开发过程中真实出现过，改为原始类型直通后转绿 |
+| `note-parser.mjs` 依赖全局 `Node` 常量 | test_filename D.2 变红（`Node is not defined`） | ✅ 改为模块内 `NODE_TYPE_ELEMENT = 1` / `NODE_TYPE_TEXT = 3` 后转绿；这同时说明旧测试从没在无全局 `Node` 的环境里跑过这段代码 |
+| 6A/6B 配额注入 | 必须证明落在 checkpoint 写入之后 | ✅ 6A 写入明细可见拒绝发生在第 2 次写入（此前已发出 1 次详情页请求、存档含 1 条已抓取条目），并逐级降到 lite / minimal |
+
+### C.5 仍然存在的边界（不要过度解读绿灯）
+
+1. 全部结论来自 **jsdom**：真实 Tampermonkey 宿主、真实豆瓣 DOM、`GM_xmlhttpRequest` 真实限速行为未覆盖。
+2. 未做**真实电子表格软件打开**验证：XLSX 只有 SheetJS + ZIP 结构校验 + XML 直查三层证据，
+   Excel / Numbers / Google Sheets / WPS 的实际打开效果仍需人工点一次。
+3. 未做**线上豆瓣页面**抓取验证：夹具是 2026-12-13 手工维护的静态 HTML，线上结构变化不会被本测试网发现。
+4. Notion / Obsidian 导入后果仍是人工确认项。

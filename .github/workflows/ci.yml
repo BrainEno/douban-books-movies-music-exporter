@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [arena/dc76fe76-douban-books-movies-music-expo]
+    # 阶段 1 修正：这里原本写死了上一轮会话的分支名 arena/dc76fe76-...，
+    # 换分支后 push 事件不再匹配 → CI 只在开 PR 时跑，推送等于没有回归保护。
+    branches: [main, 'arena/*']
   pull_request:
     branches: [main]
 
@@ -70,12 +72,19 @@ jobs:
           fi
           echo "验证通过：构建产物不包含未打包的 ESM 语句"
 
-      - name: 运行完整测试套件
-        run: npm test
+      # 阶段 1 修正：script.js 必须由提交里的 src/ 重新构建后保持一致，
+      # 否则"改源码忘 build"会让发布出去的油猴脚本与仓库里的代码不是同一份东西。
+      - name: 构建产物与源码一致性检查
+        run: |
+          npm run build
+          if ! git diff --exit-code --stat script.js; then
+            echo "错误：script.js 与 src/ 不同步，请运行 \`npm run build\` 并提交产物"
+            git diff -- script.js | head -40
+            exit 1
+          fi
+          echo "验证通过：script.js 与 src/ 一致"
 
-      # 端到端测试网（阶段 0）：加载真实 script.js 产物驱动完整导出流程。
-      # 当前预期为红灯（复现 CODE_REVIEW.md 的 P0-1 ~ P0-6），因此先设为非阻塞；
-      # TODO(阶段 1 修复完成后)：删除 continue-on-error，并把 test:e2e 并入 npm test。
-      - name: 端到端验收测试 (script.js + jsdom)
-        continue-on-error: true
-        run: npm run test:e2e
+      # npm test = test:unit（含 test_state / test_export_pure / test_filename）+ test:e2e（jsdom 端到端）。
+      # 阶段 0 里 e2e 是 continue-on-error 的观测网；阶段 1 十项红灯清零后它变成强制关卡。
+      - name: 运行完整测试套件（单元 + 集成 + 端到端）
+        run: npm test

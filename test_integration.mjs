@@ -60,8 +60,10 @@ function assertNotEqual(actual, unexpected, msg) {
 }
 
 // 将 data URL 转换为 Uint8Array
-function dataUrlToBytesLocal(dataUrl) {
-  const base64 = dataUrl.split(',')[1];
+function dataUrlToBytesLocal(input) {
+  // buildXlsx 现在返回 Uint8Array（ZIP 字节）；保留 data URL 兼容以策安全
+  if (input instanceof Uint8Array) return input;
+  const base64 = input.split(',')[1];
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -311,6 +313,11 @@ test('I.4 只选择 XLSX 格式导出不发生异常', () => {
 
   assertOk(downloads.xlsx, 'xlsx 应存在');
   const data = parseXlsxDataUrl(downloads.xlsx.content);
+  assertOk(downloads.xlsx.content instanceof Uint8Array, 'XLSX 产物必须是二进制字节，不是字符串');
+  assertOk(
+    downloads.xlsx.content[0] === 0x50 && downloads.xlsx.content[1] === 0x4b,
+    'XLSX 产物应以 ZIP 魔数 PK 开头',
+  );
   assertEqual(data.length, 5, 'XLSX 应有表头 + 4 行数据');
   assertEqual(data[1][0], '平凡的世界', 'XLSX 第一行标题正确');
   // 查找 identifier 列的索引

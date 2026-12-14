@@ -125,6 +125,8 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 1. 打开你的豆瓣个人主页。
 2. 页面右下角会出现导出面板。
+   （也可以在任意被支持的页面 URL 后面加 `?dexport=1` 强制展开面板；
+   旧标记 `?douban_media_export=1` 仍会识别一个版本，用于兼容已经存档/分享出去的链接。）
 3. 选择导出格式：
    - 全部导出（表格 CSV + Notion CSV + Obsidian Markdown + Excel XLSX + JSON）
    - 只导出表格 CSV
@@ -208,7 +210,18 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ### 公式注入防护
 
-以 `=`、`+`、`-`、`@` 开头的单元格内容，会在导出时前置一个制表符（`\\t`），防止 Excel / Numbers / Google Sheets 将其解释为公式执行。制表符在电子表格中不可见，不影响数据内容。
+以 `=`、`+`、`-`、`@` 开头的单元格内容，会在 **CSV / TSV** 导出时前置一个制表符（`\\t`），防止 Excel / Numbers / Google Sheets 将其解释为公式执行。制表符在电子表格中不可见，不影响数据内容。
+
+**XLSX 不做任何前缀处理**：XLSX 的文本单元格使用共享字符串类型（`t="s"`），格式本身带类型信息，
+电子表格软件不会把字符串求值为公式。旧实现给这类值前面补了一个 `'`（如 `=1+1` → `'=1+1`），
+读回来时引号被当成数据的一部分，会把以 `-` 开头的书名/片名和 ISBN 写坏，属于数据损坏，已移除。
+
+### 二进制 XLSX 的下载内容
+
+`buildXlsx()` 返回 ZIP 字节（`Uint8Array`），下载时以 `new Blob([bytes])` 原样写出。
+历史实现返回的是 `data:...;base64,xxx` 字符串，于是落盘的 `.xlsx` 实际是一段 base64 纯文本，
+Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `test_xlsx.mjs` 的 X.13 守住
+（断言 Blob 字节以 ZIP 魔数 `PK\x03\x04` 开头，且不是 `data:` 文本）。
 
 ### 编码异常检测
 
@@ -223,6 +236,23 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - 重新打开对应页面并点击导出按钮，脚本会检测到已有进度。
 - 已成功抓取的条目不会重复请求详情页。
 - 失败的条目会保留错误信息，可在下次导出时重新尝试。
+
+### 存档空间不足时的行为
+
+浏览器对每个站点的 `localStorage` 有容量上限（常见约 5 MB），条目多、日记正文长的时候
+断点存档本身可能写不进去。脚本按**体积分三级**写入，写不下就自动降级，而不是中断导出：
+
+| 级别 | 保存内容 | 典型大小 |
+|---|---|---|
+| `full` | 全部字段（含日记正文、原始信息） | 最大 |
+| `lite` | 只留恢复进度所需字段（ID、链接、抓取状态、错误摘要） | 中 |
+| `minimal` | 每条目仅 `media` / `subjectId` / 截断后的 `title` / `link` / 抓取状态 | 最小 |
+
+三级都写不进去（或该站点 `localStorage` 完全不可用，例如隐私模式）时：
+
+- **导出照常完成**，内存里的抓取结果不受影响，文件内容与无配额问题时一致；
+- 只记录一次告警，不会为每个条目重复弹窗；
+- 面板状态里会显示存档降级/失败的提示，刷新页面后不能续传，需要重跑。
 
 ---
 
@@ -258,15 +288,19 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - `src/userscript-entry.js`：Userscript 源代码入口，显式导入 src/note-parser.mjs 和 src/xlsx-builder.mjs
 - `src/note-parser.mjs`：日记解析模块，供 script.js 和测试共同导入
 - `src/xlsx-builder.mjs`：XLSX 构建模块，支持 CRC32、通用列名、文本/数值字段区分
-- `src/export-pure.mjs`：独立纯逻辑模块，从 script.js 提取
+- `src/export-pure.mjs`：独立纯逻辑模块（媒介真源、单元格序列化、存档合并、限速/风控判定等），从 script.js 提取
+- `src/state.mjs`：断点存档模块（`localStorage` 读写校验、full/lite/minimal 三级体积降级、写入节流），永不抛异常
 - `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
 - `test_notes.mjs`：日记导出自动化测试（33 个测试，调用 src/note-parser.mjs，含空列表/结构失配/登录拦截/BLOCKED 误判修复）
-- `test_xlsx.mjs`：XLSX 真实解析测试（19 个测试，含 13 个 SheetJS 读取测试 + 6 个 ZIP 负向测试）
+- `test_xlsx.mjs`：XLSX 真实解析测试（23 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
-- `test_e2e.mjs`：端到端验收测试（7 个场景 / 15 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `test_state.mjs`：断点存档单元测试（24 个测试，用可注入容量上限的 storage double 验证三级降级与"永不抛异常"契约）
+- `test_export_pure.mjs`：导出纯逻辑回归测试（30 个测试：媒介统一、单元格序列化、表头 schema、存档合并、错误分类、CSV 不变量）
+- `test_filename.mjs`：文件名与日记命名测试（15 个测试，含控制字符 / Windows 保留名 / 代理对安全截断）
+- `test_e2e.mjs`：端到端验收测试（9 个场景 / 20 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
 - `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列页面结构夹具
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
@@ -282,8 +316,9 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - 导出前格式预选（勾选要生成的文件格式，可多选）
 - 支持 Excel (.xlsx) 直接输出（真正的 XLSX 二进制格式，带 CRC32 校验）
 - 支持 Obsidian Markdown 导出（日记每篇独立文件，带 YAML frontmatter）
-- CSV 公式注入防护
-- 导出进度断点恢复
+- CSV / TSV 公式注入防护（XLSX 按类型保存文本，不改写用户数据）
+- 导出进度断点恢复（存档写不下时自动 full → lite → minimal 三级降级，不中断导出）
+- 风控自动停止：遇到验证页 / 403 / 429 时限速退避，连续失败即熔断本轮并保留已完成进度
 - 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止
 - 构建流程：esbuild 打包源代码为单文件 Userscript，无 ESM import
 - CI：GitHub Actions 自动执行构建、语法检查和全部测试
@@ -292,14 +327,16 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ```bash
 npm ci
-npm run build   # src/ -> script.js
-npm test        # 纯逻辑 / 解析 / XLSX / YAML 测试套件
-npm run test:e2e # 端到端：jsdom 加载 script.js 产物，驱动列表抓取 → 详情补全 → 弹窗 → 下载
+npm run build    # src/ -> script.js（CI 会校验产物与源码一致，改了 src 忘 build 会红）
+npm run test:unit # 单元 + 集成测试（9 个套件，174 个测试）
+npm test          # test:unit + test:e2e（端到端已是强制关卡，不再是非阻塞观测网）
 ```
 
-`test:e2e` 复现了 `CODE_REVIEW.md` 中记录的若干已知缺陷（单选格式导出报错、日记正文未导出等），
-在对应问题修复前预期为失败（当前 5 通过 / 10 失败），因此在 CI 中暂时设为非阻塞步骤；修复后应并入 `npm test`。
-注意：它运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
+测试清单：`test_export` 17 · `test_simulation` 7 · `test_notes` 33 · `test_xlsx` 23 ·
+`test_integration` 12 · `test_yaml_frontmatter` 13 · `test_state` 24 · `test_export_pure` 30 ·
+`test_filename` 15 = 174；端到端 `test_e2e` 为 9 个场景 / 20 条断言。
+
+注意：`test:e2e` 运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
 也不等价于线上豆瓣页面验证；导入 Notion / Excel / Obsidian 的实际效果仍需人工确认。
 运行日志与结论见 `STAGE0_VALIDATION.md`。
 
