@@ -294,7 +294,7 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
 - `test_notes.mjs`：日记导出自动化测试（33 个测试，调用 src/note-parser.mjs，含空列表/结构失配/登录拦截/BLOCKED 误判修复）
-- `test_xlsx.mjs`：XLSX 真实解析测试（22 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
+- `test_xlsx.mjs`：XLSX 真实解析测试（23 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
 - `test_state.mjs`：断点存档单元测试（24 个测试，用可注入容量上限的 storage double 验证三级降级与"永不抛异常"契约）
@@ -328,13 +328,13 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 ```bash
 npm ci
 npm run build    # src/ -> script.js（CI 会校验产物与源码一致，改了 src 忘 build 会红）
-npm run test:unit # 单元 + 集成测试（9 个套件，173 个测试）
+npm run test:unit # 单元 + 集成测试（9 个套件，174 个测试）
 npm test          # test:unit + test:e2e（端到端已是强制关卡，不再是非阻塞观测网）
 ```
 
-测试清单：`test_export` 17 · `test_simulation` 7 · `test_notes` 33 · `test_xlsx` 22 ·
+测试清单：`test_export` 17 · `test_simulation` 7 · `test_notes` 33 · `test_xlsx` 23 ·
 `test_integration` 12 · `test_yaml_frontmatter` 13 · `test_state` 24 · `test_export_pure` 30 ·
-`test_filename` 15 = 173；端到端 `test_e2e` 为 9 个场景 / 20 条断言。
+`test_filename` 15 = 174；端到端 `test_e2e` 为 9 个场景 / 20 条断言。
 
 注意：`test:e2e` 运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
 也不等价于线上豆瓣页面验证；导入 Notion / Excel / Obsidian 的实际效果仍需人工确认。

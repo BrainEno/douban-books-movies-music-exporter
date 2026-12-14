@@ -260,7 +260,7 @@ $ echo $?
 
 | 项目 | 阶段 0（本报告正文） | 阶段 1（现在） |
 |---|---|---|
-| `npm test` | 6 套件 / 101 通过 | **9 套件 / 173 通过 / 0 失败**（新增 test_state 24、test_export_pure 30、test_filename 15，test_xlsx 19→22） |
+| `npm test` | 6 套件 / 101 通过 | **9 套件 / 174 通过 / 0 失败**（新增 test_state 24、test_export_pure 30、test_filename 15，test_xlsx 19→23） |
 | `npm run test:e2e` | 7 场景 / 15 断言 / 5 通过 10 失败 | **9 场景 / 20 断言 / 20 通过 0 失败**，exit 0 |
 | CI 中 e2e 的定位 | `continue-on-error: true`（观测网，红灯被吞） | **强制关卡**，`npm test` = `test:unit` + `test:e2e` |
 | 产物漂移 | 无检查 | CI 新增「构建产物与源码一致性检查」（`npm run build` 后 `git diff --exit-code script.js`） |
@@ -305,7 +305,7 @@ $ echo $?
 | 变异 | 预期 | 实测 |
 |---|---|---|
 | 把 `buildXlsx()` 的返回值改回 `data:` 字符串 → `npm run build` → `node test_e2e.mjs` | E2E.20 变红 | ✅ `✗ E2E.20 …：ZIP 本地文件头应为 PK\x03\x04（真实二进制，不是 base64 文本）`，同时 E2E.6 也红（两道独立防线），结果 18 通过 / 2 失败 |
-| 还原后重新构建 | 全绿 | ✅ 20 通过 / 0 失败；`test_xlsx` 22 通过 / 0 失败 |
+| 还原后重新构建 | 全绿 | ✅ 20 通过 / 0 失败；`test_xlsx` 23 通过 / 0 失败 |
 | 把 `MINIMAL_FIELDS` 改回继承展示字段（minimal 反而比 lite 大） | test_state D.2/D.3 变红 | ✅ 阶段 1 开发过程中真实出现过，`minimal 409 B > lite 403 B` 导致降级梯子有一级是死的，修好后转绿 |
 | 让 `toCellText(0)` 返回 `'0'` | test_export_pure B.1 变红 | ✅ 阶段 1 开发过程中真实出现过，改为原始类型直通后转绿 |
 | `note-parser.mjs` 依赖全局 `Node` 常量 | test_filename D.2 变红（`Node is not defined`） | ✅ 改为模块内 `NODE_TYPE_ELEMENT = 1` / `NODE_TYPE_TEXT = 3` 后转绿；这同时说明旧测试从没在无全局 `Node` 的环境里跑过这段代码 |

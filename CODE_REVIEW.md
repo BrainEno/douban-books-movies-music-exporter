@@ -151,7 +151,7 @@ tags: []
 | P1-4 | `xlsx-builder.mjs:269, 369-370` | XLSX 公式防护写坏数据：`=SUM(1+2)` → 读回 `'=SUM(1+2)`（实测）。`t="str"` 是"公式缓存值"语义且无 `<f>`，本身不规范；XLSX 共享字符串天生是文本，**不需要任何前缀** |
 | P1-5 | `test_xlsx.mjs:308-312` | X.9 把上述错误行为写成了断言（`assertOk(row[0].startsWith("'"))`）→ 测试在保护 bug |
 | P1-6 | `xlsx-builder.mjs:321-325` | `sharedStrings.indexOf(text)` 线性查重 → O(单元格²)。实测 2000 行 2.4 s，外推 5000 行 ≈15 s、10000 行 ≈60 s 主线程卡死。应改 `Map` |
-| P1-7 | `xlsx-builder.mjs:383-389` | `<t>` 缺 `xml:space="preserve"`；`sst count` 写成 uniqueCount（应为字符串单元格总引用数）→ 规范偏差，Excel 对首尾空格行为不确定 |
+| P1-7 | `xlsx-builder.mjs:383-389` | `<t>` 缺 `xml:space="preserve"`；`sst count` 写成 uniqueCount（应为字符串单元格总引用数）；**`<dimension ref>` 写成 `A1L3`（缺冒号，非法区间）** → 规范偏差，Excel 可能弹「发现不可读取的内容」并按修复模式重建，对首尾空格行为也不确定 |
 | P1-8 | `note-parser.mjs:262-279` + `export-builder.mjs:114-121` | `sanitizeFileName` 用 `.slice(0,80)` 按 UTF-16 截断 → 实测产生**孤立代理项**（标题含 emoji 时文件名损坏）；未处理 Windows 保留名（`CON`→`CON-9.md`）、结尾点号/空格；`buildObsidianMd` 又内联复制一份且截断长度是 60，两处不一致（同时 `export-builder.mjs:19` 导入了 `sanitizeFileName` 却没用） |
 | P1-9 | `userscript-entry.js:57, 1090, 1210` | `DEFAULT_OPTION = "不区分"` 被当作数据写进 `出版社/装帧` 字段 → 抓不到时导出脏值而非空 |
 | P1-10 | `export-pure.mjs:60-84` | `encodingStatus` 不在 `FIELD_SCHEMA` → `README.md:215` "条目会在 JSON 和 **CSV** 中通过 `encodingStatus` 字段标记"不成立 |
@@ -198,7 +198,7 @@ npm run test_e2e                                  # 预期：5 通过 / 10 失�
 ```
 
 > 以上是**阶段 0 当时**的可复现口径。阶段 1 修复后数字已变化
-> （`npm test` = 173 单元/集成 + 20 端到端，全绿；见第 7 节）。
+> （`npm test` = 174 单元/集成 + 20 端到端断言，全绿；见第 7 节）。
 
 `npm run test_e2e` 即本报告所列 P0 的复现入口：jsdom 加载 `script.js` 产物本体，
 按 `tests/fixtures/e2e/` 下的书影音 / 日记 / 豆列页面结构夹具驱动完整链路。
@@ -312,7 +312,7 @@ CI 触发分支改为 `push: [main, 'arena/**']` + `pull_request: [main]`；`pac
 阶段 0 立起的 **10 条红灯（E2E.1、E2E.2、E2E.4、E2E.5、E2E.8、E2E.9、E2E.10、E2E.12、E2E.13、E2E.14）全部转绿**，
 端到端从「7 场景 / 15 断言」扩展到「9 场景 / 20 断言」（阶段 1 期间断言编号有拆分与重排，
 对照关系见 `STAGE0_VALIDATION.md` 附录 C.2），
-`npm test` 现在是 **173 个单元/集成测试 + 20 条端到端断言，0 失败**。
+`npm test` 现在是 **174 个单元/集成测试 + 20 条端到端断言，0 失败**。
 CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同时新增产物漂移检查。
 
 修复过程中还发现了 **1 个阶段 0 漏掉的阻断级缺陷 P1-4b（下载的 .xlsx 根本打不开）**，
@@ -323,13 +323,13 @@ CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同
 | test_export | 17 | 17 |
 | test_simulation | 7 | 7 |
 | test_notes | 33 | 33 |
-| test_xlsx | 19 | **22** |
+| test_xlsx | 19 | **23** |
 | test_integration | 12 | 12 |
 | test_yaml_frontmatter | 13 | 13 |
 | test_state | — | **24**（新） |
 | test_export_pure | — | **30**（新） |
 | test_filename | — | **15**（新） |
-| **单元/联合计** | **101** | **173** |
+| **单元/联合计** | **101** | **174** |
 | test_e2e（jsdom） | 15 断言（5 绿 / 10 红） | **20 断言（20 绿 / 0 红）** |
 
 ### 7.2 两处「改坏旧断言」的说明（最重要的自查）
@@ -377,7 +377,7 @@ CI 里 e2e 不再是 `continue-on-error` 的观测网，而是强制关卡；同
 | **P1-4b** | **下载的 .xlsx 是 base64 文本，打不开**（阶段 1 新发现） | ✅ 已修 | `buildXlsx` 返回 `Uint8Array` + E2E.20 / X.13 |
 | P1-5 | X.9 断言在保护 bug | ✅ 已重写 | 见 7.2 |
 | P1-6 | `sharedStrings.indexOf` O(n²) | ✅ 已修 | `Map` 查重，实测见 7.5 |
-| P1-7 | `xml:space` 缺失 / `sst count` 语义错 | ✅ 已修 | X.9c / X.9d |
+| P1-7 | `xml:space` 缺失 / `sst count` 语义错 / `<dimension ref>` 缺冒号（`A1L3`） | ✅ 已修 | X.9c / X.9d / X.9e |
 | P1-8 | 文件名未清理（控制字符 / 保留名 / 代理对截断） | ✅ 已修 | `normalizeFileBaseName` / `buildNoteFileName` + test_filename |
 | P1-9 | 面板按钮 `innerHTML` 拼接外部字符串 | ✅ 已修 | `renderRedownloadLinks` 改 DOM API |
 | P1-10 | `encodingStatus` 只在 JSON 里 | ✅ 已修 | E2E.19 |

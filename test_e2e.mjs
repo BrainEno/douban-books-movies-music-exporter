@@ -22,7 +22,7 @@
 // 「红灯来自产品缺陷」与「红灯来自测试基础设施」。
 // 阶段 1 已把这 10 条红灯全部修绿，并新增 E2E.16（豆列标记状态）、E2E.20（XLSX 必须是
 // 真实 ZIP 字节 —— 阶段 1 新发现的下载损坏缺陷）。当前状态：20 通过 / 0 失败，exit 0。
-// `npm test` = `npm run test:unit` + `npm run test:e2e`；ci.yml 里 e2e 的 continue-on-error 已删除，
+// `npm test` = `npm run test:unit`（174 个单元测试）+ `npm run test:e2e`；ci.yml 里 e2e 的 continue-on-error 已删除，
 // 因此本文件任何一条断言变红都会直接挡住 PR。
 //
 // ⚠️ 改断言前必读：阶段 1 曾经改坏过两处旧断言（XLSX 的 `data:` 前缀、`'` 前缀防注入），

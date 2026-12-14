@@ -381,6 +381,16 @@ test('X.9d sharedStrings 的 count/uniqueCount 语义正确', () => {
   assertOk(siCount === Number(m[2]), `<si> 条目数 ${siCount} 应等于 uniqueCount ${m[2]}`);
 });
 
+// --- X.9e <dimension ref> 必须是 A1:xxN 区间写法 ---
+test('X.9e dimension ref 使用冒号分隔的完整区间', () => {
+  const rows = [{ title: 'a', mediaType: 'book' }, { title: 'b', mediaType: 'movie' }];
+  const xml = extractPart(buildXlsx(rows, headers), 'xl/worksheets/sheet1.xml');
+  const m = xml.match(/<dimension ref="([^"]+)"\/>/);
+  assertOk(m, '应存在 <dimension ref>');
+  // headers 有 12 列 → 第 12 列是 L；表头 + 2 行 = 3 行
+  assertEqual(m[1], 'A1:L3', 'dimension 必须是 "A1:<末列><末行>"，缺冒号会让 Excel 视为不可读取内容');
+});
+
 // --- X.10 超过 26 列正确 ---
 test('X.10 超过 26 列正确', () => {
   // 构建 30 个表头
