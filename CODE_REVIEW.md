@@ -198,7 +198,8 @@ npm run test_e2e                                  # 预期：5 通过 / 10 失�
 ```
 
 > 以上是**阶段 0 当时**的可复现口径。阶段 1 修复后数字已变化
-> （`npm test` = 174 单元/集成 + 20 端到端断言，全绿；见第 7 节）。
+> （`npm test` = 174 单元/集成 + 20 端到端断言，全绿；见第 7 节），
+> 阶段 3+5 再变化为 **269 单元/集成 + 13 场景 / 25 端到端断言**（见第 8 节）。
 
 `npm run test_e2e` 即本报告所列 P0 的复现入口：jsdom 加载 `script.js` 产物本体，
 按 `tests/fixtures/e2e/` 下的书影音 / 日记 / 豆列页面结构夹具驱动完整链路。
@@ -285,6 +286,19 @@ CI 触发分支改为 `push: [main, 'arena/**']` + `pull_request: [main]`；`pac
 5. 迁移 IndexedDB；
 6. GreasyFork / OpenUserJS 上架（`@version` 自动化、`@downloadURL`、中英文简介、截图），对齐 `DISTRIBUTION_PLAN.md`；
 7. 考虑改用豆瓣官方 API / `subject` JSON 端点做补全，降低对 DOM 结构的脆弱依赖。
+
+### 计划完成状态（截至 2026-12-14）
+
+| 阶段 | 已完成 | 仍未动 |
+|---|---|---|
+| 阶段 0 | 全部（e2e 测试网 + 逐行评审）| — |
+| 阶段 1 | P1-1…P1-15、P1-17、P1-18、P1-19、10 条红灯转绿（§7） | — |
+| 阶段 2 | 模块拆到"每份逻辑只有一处实现"（`export-pure` / `xlsx-builder` / `note-parser` / `state` / `fetch-scheduler` / `dialog` / `list-scope`）；CI 加产物漂移与重复定义检查 | **反混淆 `\uXXXX`**（入口仍是转义中文，改动风险大、收益低，未做）；ESLint 未引入（只扩了 `node --check`） |
+| 阶段 3 | **P1-16 列表容器限定**（本轮，§8.1–8.4） | 无（阶段 3 清单已清空） |
+| 阶段 4 | CI 分支过滤、`package.json` 元数据与 12 套件接入、`LICENSE`、删 `notion_script.js` + `test_csv_baseline.mjs`、`VERIFICATION_REPORT.md` §3.2 更正、README 声明与测试计数对齐（§8.5） | `xlsx` 依赖换源（仍走 npm `xlsx@0.18.5`，SheetJS 官方已改自有 CDN）、`.gitignore` 未清理 |
+| 阶段 5 | 2 并发抓取（本轮）、3 取消按钮（本轮）、4 模态框 a11y + 选择记忆（本轮） | 1 线上 HTML 夹具库（本轮新增的是**手工构造**的结构夹具，不是线上快照）、5 IndexedDB、6 上架、7 官方 API |
+
+> 计数口径：本表只统计**已在代码里落地并有对应测试**的项；"部分做了"的一律进右栏。
 
 ---
 
@@ -430,8 +444,105 @@ base64 字符串拼接是常数级的大头（每字节一次 `binary += String.
 
 ### 7.6 仍未闭环的事项（诚实清单）
 
-1. **P1-16 列表抽取容器限定**：需要线上真实 DOM 快照才能安全收紧选择器，凭夹具改等于瞎猜。
+1. **P1-16 列表抽取容器限定**：~~未动~~ 已在阶段 3 实现（`src/list-scope.mjs` + E2E.24）。
+   但要点仍然成立并保留在案：候选容器选择器是照夹具与公开页面结构写的，
+   **没有用线上真实 DOM 快照校验过**。缓解手段是"识别失败即退回全页扫描"的兜底
+   （宁可多带侧栏也不要一条都导不出），而不是"选择器已经准了"。线上验证仍属未完成项 2。
 2. **真实浏览器 / 线上豆瓣验证**：全部结论来自 jsdom，二者不等价（`README.md` 与本文件均保留该口径）。
 3. **真实电子表格软件打开验证**：需要人工用 Excel / Numbers / Google Sheets / WPS 各点一次。
 4. `@match` 覆盖 `note.douban.com` 之后的实际匹配效果未在线上验证。
-5. 阶段 2/3 的其余项（IndexedDB、并发抓取、a11y、取消按钮）未动。
+5. 阶段 2/3 的其余项：并发抓取、a11y 模态框、取消按钮已在阶段 3+5 落地（见第 8 节）；
+   **IndexedDB 存档层**与 **`xlsx` 依赖换源**仍未动。
+
+---
+
+## 8. 阶段 3 + 阶段 5 完成状态（2026-12-14）
+
+### 8.1 结论
+
+本轮交付三块：**详情页并发抓取（含取消控制面）**、**列表容器限定（P1-16）**、
+**三个模态框收敛到可访问实现（P2-14）**。
+
+```
+npm test   # 12 套件 / 269 通过 / 0 失败（exit 0）
+           # 其中新增：test_scheduler 34 · test_dialog 37 · test_list_scope 17
+           # 变更：test_state 24 → 31（新增 createSerializedTask 一节 G.1–G.7）
+npm run build   # script.js 165.04 KB（阶段 1 为 152.17 KB）
+node test_e2e   # 13 场景 / 25 断言 / 0 失败（新增 E2E.21–E2E.25）
+```
+
+| 套件 | 阶段 1 | 本轮 |
+|---|---|---|
+| test_export / test_simulation / test_notes | 17 / 7 / 33 | 不变 |
+| test_xlsx / test_integration / test_yaml_frontmatter | 23 / 12 / 13 | 不变 |
+| test_state | 24 | **31**（+G.1–G.7 串行化写入） |
+| test_export_pure / test_filename | 30 / 15 | 不变 |
+| test_scheduler | — | **34**（新） |
+| test_dialog | — | **37**（新） |
+| test_list_scope | — | **17**（新） |
+| **单元/联合计** | **174** | **269** |
+| test_e2e | 20 断言 | **25 断言 / 13 场景** |
+
+### 8.2 并发抓取为什么是安全的（设计约束，不是"调大数字就完事"）
+
+- `runPool` 的并发度**只重叠"等待响应"的时间**；请求的**发起**仍然排队通过同一个
+  `createRateGate`（`RATE_LIMIT_MS = 2000` + `DETAIL_JITTER_RATIO` 抖动），
+  因此豆瓣侧看到的请求频率与串行版一致，不会因为并发而更容易触发风控。
+- 断点存档是"读—改—写"，并发直接写会**整档覆盖**（后写的那份丢掉别人刚抓完的条目）。
+  因此新增 `createSerializedTask()`：任意时刻最多一个写任务在跑，期间新请求只保留最后一份
+  （合并相邻重复写），并且 `run()` 的 Promise **必须等队列彻底清空才 resolve**。
+  第二条是被 e2e 逼出来的：抓取结束时先 `await` 最后一次 checkpoint 再 `clearState()`，
+  若 `run()` 只是把参数挂上队就返回，那次写会落在 `clearState()` **之后**，
+  已清空的存档被复活 → 下次进页面误弹"恢复/重新开始"（E2E.2 / E2E.13 当时就是红的）。
+- 熔断与用户取消都把未开始的条目留在 `pending`，并**保留存档**（`exportAll(..., {keepState:true})`），
+  状态栏同时写明"已导出本轮完成的 N 条 / 下次可续抓 / 原因：用户停止"。
+  旧版结尾无条件 `clearState()`，等于把"可以续抓"的承诺偷偷毁掉（P1-19）。
+- 每条详情页请求仍然各自 `await` 存档写入，失败不中断导出（沿用阶段 1 的降级阶梯）。
+
+### 8.3 本轮发现并修掉的产品缺陷（不只在测试里绕过）
+
+| 发现位置 | 现象 | 根因 |
+|---|---|---|
+| `test_scheduler` D.14/D.15 | 限速闸门对**第二个及以后**的请求完全不生效，直接放行 | `createRateGate` 用 `nextAllowedAt === 0` 当"从未排队"的哨兵值，而时钟从 0 开始时 `0` 是合法时间戳 → 改为 `lastScheduledAt = null` + 显式布尔 |
+| `test_state` G.2/G.3/G.4 | 无参调用 `run()` 时任务**根本不执行** | `createSerializedTask` 用 `trailing === null` 同时表达"没有待处理参数"和"参数就是 undefined/null" → 改为 `hasTrailing` 标志位 |
+| `test_state` G.7 | 连续 `run()` 时前一个 resolve 早于队列清空 | 见 8.2 第二条；`run()` 统一返回 drain 链 |
+| e2e D.8 / E2E.2 污染 | 面板会把"面板折叠状态"当成未完成的导出任务 | 偏好键与存档键共用 `STORAGE_PREFIX` → 新增 `PREF_PREFIX` / `getPreferenceKey()`，`listStateKeys()` 另加历史遗留键过滤 |
+| e2e E2E.1 | 取消后「重新下载」区域被一起清空 | 清理函数动了不属于它的 UI 区域；`clearRunControls()` 改为只回收令牌/闸门/进度 |
+| 真实浏览器行为 | `promptResumeOrRestart` 里 ESC/点遮罩/「先不导出」会**悄悄继续抓取** | 旧代码只判 `restart`；现在非 `resume` 一律返回并保留存档（E2E.23 守着） |
+
+### 8.4 变异验证（证明新断言不是摆设）
+
+每条断言都做一次"把被测行为改坏，看红灯落在哪"的反证（`script.js` 重新构建后跑 `node test_e2e.mjs`）：
+
+| 变异 | 预期失败 | 实际失败 |
+|---|---|---|
+| M1 取消按钮不渲染 | E2E.21 / E2E.22 | **E2E.21 + E2E.22**（驱动器 25s 内看不到终止态，日志可见 8 条被全部抓完） |
+| M2 `runPool` 结果吞掉 `cancelled` | E2E.22 | **E2E.22**（取消后存档被 `clearState()` 清空，键列表为空） |
+| M3 退回整篇文档扫 `a[href*="/subject/"]` | E2E.24 | **E2E.24**（状态轨迹直接出现「最近：侧栏推荐书 A / 侧栏推荐书 B / 页脚广告位条目」） |
+| M4 对话框缺 `aria-modal` | E2E.23 / E2E.25 | **E2E.23 + E2E.25**（探针找不到对话框） |
+| M5 移除 ESC 关闭分支 | E2E.23 | **E2E.23**（ESC 后「恢复导出」按钮仍在文档里，等于按了没反应） |
+
+变异体均已还原（`grep MUTANT src/*.js src/*.mjs` 为空后重建、复跑全绿）。
+
+### 8.5 阶段 4（工程卫生）本轮一并处理
+
+| 项 | 处理 | 复核方式 |
+|---|---|---|
+| CI 分支过滤 | 上一轮已改为 `push: [main, 'arena/*']` + `pull_request: [main]`；本轮用 `yaml` 依赖重新解析确认 | `node -e` 解析 `.github/workflows/ci.yml` |
+| `package.json` 元数据 | 补 `name/version(2.1.0，与 `@version` 头一致)/description/license/author/repository/bugs/private` | `require('./package.json')` |
+| 测试脚本接入 | `test:unit` 现含 12 个套件（补 `test_scheduler` / `test_dialog` / `test_list_scope`），另加 `test:scheduler` `test:dialog` `test:scope` 单跑入口；`test:quick` 改为只跑 3 个纯逻辑套件 | `npm test` 全绿 |
+| `LICENSE` | README 早已声明 MIT 而仓库无 LICENSE 文件（P2-9），现补 MIT 全文，版权人取 `@author` = BrainEno | `head -3 LICENSE` |
+| 冗余文件 | 删除 `notion_script.js`（旧版 v1.1.0 全量副本，1068 行，P2-7）与 `test_csv_baseline.mjs`（"复制生产函数再测副本"，P2-6） | `git rm` 后 `npm test` 仍全绿；两者均未被源码/CI 引用 |
+| `VERIFICATION_REPORT.md` §3.2 | 原结论"`parseNoteDetail` 无接线错误"是**错的**，已改写为"调用点签名正确但生产链路不可达（P0-2）"并附证据 | 见该节 |
+| README 失实声明 | 「格式预选/限流自动停止/encodingStatus」三处在阶段 1 已变成真话；本轮把测试计数（174→269、20→25 断言）与新增能力（并发、停止按钮、选择记忆）如实补上，并保留 jsdom ≠ 真机/线上豆瓣的口径 | 数字与 `npm test` 输出逐项对齐 |
+
+
+### 8.6 仍未闭环（诚实清单，含本轮遗留）
+
+1. **P1-19 的取消/熔断只在 jsdom 里验证过**，真实浏览器与线上豆瓣页面的实测仍缺（见 §7.6）；
+   并发度 2 是保守值，未做线上速率实测。
+2. `dialog.mjs` 的焦点归还（focus restore）在单测里覆盖，e2e 只断言了打开时的焦点位置；
+   真实屏幕阅读器/Tab 顺序的人工验收未做。
+3. 抓取控制面目前只有「停止本轮」，没有「暂停/继续」；`createCancellationToken` 已支持，UI 未接。
+4. 选择记忆只写 `localStorage`，未做跨设备/`GM_setValue` 同步（`GM_getValue` 在部分环境不可用）。
+5. IndexedDB 存档层、`xlsx` 依赖换源（见 §7.6）仍未动。

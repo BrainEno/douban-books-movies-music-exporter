@@ -39,7 +39,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import * as XLSX from 'xlsx';
-import { parseCSVRow } from './src/export-pure.mjs';
+import { parseCSVRow, FIELD_SCHEMA } from './src/export-pure.mjs';
 
 // ============================================================
 // 夹具
@@ -241,6 +241,9 @@ async function runBrowserExport({
   budgetMs = 30000,
   settleMs = 400,
   autoDriveModals = true, // 关掉它可只让脚本注入面板、不推进弹窗（用于检查面板本身的 UI 声明）
+  stopAfterDetailRequests = 0, // >0：抓到第 N 个详情页后点面板上的「停止本轮抓取」（E2E.21）
+  stopAtAction = 'cancel-run',
+  probe = null, // (w, ctx) => {...}：每个 tick 调用一次，供 a11y 断言记录对话框状态（E2E.22）
 }) {
   const virtualConsole = new VirtualConsole(); // 静默 jsdom 的 "Not implemented: navigation" 等噪音
   const dom = new JSDOM(listHtml, {
@@ -264,6 +267,11 @@ async function runBrowserExport({
   }
 
   const alerts = [];
+  const probeErrors = [];
+  // 探针快照统一收在闭包数组里。**不要**把结果挂在 window 上：
+  // jsdom 的 window.close() 会把 window 自有属性清空，等断言时已经读不到了
+  // （E2E.25 第一次就是这么"看不见对话框"的）。
+  const probeHits = [];
   w.alert = (m) => alerts.push(String(m));
   const consoleErrors = [];
   w.console = { ...w.console, error: (...a) => consoleErrors.push(a.map(String).join(' ')), warn() {}, log() {} };
@@ -288,8 +296,21 @@ async function runBrowserExport({
   };
 
   // GM_xmlhttpRequest：按 URL 路由到详情页夹具
+  let cancelClicked = false;
+  const cancelClickLog = [];
   w.GM_xmlhttpRequest = (opts) => {
     requests.push(opts.url);
+    if (stopAfterDetailRequests > 0 && !cancelClicked && requests.length >= stopAfterDetailRequests) {
+      // 必须延迟到当前 tick 之后再点：此刻抓取循环正卡在 await 上
+      setTimeout(() => {
+        const btn = w.document.querySelector(`[data-dbx-action="${stopAtAction}"]`);
+        if (btn && !btn.disabled) {
+          btn.click();
+          cancelClicked = true;
+          cancelClickLog.push({ atMs: Date.now() - t0, requests: requests.length });
+        }
+      }, 0);
+    }
     setTimeout(() => {
       const hit = Object.keys(routes).find((needle) => opts.url.includes(needle));
       if (!hit) {
@@ -335,6 +356,10 @@ async function runBrowserExport({
       return 'stopped';
     }
     if (/导出完成/.test(text)) return 'done';
+    // 阶段 3：取消 / 部分导出也是**终止态**（这两句是生产代码里逐字打出的提示，
+    // 见 src/userscript-entry.js 的 exportAll({keepState:true}) 与 promptResumeOrRestart 分支）。
+    // 不把它们算作终态的话，驱动器会白等到预算耗尽，把"取消功能正常"报成基础设施故障。
+    if (/原因：用户停止|已导出本轮完成的|既有存档保持不变/.test(text)) return 'cancelled';
     return null;
   };
 
@@ -344,6 +369,14 @@ async function runBrowserExport({
     const buttons = [...w.document.querySelectorAll('button')];
     const headings = [...w.document.querySelectorAll('h3')].map((h) => h.textContent).join('|');
     const status = readStatus();
+    if (typeof probe === 'function') {
+      try {
+        const hit = probe(w, { requests: requests.length, buttons, headings, status });
+        if (hit) probeHits.push(hit);
+      } catch (probeError) {
+        probeErrors.push(String(probeError && probeError.message));
+      }
+    }
 
     if (status !== lastStatus) {
       const kind = classifyTerminal(status);
@@ -441,6 +474,10 @@ async function runBrowserExport({
     formatOptions: panelFormatOptions(w),
     formatLabels: panelFormatLabels(w),
     states: storage.states(),
+    cancelClicked,
+    cancelClickLog,
+    probeErrors,
+    probeHits,
     crashed: terminal ? terminal.kind === 'failed' : /运行失败/.test(readStatus()),
     terminal: terminal ? terminal.kind : 'timeout',
     timedOut,
@@ -1026,6 +1063,295 @@ await test('E2E.19 CSV 应包含编码状态列（README 关于 encodingStatus �
     `README 声称 encodingStatus 会出现在 CSV 中，实际表头前 6 列为：${JSON.stringify(header.slice(0, 6))}`,
   );
 }, 'P1-10');
+
+
+// ============================================================
+// 场景 10：抓取途中点「停止本轮抓取」——取消必须真的停下并保住进度
+// ============================================================
+
+console.log('\n--- 场景 10：中途取消（阶段 3 控制面）---');
+
+const MANY_ROUTES = Object.assign({}, BOOK_ROUTES, {
+  '/subject/100003/': loadFixture('book-detail-100003.html'),
+  '/subject/100004/': loadFixture('book-detail-100004.html'),
+  '/subject/100005/': loadFixture('book-detail-100005.html'),
+  '/subject/100006/': loadFixture('book-detail-100006.html'),
+  '/subject/100007/': loadFixture('book-detail-100007.html'),
+  '/subject/100008/': loadFixture('book-detail-100008.html'),
+});
+
+let s10;
+try {
+  s10 = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list-many.html'),
+    routes: MANY_ROUTES,
+    formats: ['spreadsheet'],
+    stopAfterDetailRequests: 1,
+    budgetMs: 25000,
+  });
+} catch (e) {
+  s10 = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+// ============================================================
+// 场景 11：恢复对话框按 ESC = 取消本轮（旧版会悄悄继续抓取）
+// ============================================================
+
+console.log('\n--- 场景 11：恢复对话框的取消语义 ---');
+
+const RESUME_SEED = {
+  key: 'douban_media_export_state:test:book:collect',
+  value: {
+    runId: 'seed-run-esc',
+    sourceId: 'test',
+    media: 'book',
+    mode: 'collect',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    visitedStarts: [30],
+    items: [
+      {
+        media: 'book',
+        subjectId: '100001',
+        title: '三体',
+        link: 'https://book.douban.com/subject/100001/',
+        status: '读过',
+        creators: '',
+        fetchStatus: 'completed',
+        fetchError: '',
+        rawInfo: {},
+      },
+    ],
+  },
+};
+
+let s11;
+try {
+  s11 = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['spreadsheet'],
+    seedState: RESUME_SEED,
+    budgetMs: 12000,
+    // 第一个 tick 看到恢复对话框就按 ESC，模拟"误按退出键"
+    probe: (w) => {
+      const dialog = w.document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (!dialog || !/检测到/.test(dialog.textContent || '')) return null;
+      const resumeBefore = [...w.document.querySelectorAll('button')].filter((b) =>
+        /恢复导出/.test(b.textContent || ''),
+      ).length;
+      const focusBefore = dialog.contains(w.document.activeElement);
+      const target = w.document.activeElement || w.document.body;
+      target.dispatchEvent(
+        new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      return {
+        escPressed: true,
+        focusBefore,
+        resumeBefore,
+        // 同一个 tick 内立刻复查：ESC 必须真的把对话框摘掉
+        resumeAfter: [...w.document.querySelectorAll('button')].filter((b) =>
+          /恢复导出/.test(b.textContent || ''),
+        ).length,
+        backdropLeft: w.document.querySelectorAll('[data-dbx-dialog-backdrop]').length,
+      };
+    },
+  });
+} catch (e) {
+  s11 = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+// ============================================================
+// 场景 12：侧栏/页脚推荐链接不得进入导出（P1-16）
+// ============================================================
+
+console.log('\n--- 场景 12：列表容器限定（侧栏污染页）---');
+
+let s12;
+try {
+  s12 = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list-polluted.html'),
+    routes: BOOK_ROUTES,
+    formats: ['spreadsheet'],
+    budgetMs: 25000,
+  });
+} catch (e) {
+  s12 = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+// ============================================================
+// 场景 13：字段对话框的可访问性（阶段 5-a：openDialog 的契约必须在真流程里成立）
+// ============================================================
+
+console.log('\n--- 场景 13：字段对话框 a11y（焦点圈定 / 语义标注）---');
+
+let s13;
+try {
+  s13 = await runBrowserExport({
+    url: BOOK_URL,
+    // 用 2 条的小列表：a11y 断言只关心对话框，不需要长抓取（长抓取会把预算吃光）
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['spreadsheet'],
+    budgetMs: 25000,
+    probe: (w) => {
+      const dialog = w.document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (!dialog || !/字段/.test(dialog.textContent || '')) return null;
+      const labelId = dialog.getAttribute('aria-labelledby');
+      const hit = {
+        labelledbyOk: Boolean(labelId && w.document.getElementById(labelId)),
+        describedbyOk: Boolean(dialog.getAttribute('aria-describedby')),
+        focusInsideAtOpen: dialog.contains(w.document.activeElement),
+        checkboxCount: dialog.querySelectorAll('input[type=checkbox]').length,
+        hasSelectAll: Boolean(dialog.querySelector('[data-dbx-action="select-all"]')),
+        hasSelectNone: Boolean(dialog.querySelector('[data-dbx-action="select-none"]')),
+        hasInvert: Boolean(dialog.querySelector('[data-dbx-action="invert"]')),
+        hasRequiredLock: [...dialog.querySelectorAll('input[type=checkbox]')].some(
+          (cb) => cb.disabled && cb.checked,
+        ),
+        focusEscaped: false,
+        shiftTabStaysInside: false,
+      };
+      // Tab 圈定：连按「复选框数 + 3」次，焦点必须始终留在对话框内
+      const tabEvent = () => new w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      for (let i = 0; i < hit.checkboxCount + 3; i += 1) {
+        (w.document.activeElement || w.document.body).dispatchEvent(tabEvent());
+        if (!dialog.contains(w.document.activeElement)) {
+          hit.focusEscaped = true;
+          break;
+        }
+      }
+      // Shift+Tab 从首个可聚焦元素应回绕到末尾，而不是跑到遮罩背后
+      const focusables = dialog.querySelectorAll('button:not([disabled]), input:not([disabled])');
+      if (focusables.length) {
+        focusables[0].focus();
+        focusables[0].dispatchEvent(
+          new w.KeyboardEvent('keydown', {
+            key: 'Tab',
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        hit.shiftTabStaysInside = dialog.contains(w.document.activeElement);
+        // 复原，别影响驱动器下一步点「确认导出」
+        dialog.focus();
+      }
+      return hit;
+    },
+  });
+} catch (e) {
+  s13 = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+// ============================================================
+// 阶段 3/5 的端到端断言
+// ============================================================
+
+await test('E2E.21 中途取消必须立刻停止后续详情页请求（不再静默跑完整轮）', () => {
+  assertDriven(s10, '场景 10');
+  assert.ok(!s10.crashed, '前置：场景 10 未崩溃');
+  assert.ok(s10.cancelClicked, '页面上应存在 [data-dbx-action="cancel-run"] 的停止按钮');
+  assert.equal(s10.cancelClickLog.length, 1, '取消按钮应只生效一次');
+  assert.ok(s10.requests.length >= 1, `取消前至少应发出 1 个详情页请求，实际 ${s10.requests.length}`);
+  assert.ok(
+    s10.requests.length < 8,
+    `取消后不得继续抓完 8 条，实际发出 ${s10.requests.length} 个请求（取消在第 ${s10.cancelClickLog[0].requests} 个后发出）`,
+  );
+  assert.ok(
+    ['cancelled', 'done'].includes(s10.terminal),
+    `取消后应很快进入终止态，实际 ${s10.terminal}｜状态：${JSON.stringify(s10.statusText.slice(0, 90))}`,
+  );
+}, 'P1-19');
+
+await test('E2E.22 取消路径必须保住已抓进度（存档不清空，未完成条目留 pending）', () => {
+  assertDriven(s10, '场景 10');
+  const kept = s10.states.find((x) => x.key === 'douban_media_export_state:test:book:collect');
+  assert.ok(kept, `取消后 localStorage 里应保留断点存档，实际键：${JSON.stringify(s10.states.map((x) => x.key))}`);
+  const items = kept.state.items || [];
+  const done = items.filter((i) => i.fetchStatus === 'completed').length;
+  const pending = items.filter((i) => i.fetchStatus === 'pending').length;
+  assert.ok(done >= 1, `已抓到的条目必须留在存档里，实际 completed=${done}`);
+  assert.ok(pending >= 1, `未抓的条目应回到 pending 等待续抓，实际 pending=${pending}`);
+  // 提示通道是**状态栏**（alert 只在异常路径用）：必须同时说清"停在哪"和"怎么续"
+  assert.match(
+    s10.statusText,
+    /存档已保留[\s\S]{0,40}续抓/,
+    `状态栏应告知"存档已保留 + 如何续抓"，实际：${JSON.stringify(s10.statusText.slice(0, 140))}`,
+  );
+  assert.match(s10.statusText, /原因：用户停止/, '状态栏应写明停止原因是用户主动取消');
+}, 'P1-19');
+
+await test('E2E.23 恢复对话框按 ESC 是取消，不是"悄悄继续抓取"', () => {
+  assertDriven(s11, '场景 11');
+  const esc = (s11.probeHits || [])[0] || null;
+  assert.ok(esc && esc.escPressed, '前置：驱动器确实对恢复对话框按下了 ESC');
+  assert.equal(esc.focusBefore, true, '对话框打开后焦点应落在框内，否则键盘用户根本按不到按钮');
+  assert.equal(esc.resumeAfter, 0, 'ESC 后「恢复导出」按钮必须已从文档移除');
+  assert.equal(esc.backdropLeft, 0, 'ESC 后遮罩必须一并移除（旧版完全没有 ESC 处理）');
+  // 说明：ESC 与驱动器的按钮点击发生在同一个 tick，驱动器可能仍会对**已经关掉的**
+  // 按钮引用调用 click（openDialog 的 close() 幂等，不会二次 resolve）。
+  // 因此这里不看"有没有点过按钮"，只看后果：取消必须真的拦住后续抓取。
+  assert.equal(s11.clicked.fields, false, '取消后不应再弹出字段选择对话框');
+  assert.equal(
+    s11.requests.length,
+    0,
+    `ESC 取消后不应再发出任何详情页请求，实际 ${s11.requests.length} 个（旧版会继续跑完）`,
+  );
+  assert.equal(s11.files.length, 0, `ESC 取消后不应产出文件，实际 ${s11.files.length} 个`);
+  const kept = s11.states.find((x) => x.key === RESUME_SEED.key);
+  assert.ok(kept, '取消后既有存档必须保持不动');
+  assert.equal((kept.state.items || []).length, 1, '存档条目数不应被改动');
+  assert.equal(kept.state.runId, 'seed-run-esc', '存档不应被重写（runId 保持不变）');
+  assert.match(s11.statusText, /已取消/, `状态栏应确认取消，实际：${JSON.stringify(s11.statusText.slice(0, 80))}`);
+}, 'P0-3');
+
+await test('E2E.24 侧栏推荐 / 页脚条目不得混进导出结果（P1-16）', () => {
+  assertDriven(s12, '场景 12');
+  assert.ok(!s12.crashed, '前置：场景 12 未崩溃');
+  const exported = s12.firstByName('.csv');
+  assert.ok(exported && exported.content, '场景 12 应产出 CSV');
+  const rows = csvTable(exported.content);
+  const ids = rows.map((r) => r['条目ID / Subject ID']).filter(Boolean);
+  assert.ok(ids.length > 0, 'CSV 里应至少有一行数据');
+  for (const bad of ['900001', '900002', '900003', '900009', '800001']) {
+    assert.ok(
+      !ids.includes(bad),
+      `侧栏/页脚/评论里的 subject ${bad} 被当成用户标记的条目导出了（应只在 .grid-view 内取链接）`,
+    );
+  }
+  assert.ok(ids.includes('100001') && ids.includes('100002'), `列表内的两条必须都在，实际：${JSON.stringify(ids)}`);
+  assert.equal(ids.length, 2, `导出应恰好 2 条，实际 ${ids.length} 条：${JSON.stringify(ids)}`);
+  assert.equal(
+    s12.requests.filter((u) => /9000\d\d|8000\d/.test(u)).length,
+    0,
+    '不应为容器外链接发起任何详情页请求',
+  );
+}, 'P1-16');
+
+await test('E2E.25 字段对话框必须满足 openDialog 的可访问性契约', () => {
+  assertDriven(s13, '场景 13');
+  const a11y = (s13.probeHits || [])[0] || null;
+  assert.ok(a11y, '前置：驱动器应捕获到字段对话框');
+  assert.equal(a11y.labelledbyOk, true, 'role=dialog 必须有可用的 aria-labelledby');
+  assert.equal(a11y.describedbyOk, true, '必须有 aria-describedby 指向说明文字');
+  assert.equal(a11y.focusInsideAtOpen, true, '打开后焦点必须落在对话框内');
+  assert.equal(a11y.focusEscaped, false, '连按 Tab 不得把焦点漏到对话框背后（遮罩层）');
+  assert.equal(a11y.shiftTabStaysInside, true, 'Shift+Tab 必须回绕而不是跑到背后');
+  assert.ok(a11y.hasSelectAll, '应有「全选」按钮（旧版勾 30 个字段只能手点）');
+  assert.equal(
+    a11y.checkboxCount,
+    FIELD_SCHEMA.length,
+    `复选框数量应等于 FIELD_SCHEMA 的条目数（${FIELD_SCHEMA.length}），实际 ${a11y.checkboxCount}`,
+  );
+  assert.ok(a11y.hasRequiredLock, '必需字段（标题/Name）应被禁用锁定，不允许取消');
+}, 'P2-14');
 
 // ============================================================
 // 汇总

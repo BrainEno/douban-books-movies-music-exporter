@@ -61,9 +61,25 @@
 - `test_notes.mjs` A.11：容器存在但无条目返回 EMPTY 状态（通过）
 - `test_integration.mjs` 12/12 全部通过（回归）
 
-### 3.2 检查 `parseNoteDetail` 调用
+### 3.2 检查 `parseNoteDetail` 调用（原结论错误，2026-12-14 更正）
 
-`parseNoteDetail(doc, item)` 在 `enrichItem` 中已正确传入 `doc` 和 `item` 参数，无接线错误。
+> **原文**："`parseNoteDetail(doc, item)` 在 `enrichItem` 中已正确传入 `doc` 和 `item` 参数，无接线错误。"
+>
+> **这句话是错的，错在只核对了调用点的形参列表。** 签名确实正确，但整个调用点在当时的生产链路上
+> **不可达**：分派条件是 `item.media === "note"`，而 `parseNoteItems()` 生成的日记条目只写 `mediaType`、
+> 不写 `media`，于是日记永远落进书影音分支，`parseNoteDetail` / `elementToMarkdown` / 图片 / 标签 /
+> 发布时间**一行都没有执行**，`enrichItem` 却又把 `fetchStatus` 强制写成 `completed` ——
+> 结果是"导出成功"的提示下静默丢掉日记正文。这就是 `CODE_REVIEW.md` 的 **P0-2**。
+
+现状（阶段 1 修复后）：
+
+- `media` 是唯一真源，`note-parser` 生成条目时即写入；分派统一走 `resolveItemMediaType(item)`。
+- 日记条目确实进入 `parseNoteDetail(doc, item)`，正文/图片/标签/发布时间随详情抓取写入。
+- 证据：`test_notes.mjs`（33 个测试）与 `test_e2e.mjs` 场景 4 的 E2E.4「日记导出必须含正文」
+  （端到端断言的是**产物内容**，不是函数有没有被调用）。
+
+**教训已写进 `CODE_REVIEW.md` §7.2 与 `STAGE0_VALIDATION.md`**：验收"某函数被正确调用"时，
+只看调用点的参数等于没验收，必须同时证明"控制流能够到达那里"。
 
 ## 4. P1：区分空日记列表与页面结构失配
 

@@ -1,13 +1,29 @@
 {
+  "name": "douban-books-movies-music-exporter",
+  "version": "2.1.0",
+  "private": true,
+  "description": "豆瓣书影音/日记批量导出 Userscript（CSV / Notion / Obsidian / XLSX / JSON），带断点续抓、并发限速与取消控制",
+  "license": "MIT",
+  "author": "BrainEno",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrainEno/douban-books-movies-music-exporter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/BrainEno/douban-books-movies-music-exporter/issues"
+  },
   "scripts": {
     "lint": "node --check script.js",
     "test": "npm run test:unit && npm run test:e2e",
-    "test:unit": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs",
-    "test:quick": "npm run test:unit",
+    "test:unit": "node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs && node test_scheduler.mjs && node test_dialog.mjs && node test_list_scope.mjs",
+    "test:quick": "node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs",
     "test:e2e": "node test_e2e.mjs",
     "test:state": "node test_state.mjs",
     "test:pure": "node test_export_pure.mjs",
     "test:filename": "node test_filename.mjs",
+    "test:scheduler": "node test_scheduler.mjs",
+    "test:dialog": "node test_dialog.mjs",
+    "test:scope": "node test_list_scope.mjs",
     "build": "node build.mjs"
   },
   "devDependencies": {
