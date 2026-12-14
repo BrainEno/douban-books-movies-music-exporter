@@ -11,7 +11,10 @@
 
 工程纪律（测试数量、CI、验收报告、文档）做得很扎实，`101` 个测试全绿，`npm test` / `npm run build` / 产物一致性都能复现。**但绿的测试和真实可用性之间存在断层**：没有任何一个测试加载过 `script.js`，而 DOM/网络/模态框/存档这条链路恰好是坏的。
 
-本次评审实测确认：**6 个 P0 阻断级问题**，其中 3 个是"静默丢数据"（不报错、状态还显示 completed），1 个是"README 主打功能必崩"。
+本次评审实测确认：**6 个 P0 阻断级缺陷（P0-1 ~ P0-6）**，其中 3 个属于"静默丢数据"（不报错、状态还显示 completed），1 个是"README 主打功能必崩"。
+
+此外单列 **P0-7 = 根因分析**（结构性成因，**不是第 7 个功能缺陷、不计入上面的 6 个**，
+但它解释了为什么这 6 个缺陷能躲过 12 轮返工）。统计口径：缺陷 6 个、P1 19 项、P2 15 项。
 
 根因只有一个，且可以量化：
 
@@ -24,7 +27,10 @@
 
 ---
 
-## 1. P0 阻断级问题
+## 1. P0 阻断级缺陷（P0-1 ~ P0-6）与根因（P0-7）
+
+> 阅读约定：P0-1 ~ P0-6 是**可复现的功能缺陷**（每条都有 `npm run test:e2e` 中对应的失败断言）；
+> P0-7 是**根因分析**，属于重构任务而非缺陷条目，因此全文与统计中均以"6 个 P0 缺陷"计数。
 
 ### P0-1 单选任一格式 → `exportAll()` 必抛 TypeError（README 主打功能不可用）
 
@@ -125,7 +131,7 @@ tags: []
 
 修复（按性价比排序）：checkpoint 节流（每 20 条或每 3 s）；持久化时剥离 `rawInfo`/`bodyMarkdown`（只存关键字段 + 完成标记）；`saveState` 失败降级为"警告但继续"；中期迁移 IndexedDB。
 
-### P0-7 根因：源码即产物 + 414 行重复实现（已实际漂移）
+### P0-7 根因分析（非缺陷条目）：源码即产物 + 414 行重复实现（已实际漂移）
 
 产物里确认存在两套：`FIELD_SCHEMA`(827) / `FIELD_SCHEMA2`(2969)、`buildObsidianMd`(985) / `buildObsidianMd2`(2796)、`escapeCsvValue`(815) / `escapeCsvValue2`(2657)……
 
@@ -183,50 +189,56 @@ tags: []
 
 ---
 
-## 4. 复现方法（本报告证据来源）
-
 ```bash
-npm ci && npm test          # 101 测试全绿（17+7+33+19+12+13）
-npm run build && git diff --exit-code script.js   # 产物与源码同步 ✓
-
-# P0-1 / P0-2 / P0-3：jsdom 加载真实 script.js 跑完整导出
-#   仅勾 Obsidian → TypeError: ... reading 'url'
-#   仅勾 表格CSV  → TypeError: ... reading 'files'
-#   日记条目      → media=undefined, mediaType="note", fetchStatus=completed, bodyMarkdown=""
-# P0-4：真实图书详情页走完整链路 → 原始信息 = "[object Object]"
-# P0-5：直接调用 mergeItemsIntoState(state, [重试成功的 completed 条目]) → 仍是旧的 failed 记录
-# P1-3：getNotionHeaders(new Set(['comment','summary'])) 后 Set 里多出 'title'
-# P1-4：buildXlsx([{a:"=SUM(1+2)"}]) → SheetJS 读回 "'=SUM(1+2)"
-# P1-6：buildXlsx 2000 行 × 23 列 = 2428 ms（500→185 ms，1000→732 ms，二次增长）
-# P1-8：sanitizeFileName("A".repeat(79)+emoji) → 文件名含孤立代理项 \ud83d
+npm ci
+npm run build
+git diff --exit-code script.js   # 产物与 src/ 同步，无漂移
+npm test                         # 101 通过 / 0 失败（exit 0）
+npm run test_e2e                                  # 预期：5 通过 / 10 失败，exit 1
 ```
 
-（评审用的两个临时 harness 脚本未提交；下一阶段的第一个任务就是把它们固化成 `test_e2e.mjs`。）
+`npm run test_e2e` 即本报告所列 P0 的复现入口：jsdom 加载 `script.js` 产物本体，
+按 `tests/fixtures/e2e/` 下的书影音 / 日记 / 豆列页面结构夹具驱动完整链路。
+两次独立运行的逐条结果一致（仅毫秒级抖动），完整输出与验证结论见 **`STAGE0_VALIDATION.md`**。
 
----
-
+驱动器会额外打印每个场景的 `[驱动]` 自检行（耗时、终止状态、弹窗推进、详情页请求数、
+下载数、localStorage 写入次数与触发时机），用于区分「业务缺陷导致的红灯」与「测试基础设施问题」。
 ## 5. 下一步开发计划
 
 ### 阶段 0：把红灯立起来（0.5 天）— ✅ 已完成（本 PR）
 
 已产出 `test_e2e.mjs` + `tests/fixtures/e2e/`（7 个夹具页面）：jsdom 加载 **`script.js` 产物本体**，
 驱动「进页面 → 抓列表 → 抓详情页 → 字段弹窗 → 格式弹窗 → 生成 Blob → 触发下载 → 写回进度」全链路，
-7 个场景 / 13 条断言：书 collect（单选格式）、书 collect（全格式对照）、列语义、日记、断点恢复、
-localStorage 配额、豆列混合媒介。
+7 个场景 / 15 条断言（含 1 条驱动器基础设施自检）：书 collect（单选格式）、书 collect（全格式对照）、
+列语义、日记、断点恢复、localStorage 配额、豆列混合媒介。
 
-**实测结果：4 通过 / 9 失败**，9 条失败逐条对应本报告编号：
+**实测结果：5 通过 / 10 失败**，10 条失败逐条对应本报告编号：
 
 | 断言 | 对应缺陷 | 现象 |
 |---|---|---|
 | E2E.1 / E2E.2 | P0-1 | `TypeError: Cannot read properties of undefined (reading 'files')`，进度未被清除 |
-| E2E.4 / E2E.12 | P0-3 | 「类型 / Media Type」列全为空 |
+| E2E.4 / E2E.14 | P0-3 | 「类型 / Media Type」列全为空 |
 | E2E.5 | P0-4 | 「原始信息 / Raw Info」= `[object Object]` |
 | E2E.8 / E2E.9 | P0-2 | 日记 `.md` 无正文、`published_at:""`、`tags:[]`，但状态显示 completed |
 | E2E.10 | P0-5 | 重试成功的条目被旧的 failed 记录挡住 |
-| E2E.11 | P0-6 | `QuotaExceededError` 直接中断整次导出 |
+| E2E.12 / E2E.13 | P0-6 | `QuotaExceededError` 中断整次导出，且已抓到的条目不在进度里 |
 
-对照组 E2E.3（全格式导出产出 5 类文件）、E2E.6（SheetJS 解析 XLSX 与 CSV 一致）、E2E.7（日记按 ID 分文件）、
-E2E.13（豆列标记状态）为绿 —— 说明夹具与驱动本身可用，红灯确实来自产品缺陷。
+绿色断言共 5 条：**对照组 4 条**（E2E.3 全格式导出产出 5 类文件、E2E.6 SheetJS 解析 XLSX 与 CSV 一致、
+E2E.7 日记按 ID 分文件、E2E.15 豆列标记状态）+ **1 条基础设施自检**（E2E.11 证明配额异常确实落在
+"已发出详情页请求并处理完数据之后的 checkpoint 写入"上）。对照与自检为绿，说明红灯来自产品缺陷而非测试缺陷。
+
+**阶段 0 返工（第二轮）修的是测试基础设施本身，未触碰业务代码：**
+
+1. **驱动器退出条件**：旧逻辑要求"必须先点过格式弹窗"才允许 break，若缺陷发生在弹窗出现之前
+   （场景 6 在第一个 checkpoint 就中断），会白等到 60 s 超时。改为基于**终止状态分类 + 稳定窗口**判定，
+   区分 `failed / stopped / done / timeout`；`timeout` 由 `assertDriven()` 显式报成基础设施问题，
+   不会在半完成状态上给出假阳性。单轮耗时 96 s → 36 s。
+2. **配额注入时机**：旧的 `failFromCall: 3` 按调用序号硬切，可能落在建单写入而非 checkpoint。
+   改为 `failOnFirstCheckpoint`——只有"带条目的进度存档"才抛 `QuotaExceededError`，
+   并记录每次写入的序号 / 时刻 / items 数 / 当时已发出的详情页请求数，再补 2 条断言（E2E.11 自检、E2E.13 进度保留）。
+3. **文档与注释口径**：修正"不导入 src/*.mjs"（实际复用了 `parseCSVRow`）、统一测试计数（101 / 15）、
+   在 `test_simulation.mjs`、`test_export.mjs`、`test_notes.mjs`、README 中明确 jsdom 不等于真实浏览器、
+   夹具不等于线上豆瓣页面，并把 P0-7 与 6 个缺陷区分开。
 
 接线方式：`npm run test:e2e` 独立脚本；CI 中以 `continue-on-error: true` 接入（保持主门禁绿色）。
 **阶段 1 修复后：删除该 continue-on-error，并把 `test:e2e` 并入 `npm test`，目标全绿。**
@@ -277,7 +289,7 @@ CI 触发分支改为 `push: [main, 'arena/**']` + `pull_request: [main]`；`pac
 
 | 优先级 | 内容 | 工作量 | 阻塞什么 |
 |---|---|---|---|
-| ~~P0~~ | ✅ 阶段 0（E2E 测试网，4 通过 / 9 失败已入库） | 0.5 天 |
+| ~~P0~~ | ✅ 阶段 0（E2E 测试网 + 基础设施返工，5 通过 / 10 失败已入库） | 0.5 天 |
 | **P0** | 阶段 1（6 个阻断问题修复） | 1 天 | 日记导出、格式预选、大列表导出 —— **当前发布即坏** |
 | **P1** | 阶段 2（结构去重） | 1.5 天 | 后续所有需求的安全实现前提 |
 | **P1** | 阶段 3（正确性/性能） | 1 天 | Excel 数据保真、大列表体验、风控合规 |

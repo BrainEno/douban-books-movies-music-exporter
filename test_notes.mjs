@@ -577,13 +577,14 @@ if (failed > 0) {
 }
 
 console.log('===== 浏览器环境测试覆盖情况 =====');
-console.log('以下环节已由 test_e2e.mjs（jsdom 加载真实 script.js 产物）覆盖：');
+console.log('以下环节已由 test_e2e.mjs 在 jsdom 模拟环境中覆盖（加载 script.js 产物本体）：');
 console.log('- 日记列表页 / 详情页 DOM 解析在生产调用链上的接线');
-console.log('- GM_xmlhttpRequest 网络请求');
+console.log('- GM_xmlhttpRequest 请求链路（响应由夹具注入，非真实网络）');
 console.log('- localStorage 持久化');
 console.log('- 字段/格式选择模态框、resume/restart 对话框交互');
 console.log('- 实际 Markdown / CSV / JSON 文件生成与下载触发');
 console.log('- 浏览器刷新/意外关闭后的断点恢复');
+console.log('注意：jsdom 只是 DOM 模拟，不等价于真实浏览器验证，也不等价于线上豆瓣验证。');
 console.log('仍需真实浏览器与线上账号验证：');
 console.log('- 豆瓣线上日记页真实 DOM 结构（e2e 夹具为手工构造）');
 console.log('- 用户真实登录态下的豆瓣日记测试');
