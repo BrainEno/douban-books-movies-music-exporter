@@ -266,8 +266,12 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - `test_xlsx.mjs`：XLSX 真实解析测试（19 个测试，含 13 个 SheetJS 读取测试 + 6 个 ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
+- `test_e2e.mjs`：端到端验收测试（7 个场景 / 15 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列页面结构夹具
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
+- `CODE_REVIEW.md`：代码评审报告（6 个 P0 缺陷 + P0-7 根因分析 + P1/P2 清单与开发计划）
+- `STAGE0_VALIDATION.md`：端到端测试网的验证报告与运行日志
 
 ## 已实现功能
 
@@ -283,6 +287,21 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 - 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止
 - 构建流程：esbuild 打包源代码为单文件 Userscript，无 ESM import
 - CI：GitHub Actions 自动执行构建、语法检查和全部测试
+
+## 开发自测
+
+```bash
+npm ci
+npm run build   # src/ -> script.js
+npm test        # 纯逻辑 / 解析 / XLSX / YAML 测试套件
+npm run test:e2e # 端到端：jsdom 加载 script.js 产物，驱动列表抓取 → 详情补全 → 弹窗 → 下载
+```
+
+`test:e2e` 复现了 `CODE_REVIEW.md` 中记录的若干已知缺陷（单选格式导出报错、日记正文未导出等），
+在对应问题修复前预期为失败（当前 5 通过 / 10 失败），因此在 CI 中暂时设为非阻塞步骤；修复后应并入 `npm test`。
+注意：它运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
+也不等价于线上豆瓣页面验证；导入 Notion / Excel / Obsidian 的实际效果仍需人工确认。
+运行日志与结论见 `STAGE0_VALIDATION.md`。
 
 ## License
 

@@ -461,11 +461,22 @@ async function main() {
     console.log('所有模拟验收测试通过。\n');
   }
 
-  console.log('===== 未执行的测试（需要真实浏览器环境）=====');
-  console.log('- 真实豆瓣页面 DOM 解析验证');
-  console.log('- 真实 Notion CSV 导入验证');
-  console.log('- 真实 Excel 中文显示验证');
-  console.log('- 真实浏览器刷新后断点恢复验证');
+  console.log('===== 本套件（纯 mock）未覆盖的环节 =====');
+  console.log('说明：本文件用 mock 复刻了导出流程的逻辑模型，不加载 script.js，因此不能作为生产代码的验收依据。');
+  console.log('');
+  console.log('已由 test_e2e.mjs 在 jsdom 模拟环境中覆盖（加载 script.js 产物本体；');
+  console.log('注意：jsdom 不等于真实浏览器，夹具不等于线上豆瓣页面）：');
+  console.log('- 列表页/详情页 DOM 解析在生产调用链上的接线');
+  console.log('- GM_xmlhttpRequest 请求发起与失败处理（响应由夹具注入，非真实网络）');
+  console.log('- localStorage 断点进度写入与恢复对话框');
+  console.log('- 字段/格式选择模态框交互');
+  console.log('- CSV / Notion CSV / XLSX / Markdown / JSON 文件生成与下载触发');
+  console.log('');
+  console.log('仍需真实浏览器与线上豆瓣人工验证（无法在 Node 中完成）：');
+  console.log('- 豆瓣线上页面真实 DOM 结构与选择器有效性');
+  console.log('- 真实浏览器刷新/意外关闭后的断点恢复');
+  console.log('- 真实 Notion CSV 导入效果');
+  console.log('- 真实 Excel / Numbers / Google Sheets 中文显示与公式防护效果');
 }
 
 main().catch((err) => {
