@@ -289,7 +289,10 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `src/note-parser.mjs`：日记解析模块，供 script.js 和测试共同导入
 - `src/xlsx-builder.mjs`：XLSX 构建模块，支持 CRC32、通用列名、文本/数值字段区分
 - `src/export-pure.mjs`：独立纯逻辑模块（媒介真源、单元格序列化、存档合并、限速/风控判定等），从 script.js 提取
-- `src/state.mjs`：断点存档模块（`localStorage` 读写校验、full/lite/minimal 三级体积降级、写入节流），永不抛异常
+- `src/state.mjs`：断点存档模块（`localStorage` 读写校验、full/lite/minimal 三级体积降级、写入节流、`createSerializedTask` 串行化写入），永不抛异常
+- `src/fetch-scheduler.mjs`：抓取调度器（共享限速闸门 `createRateGate`、取消令牌 `createCancellationToken`、并发池 `runPool`、进度/ETA），只负责"什么时候发请求"，不认识豆瓣 DOM
+- `src/dialog.mjs`：可访问模态框（`role=dialog` + `aria-modal`、焦点圈定与归还、ESC/遮罩策略、`createCheckboxList` 全选/反选、`createSelectionMemory` 选择记忆）
+- `src/list-scope.mjs`：列表容器限定（只在识别到的列表容器内取 subject 链接，识别失败退回全页扫描）
 - `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
@@ -297,10 +300,13 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `test_xlsx.mjs`：XLSX 真实解析测试（23 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
-- `test_state.mjs`：断点存档单元测试（24 个测试，用可注入容量上限的 storage double 验证三级降级与"永不抛异常"契约）
+- `test_state.mjs`：断点存档单元测试（31 个测试，用可注入容量上限的 storage double 验证三级降级、"永不抛异常"契约与串行化写入）
 - `test_export_pure.mjs`：导出纯逻辑回归测试（30 个测试：媒介统一、单元格序列化、表头 schema、存档合并、错误分类、CSV 不变量）
 - `test_filename.mjs`：文件名与日记命名测试（15 个测试，含控制字符 / Windows 保留名 / 代理对安全截断）
-- `test_e2e.mjs`：端到端验收测试（9 个场景 / 20 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `test_scheduler.mjs`：抓取调度器测试（34 个测试：限速闸门的排队/抖动/reset、并发池的取消与熔断、进度 ETA、结果回填）
+- `test_dialog.mjs`：模态框测试（37 个测试：语义标注、焦点圈定与归还、ESC/遮罩/关闭原因、复选框工具条、选择记忆的四种失效路径）
+- `test_list_scope.mjs`：列表容器限定测试（17 个测试：污染页过滤、改版兜底、同类多容器合并、只读候选表）
+- `test_e2e.mjs`：端到端验收测试（13 个场景 / 25 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
 - `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列页面结构夹具
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
@@ -319,6 +325,9 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - CSV / TSV 公式注入防护（XLSX 按类型保存文本，不改写用户数据）
 - 导出进度断点恢复（存档写不下时自动 full → lite → minimal 三级降级，不中断导出）
 - 风控自动停止：遇到验证页 / 403 / 429 时限速退避，连续失败即熔断本轮并保留已完成进度
+- 详情页并发抓取（并发度 2）：并发只重叠"等待响应"的时间，请求**发起**仍受同一个限速闸门约束（≥2s 间隔 + 抖动），对豆瓣的请求频率不变，单条耗时约从 4s 降到 2s
+- 中途可停止：抓取过程中浮层提供「停止本轮抓取」按钮，停止后已抓条目留在存档里，可直接导出已完成部分或下次续抓
+- 字段/格式选择记忆：上次勾过的列与文件格式会记住（`localStorage` 偏好键，与断点存档分前缀），必需字段始终锁定
 - 合规请求节流：请求间隔限速、尊重 Retry-After 响应头、遇到验证和限流自动停止
 - 构建流程：esbuild 打包源代码为单文件 Userscript，无 ESM import
 - CI：GitHub Actions 自动执行构建、语法检查和全部测试
@@ -328,13 +337,16 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 ```bash
 npm ci
 npm run build    # src/ -> script.js（CI 会校验产物与源码一致，改了 src 忘 build 会红）
-npm run test:unit # 单元 + 集成测试（9 个套件，174 个测试）
+npm run test:unit # 单元 + 集成测试（12 个套件，269 个测试）
 npm test          # test:unit + test:e2e（端到端已是强制关卡，不再是非阻塞观测网）
 ```
 
 测试清单：`test_export` 17 · `test_simulation` 7 · `test_notes` 33 · `test_xlsx` 23 ·
-`test_integration` 12 · `test_yaml_frontmatter` 13 · `test_state` 24 · `test_export_pure` 30 ·
-`test_filename` 15 = 174；端到端 `test_e2e` 为 9 个场景 / 20 条断言。
+`test_integration` 12 · `test_yaml_frontmatter` 13 · `test_state` 31 · `test_export_pure` 30 ·
+`test_filename` 15 · `test_scheduler` 34 · `test_dialog` 37 · `test_list_scope` 17 = 269；
+端到端 `test_e2e` 为 13 个场景 / 25 条断言。
+
+可单独运行：`npm run test:state` · `test:scheduler` · `test:dialog` · `test:scope` · `test:e2e`。
 
 注意：`test:e2e` 运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
 也不等价于线上豆瓣页面验证；导入 Notion / Excel / Obsidian 的实际效果仍需人工确认。
