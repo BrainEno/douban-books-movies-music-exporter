@@ -25,6 +25,16 @@ import { resolveItemMediaType, withMediaTypeAliases } from './export-pure.mjs';
 
 export const STORAGE_PREFIX = 'douban_media_export_state';
 
+// 偏好类键必须与存档键**分前缀**（面板折叠状态、上次字段/格式选择…）。
+// 共用 STORAGE_PREFIX 的话，listStateKeys() 会把 "…state:panel-collapsed" 当成一份断点存档
+// 列出来（进而让"检测到未完成任务"的提示误报），e2e 的存档残留断言也会被污染。
+export const PREF_PREFIX = 'douban_media_export_pref';
+
+/** 偏好键名（唯一出口，避免各处自己拼字符串） */
+export function getPreferenceKey(name) {
+  return `${PREF_PREFIX}:${name}`;
+}
+
 /** 默认 checkpoint：每 20 条，或距上次写入超过 3 秒 */
 export const CHECKPOINT_ITEM_INTERVAL = 20;
 export const CHECKPOINT_TIME_INTERVAL_MS = 3000;
@@ -272,8 +282,15 @@ export function removeState(storage, key, { logger = null } = {}) {
  */
 export function listStateKeys(storage) {
   if (!storage || typeof storage.keys !== 'function') return [];
-  return storage.keys().filter((k) => String(k).startsWith(`${STORAGE_PREFIX}:`));
+  return storage
+    .keys()
+    .filter((k) => String(k).startsWith(`${STORAGE_PREFIX}:`))
+    // 双重保险：即使有历史版本把偏好写进了 state 前缀，也不把它当存档
+    .filter((k) => !PREF_BLACKLIST.includes(String(k).slice(STORAGE_PREFIX.length + 1)));
 }
+
+/** 旧版本曾写在 state 前缀下的偏好键（迁移期兼容，见 CODE_REVIEW.md 阶段 3 记录） */
+export const PREF_BLACKLIST = ['panel-collapsed', 'overlay-collapsed', 'field-prefs', 'format-prefs'];
 
 // ============================================================
 // checkpoint 节流
@@ -313,6 +330,75 @@ export function createCheckpointPolicy({
       lastWrittenCount = -1;
       writes = 0;
     },
+  };
+}
+
+/**
+ * 串行化包装（阶段 3 抓取并发引入的必需品）。
+ *
+ * 为什么需要：断点存档是 read-modify-write（merge 进 state → JSON.stringify → setItem）。
+ * 串行抓取时天然互斥，一旦允许并发补抓详情页，两条泳道就可能同时读到旧 state 再各自写回，
+ * 后写的把先写的**整档覆盖**掉（丢条目，而不是丢一列）。
+ *
+ * 语义（两条都是契约，test_state G.1/G.7 守着）：
+ *   1. 任意时刻最多一个任务在跑；期间新来的请求只保留"最后一个"（合并相邻重复写）。
+ *   2. **run() 的 Promise 一定要等到队列彻底清空才 resolve**，包括"我是被排队的那个"的情况。
+ *      这条不是吹毛求疵：抓取结束时先 await 最后一次 checkpoint、再 clearState()，
+ *      如果 run() 在"只是把参数挂上队"时就 resolve，那次写入会落在 clearState 之后，
+ *      已清空的存档被重新写回去 → 下次进页面误弹"恢复/重新开始"（e2e E2E.2/E2E.13 抓到过）。
+ * 永不 reject —— 存档失败由调用方决定怎么提示。
+ *
+ * @param {(arg:any)=>Promise<any>|any} task
+ * @returns {{run:(arg?:any)=>Promise<any>, pending:()=>boolean, stats:()=>object}}
+ */
+export function createSerializedTask(task) {
+  if (typeof task !== 'function') throw new TypeError('createSerializedTask 需要函数');
+  let running = false;
+  // 注意：不能用 "trailing === null" 当"没有待办"的哨兵 —— 无参调用 run() 是合法用法
+  // （test_state G.3/G.4 就是被这个坑绊住的：任务一次都没执行，lastError 永远是 null）。
+  let hasTrailing = false;
+  let trailingArg;
+  let started = 0;
+  let completed = 0;
+  let coalesced = 0;
+  let lastError = null;
+
+  const drain = async () => {
+    while (hasTrailing) {
+      const arg = trailingArg;
+      hasTrailing = false;
+      trailingArg = undefined;
+      try {
+        const r = task(arg);
+        if (r && typeof r.then === 'function') await r;
+        completed += 1;
+      } catch (error) {
+        lastError = String((error && error.message) || error);
+      }
+    }
+    running = false;
+  };
+
+  let chain = Promise.resolve();
+  return {
+    run(arg) {
+      started += 1;
+      if (running && hasTrailing) coalesced += 1; // 已有排队的中间态被合并掉
+      // 顺序很重要：必须先把参数挂上队，再启动 drain。
+      // drain() 的 while 判定在**同步进入时**就会执行一次，反过来写会导致第一次任务被跳过
+      // （test_state G.3/G.5 就是被这个顺序坑到的）。
+      trailingArg = arg;
+      hasTrailing = true;
+      if (!running) {
+        running = true;
+        chain = drain();
+      }
+      // 返回 chain：resolve 时本次参数要么已执行、要么已被更新的一份取代，
+      // 绝不会"返回了但队列里还留着一写"（见 G.7）。
+      return chain.then(() => undefined);
+    },
+    pending: () => hasTrailing || running,
+    stats: () => ({ started, completed, coalesced, lastError }),
   };
 }
 
