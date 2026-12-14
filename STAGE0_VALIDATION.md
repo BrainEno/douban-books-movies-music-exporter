@@ -130,6 +130,15 @@ test_integration 12 + test_yaml_frontmatter 13，与 README「测试说明」小
 唯一差异为毫秒级抖动（例如场景 6 首次抛错时刻 `+14ms` vs `+13ms`），
 不影响任何断言结论。**没有 flaky 断言**（不存在时绿时红）。
 
+### 5.1 GitHub Actions 侧确认
+
+- 运行：https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/49197760329
+  （提交 `8e804c5`，job `test`，52 s，结论 success）
+- 步骤逐项：构建产物一致性检查 ✅、运行完整测试套件 ✅、
+  端到端验收测试 (script.js + jsdom) ✅（`continue-on-error: true`，红灯被吞掉不阻塞门禁）。
+- 说明：本沙箱的出站白名单不含 Actions 日志下载域，因此**未取得 CI 端的 e2e 逐条输出**；
+  上表的逐条结果来自本地两轮独立运行（附录 A 为原始日志）。CI 只用于确认"步骤确实被执行且未阻塞"。
+
 ## 6. 已知限制（务必连同红灯一起读）
 
 1. **jsdom ≠ 真实浏览器**：CSS 选择器命中依赖 jsdom 的 `querySelectorAll` 实现，
@@ -142,7 +151,7 @@ test_integration 12 + test_yaml_frontmatter 13，与 README「测试说明」小
 4. **Blob 内容通过读取 `XLSX.utils.book_append_sheet` 入参复核**，
    因为 jsdom 未实现 `Blob.text()`；文件**字节层面**的下载内容仍需在真实浏览器里人工确认。
 5. 导出会写入系统临时目录（`/tmp/douban-e2e-*`，`node test_e2e.mjs` 结束后自动清理），
-   不污染仓库；这也是产物不被提交的原因。
+   不污染仓库（运行后 `/tmp/douban-e2e-*` 已清空，实测确认）；这也是产物不被提交的原因。
 6. CI 中 `npm run test:e2e` 仍为 `continue-on-error: true`（非阻塞门禁），
    阶段 1 修复后应删除该开关并把 `test:e2e` 并入 `npm test`。
 
