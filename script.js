@@ -1375,6 +1375,10 @@ var doubanExporter = (() => {
 
   // src/state.mjs
   var STORAGE_PREFIX = "douban_media_export_state";
+  var PREF_PREFIX = "douban_media_export_pref";
+  function getPreferenceKey(name) {
+    return `${PREF_PREFIX}:${name}`;
+  }
   var CHECKPOINT_ITEM_INTERVAL = 20;
   var CHECKPOINT_TIME_INTERVAL_MS = 3e3;
   var PERSIST_LEVELS = ["full", "lite", "minimal"];
@@ -1571,6 +1575,830 @@ var doubanExporter = (() => {
       }
     };
   }
+  function createSerializedTask(task) {
+    if (typeof task !== "function") throw new TypeError("createSerializedTask \u9700\u8981\u51FD\u6570");
+    let running = false;
+    let hasTrailing = false;
+    let trailingArg;
+    let started = 0;
+    let completed = 0;
+    let coalesced = 0;
+    let lastError = null;
+    const drain = async () => {
+      while (hasTrailing) {
+        const arg = trailingArg;
+        hasTrailing = false;
+        trailingArg = void 0;
+        try {
+          const r = task(arg);
+          if (r && typeof r.then === "function") await r;
+          completed += 1;
+        } catch (error) {
+          lastError = String(error && error.message || error);
+        }
+      }
+      running = false;
+    };
+    let chain = Promise.resolve();
+    return {
+      run(arg) {
+        started += 1;
+        if (running && hasTrailing) coalesced += 1;
+        trailingArg = arg;
+        hasTrailing = true;
+        if (!running) {
+          running = true;
+          chain = drain();
+        }
+        return chain.then(() => void 0);
+      },
+      pending: () => hasTrailing || running,
+      stats: () => ({ started, completed, coalesced, lastError })
+    };
+  }
+
+  // src/list-scope.mjs
+  var LIST_CONTAINER_SELECTORS = Object.freeze([
+    "ul.item-list",
+    ".grid-view",
+    "#doulist-Items",
+    ".doulist-items",
+    ".doulist-item",
+    "#content .article",
+    "#content .item",
+    "div.items"
+  ]);
+  var SUBJECT_ANCHOR_SELECTOR = 'a[href*="/subject/"]';
+  function uniqueElements(list) {
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const el of list) {
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      out.push(el);
+    }
+    return out;
+  }
+  function isPageLevel(el, doc) {
+    if (!el) return true;
+    if (el === doc || el === doc.body || el === doc.documentElement) return true;
+    if (el === doc.getElementById("aside") || el === doc.getElementById("footer")) return true;
+    return false;
+  }
+  function pickListScope(root, options = {}) {
+    const { selectors = LIST_CONTAINER_SELECTORS, anchorSelector = SUBJECT_ANCHOR_SELECTOR } = options;
+    if (!root || typeof root.querySelectorAll !== "function") {
+      return { anchors: [], container: null, containers: [], selector: null, scannedTotal: 0, droppedOutside: 0, scoped: false };
+    }
+    const doc = root.ownerDocument || root;
+    const all = uniqueElements(Array.from(root.querySelectorAll(anchorSelector)));
+    const allSet = new Set(all);
+    let best = null;
+    for (const selector of selectors) {
+      const nodes = uniqueElements(Array.from(root.querySelectorAll(selector))).filter((el) => !isPageLevel(el, doc));
+      if (!nodes.length) continue;
+      const anchorsIn = [];
+      for (const node of nodes) {
+        for (const a of node.querySelectorAll(anchorSelector)) {
+          if (allSet.has(a)) anchorsIn.push(a);
+        }
+      }
+      const uniq = uniqueElements(anchorsIn);
+      if (!uniq.length) continue;
+      if (!best || uniq.length > best.count) {
+        best = { selector, containers: nodes, anchors: uniq, count: uniq.length };
+      }
+    }
+    if (!best) {
+      return {
+        anchors: all,
+        container: null,
+        containers: [],
+        selector: null,
+        scannedTotal: all.length,
+        droppedOutside: 0,
+        scoped: false
+      };
+    }
+    const order = /* @__PURE__ */ new Map();
+    all.forEach((el, i) => order.set(el, i));
+    const ordered = best.anchors.slice().sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    return {
+      anchors: ordered,
+      container: best.containers[0] || null,
+      containers: best.containers,
+      selector: best.selector,
+      scannedTotal: all.length,
+      droppedOutside: all.length - ordered.length,
+      scoped: true
+    };
+  }
+  function describeListScope(scope) {
+    if (!scope || !scope.scoped) {
+      return "\u672A\u8BC6\u522B\u5230\u5217\u8868\u5BB9\u5668\uFF0C\u5DF2\u6309\u5168\u9875\u63D0\u53D6\uFF08\u53EF\u80FD\u5305\u542B\u4FA7\u680F\u63A8\u8350\uFF09";
+    }
+    const base = `\u5217\u8868\u5BB9\u5668\uFF1A${scope.selector}\uFF0C\u6761\u76EE\u94FE\u63A5 ${scope.anchors.length} \u4E2A`;
+    return scope.droppedOutside > 0 ? `${base}\uFF0C\u5FFD\u7565\u5BB9\u5668\u5916 ${scope.droppedOutside} \u4E2A` : base;
+  }
+
+  // src/fetch-scheduler.mjs
+  var SCHEDULER_DEFAULTS = Object.freeze({
+    // 同时处于「已发出、未返回」状态的请求数上限。
+    // 2 是刻意保守的值：1 等于退回旧行为，>3 对豆瓣这种站点收益递减而风控风险上升。
+    concurrency: 2,
+    // 两次「请求发起」之间的最小间隔（毫秒），对应旧实现的 RATE_LIMIT_MS。
+    minStartIntervalMs: 2e3,
+    // 抖动比例：实际间隔 = min × (1 + ratio × random())，**只加不减**。
+    // 固定间隔是最容易被风控识别的特征，加正向抖动打散节奏又不会突破限速下限。
+    jitterRatio: 0.25
+  });
+  var ITEM_STATUS = Object.freeze({
+    COMPLETED: "completed",
+    // worker 正常返回
+    FAILED: "failed",
+    // worker 抛错（含被判定为可重试后仍失败）
+    SKIPPED: "skipped",
+    // 按 shouldSkip 判定无需处理（例如已 completed）
+    NOT_STARTED: "notStarted"
+    // 取消 / 熔断导致从未派发
+  });
+  var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  function createCancellationToken() {
+    let cancelled = false;
+    let reason = "";
+    const listeners = [];
+    return {
+      get cancelled() {
+        return cancelled;
+      },
+      get reason() {
+        return reason;
+      },
+      /** 幂等：重复取消保留第一次的原因，便于日志里追溯用户到底点了几次 */
+      cancel(why = "cancelled") {
+        if (cancelled) return false;
+        cancelled = true;
+        reason = String(why);
+        for (const fn of listeners) {
+          try {
+            fn(reason);
+          } catch (_) {
+          }
+        }
+        return true;
+      },
+      onCancel(fn) {
+        if (typeof fn === "function") listeners.push(fn);
+        if (cancelled) {
+          try {
+            fn(reason);
+          } catch (_) {
+          }
+        }
+        return () => {
+          const i = listeners.indexOf(fn);
+          if (i >= 0) listeners.splice(i, 1);
+        };
+      },
+      throwIfCancelled() {
+        if (cancelled) {
+          const err = new Error(`cancelled:${reason}`);
+          err.cancelled = true;
+          throw err;
+        }
+      }
+    };
+  }
+  function createRateGate(options = {}) {
+    const opts = { ...SCHEDULER_DEFAULTS, ...options };
+    const random = typeof opts.random === "function" ? opts.random : Math.random;
+    const now = typeof opts.now === "function" ? opts.now : (() => Date.now());
+    const sleep = typeof opts.sleep === "function" ? opts.sleep : defaultSleep;
+    const minInterval = Math.max(0, Number(opts.minStartIntervalMs) || 0);
+    const jitterRatio = Math.min(Math.max(0, Number(opts.jitterRatio) || 0), 1);
+    let lastScheduledAt = null;
+    let scheduledCount = 0;
+    let totalWaitedMs = 0;
+    const schedule = () => {
+      const current = now();
+      const jitter = jitterRatio > 0 ? Math.round(minInterval * jitterRatio * random()) : 0;
+      const scheduledAt = lastScheduledAt === null ? current : Math.max(current, lastScheduledAt + minInterval + jitter);
+      lastScheduledAt = scheduledAt;
+      scheduledCount += 1;
+      const waitMs = Math.max(0, scheduledAt - current);
+      totalWaitedMs += waitMs;
+      return { scheduledAt, waitMs, index: scheduledCount };
+    };
+    const acquire = async () => {
+      const info = schedule();
+      if (info.waitMs > 0) await sleep(info.waitMs);
+      return info;
+    };
+    return {
+      schedule,
+      acquire,
+      nextAllowedAt: () => lastScheduledAt,
+      stats: () => ({ scheduledCount, totalWaitedMs, nextAllowedAt: lastScheduledAt }),
+      /** 熔断/取消后把排队时刻清零：下一轮不该被上一轮的积压影响 */
+      reset: () => {
+        lastScheduledAt = null;
+        scheduledCount = 0;
+        totalWaitedMs = 0;
+      }
+    };
+  }
+  function createProgress(total) {
+    const totalItems = Math.max(0, Number(total) || 0);
+    let done = 0;
+    let succeeded = 0;
+    let failed = 0;
+    const startedAt = Date.now();
+    return {
+      get total() {
+        return totalItems;
+      },
+      get done() {
+        return done;
+      },
+      get succeeded() {
+        return succeeded;
+      },
+      get failed() {
+        return failed;
+      },
+      tick(outcome) {
+        done += 1;
+        if (outcome === ITEM_STATUS.COMPLETED || outcome === ITEM_STATUS.SKIPPED) succeeded += 1;
+        else if (outcome === ITEM_STATUS.FAILED) failed += 1;
+        return done;
+      },
+      percent() {
+        if (totalItems === 0) return 0;
+        return Math.min(100, Math.round(done / totalItems * 100));
+      },
+      /** 简单线性 ETA：用已完成条目的平均耗时外推剩余条目 */
+      etaMs() {
+        if (done === 0 || done >= totalItems) return 0;
+        const avg = (Date.now() - startedAt) / done;
+        return Math.round(avg * (totalItems - done));
+      },
+      snapshot() {
+        return {
+          total: totalItems,
+          done,
+          succeeded,
+          failed,
+          percent: this.percent(),
+          etaMs: this.etaMs()
+        };
+      }
+    };
+  }
+  async function runPool(config = {}) {
+    const {
+      items = [],
+      worker,
+      concurrency = SCHEDULER_DEFAULTS.concurrency,
+      rateGate = null,
+      token = null,
+      isBlocked = null,
+      shouldSkip = null,
+      onItemSettled = null,
+      onDispatch = null,
+      blockedReason = "blocked",
+      sleep = defaultSleep
+    } = config;
+    if (typeof worker !== "function") {
+      throw new TypeError("runPool \u9700\u8981 worker \u51FD\u6570");
+    }
+    const lanes = Math.max(1, Math.min(Number(concurrency) || 1, items.length || 1));
+    const results = new Array(items.length);
+    let cursor = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const startedAt = Date.now();
+    const counters = { completed: 0, failed: 0, skipped: 0, notStarted: 0 };
+    const resolveBlockedReason = () => typeof blockedReason === "function" ? String(blockedReason()) : String(blockedReason);
+    const stopReason = () => {
+      if (token && token.cancelled) return `cancelled:${token.reason}`;
+      if (typeof isBlocked === "function" && isBlocked()) return resolveBlockedReason();
+      return null;
+    };
+    const settle = (index, result) => {
+      results[index] = result;
+      counters[result.status] = (counters[result.status] || 0) + 1;
+      if (typeof onItemSettled === "function") {
+        try {
+          onItemSettled(result, index);
+        } catch (_) {
+        }
+      }
+    };
+    const laneLoop = async (laneId) => {
+      while (true) {
+        const reason = stopReason();
+        if (reason) {
+          break;
+        }
+        const index = cursor++;
+        if (index >= items.length) break;
+        const item = items[index];
+        if (typeof shouldSkip === "function" && shouldSkip(item, index)) {
+          settle(index, { index, item, status: ITEM_STATUS.SKIPPED, value: item, reason: "already-done" });
+          continue;
+        }
+        let gateInfo = null;
+        if (rateGate) {
+          gateInfo = await rateGate.acquire();
+          const reason2 = stopReason();
+          if (reason2) {
+            settle(index, {
+              index,
+              item,
+              status: ITEM_STATUS.NOT_STARTED,
+              value: item,
+              reason: reason2,
+              dispatchedAt: gateInfo.scheduledAt
+            });
+            break;
+          }
+        }
+        if (typeof onDispatch === "function") {
+          try {
+            onDispatch({ item, index, laneId, scheduledAt: gateInfo ? gateInfo.scheduledAt : null, waitedMs: gateInfo ? gateInfo.waitMs : 0 });
+          } catch (_) {
+          }
+        }
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const dispatchedAt = gateInfo ? gateInfo.scheduledAt : null;
+        try {
+          const value = await worker(item, index);
+          settle(index, { index, item, status: ITEM_STATUS.COMPLETED, value, dispatchedAt });
+        } catch (error) {
+          settle(index, {
+            index,
+            item,
+            status: ITEM_STATUS.FAILED,
+            value: item,
+            dispatchedAt,
+            error: String(error && error.message || error || "unknown error")
+          });
+        } finally {
+          inFlight -= 1;
+        }
+      }
+    };
+    const laneCount = Math.max(1, lanes);
+    await Promise.all(
+      Array.from({ length: laneCount }, (_, i) => laneLoop(i)).map(
+        (p) => (
+          // 泳道本身若因编程错误抛出，也要保证 runPool 不 reject（契约 S.4）
+          p.catch(() => void 0)
+        )
+      )
+    );
+    for (let i = 0; i < items.length; i++) {
+      if (!results[i]) {
+        results[i] = {
+          index: i,
+          item: items[i],
+          status: ITEM_STATUS.NOT_STARTED,
+          value: items[i],
+          reason: stopReason() || "not-dispatched"
+        };
+        counters.notStarted += 1;
+      }
+    }
+    return {
+      results,
+      stats: {
+        total: items.length,
+        laneCount,
+        maxInFlight,
+        ...counters,
+        elapsedMs: Date.now() - startedAt,
+        stoppedReason: stopReason()
+      }
+    };
+  }
+  function poolResultsToItems(results, overrides = {}) {
+    const { notStartedError, failedTransformer } = overrides;
+    return results.map((r) => {
+      if (r.status === ITEM_STATUS.COMPLETED) return r.value;
+      if (r.status === ITEM_STATUS.SKIPPED) return r.item;
+      if (r.status === ITEM_STATUS.FAILED) {
+        const base = { ...r.item, fetchStatus: "failed", fetchError: r.error };
+        return typeof failedTransformer === "function" ? failedTransformer(base, r) : base;
+      }
+      return {
+        ...r.item,
+        fetchStatus: "pending",
+        fetchError: typeof notStartedError === "function" ? notStartedError(r) : notStartedError || r.reason || "\u672A\u6293\u53D6"
+      };
+    });
+  }
+
+  // src/dialog.mjs
+  var DIALOG_Z_INDEX = 2147483647;
+  var CLOSE_REASON = Object.freeze({
+    ESCAPE: "escape",
+    BACKDROP: "backdrop",
+    ACTION: "action",
+    API: "api"
+  });
+  var OVERLAY_STYLE = [
+    "position:fixed",
+    "top:0",
+    "left:0",
+    "width:100vw",
+    "height:100vh",
+    "background:rgba(0,0,0,0.6)",
+    "display:flex",
+    "align-items:center",
+    "justify-content:center",
+    `z-index:${DIALOG_Z_INDEX}`
+  ].join(";");
+  var PANEL_STYLE = [
+    "background:#fff",
+    "border-radius:8px",
+    "padding:20px",
+    "max-width:600px",
+    "width:calc(100vw - 40px)",
+    "max-height:82vh",
+    "overflow:auto",
+    "box-shadow:0 4px 20px rgba(0,0,0,0.3)",
+    "font-family:sans-serif",
+    "box-sizing:border-box",
+    "color:#333",
+    "font-size:13px",
+    "line-height:1.6"
+  ].join(";");
+  var BUTTON_STYLE = {
+    primary: "padding:8px 16px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;",
+    secondary: "padding:8px 16px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;color:#333;cursor:pointer;",
+    ghost: "padding:4px 10px;font-size:12px;border:1px solid #d9d9d9;border-radius:4px;background:#f7f7f7;color:#555;cursor:pointer;"
+  };
+  var uidCounter = 0;
+  function nextUid(prefix) {
+    uidCounter += 1;
+    return `${prefix || "dbx"}-${uidCounter}`;
+  }
+  function getFocusableElements(root) {
+    const selector = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+    const list = [];
+    const nodes = typeof root.querySelectorAll === "function" ? root.querySelectorAll(selector) : [];
+    for (const el of nodes) {
+      if (el.hasAttribute && el.hasAttribute("data-dbx-skip-focus")) continue;
+      if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+      list.push(el);
+    }
+    return list;
+  }
+  function openDialog(doc, config = {}) {
+    const {
+      title = "",
+      description = "",
+      contentNodes = [],
+      actions = [],
+      backdrop = "close",
+      escapable = true,
+      onClose = null,
+      initialFocusFirst = true,
+      mountPoint = null
+    } = config;
+    const uid = nextUid("dbx-dialog");
+    const titleId = `${uid}-title`;
+    const descId = `${uid}-desc`;
+    const overlay = doc.createElement("div");
+    overlay.setAttribute("data-dbx-dialog-backdrop", "1");
+    overlay.style.cssText = OVERLAY_STYLE;
+    const panel = doc.createElement("div");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", titleId);
+    if (description) panel.setAttribute("aria-describedby", descId);
+    panel.setAttribute("tabindex", "-1");
+    panel.setAttribute("data-dbx-dialog", "1");
+    panel.style.cssText = PANEL_STYLE;
+    const titleEl = doc.createElement("h3");
+    titleEl.id = titleId;
+    titleEl.textContent = title;
+    titleEl.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
+    panel.appendChild(titleEl);
+    let descEl = null;
+    if (description) {
+      descEl = doc.createElement("p");
+      descEl.id = descId;
+      descEl.textContent = description;
+      descEl.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;white-space:pre-line;";
+      panel.appendChild(descEl);
+    }
+    const body = doc.createElement("div");
+    body.setAttribute("data-dbx-dialog-body", "1");
+    for (const node of contentNodes) {
+      if (node && typeof node === "object" && node.nodeType) body.appendChild(node);
+    }
+    panel.appendChild(body);
+    const footer = doc.createElement("div");
+    footer.setAttribute("data-dbx-dialog-actions", "1");
+    footer.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
+    const buttons = [];
+    for (const action of actions) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.textContent = action.label;
+      btn.style.cssText = BUTTON_STYLE[action.kind || "secondary"] || BUTTON_STYLE.secondary;
+      if (action.value !== void 0) btn.setAttribute("data-dbx-action", String(action.value));
+      if (action.title) btn.title = action.title;
+      if ((action.kind || "secondary") === "primary") btn.setAttribute("data-dbx-primary", "1");
+      btn.addEventListener("click", () => {
+        close(CLOSE_REASON.ACTION, action);
+      });
+      footer.appendChild(btn);
+      buttons.push(btn);
+    }
+    panel.appendChild(footer);
+    overlay.appendChild(panel);
+    (mountPoint || doc.body).appendChild(overlay);
+    const opener = doc.activeElement;
+    let isClosed = false;
+    let onKeyDown = null;
+    let onOverlayClick = null;
+    const focusables = () => getFocusableElements(panel);
+    function trapFocus(event) {
+      if (event.key !== "Tab") return;
+      const items2 = focusables();
+      if (items2.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const activeEl = doc.activeElement;
+      const first = items2[0];
+      const last = items2[items2.length - 1];
+      if (event.shiftKey) {
+        if (activeEl === panel || activeEl === first || !panel.contains(activeEl)) {
+          event.preventDefault();
+          last.focus();
+        }
+        return;
+      }
+      if (!panel.contains(activeEl)) {
+        event.preventDefault();
+        first.focus();
+        return;
+      }
+      if (activeEl === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    function close(reason = CLOSE_REASON.API, action) {
+      if (isClosed) return;
+      isClosed = true;
+      if (onKeyDown) panel.removeEventListener("keydown", onKeyDown);
+      if (onOverlayClick) overlay.removeEventListener("click", onOverlayClick);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      try {
+        if (opener && typeof opener.focus === "function" && doc.contains(opener)) opener.focus();
+        else if (doc.body) doc.body.focus();
+      } catch (_) {
+      }
+      if (typeof onClose === "function") {
+        try {
+          onClose(reason, action);
+        } catch (_) {
+        }
+      }
+    }
+    onKeyDown = (event) => {
+      if (event.key === "Escape" && escapable) {
+        event.preventDefault();
+        close(CLOSE_REASON.ESCAPE);
+        return;
+      }
+      trapFocus(event);
+    };
+    panel.addEventListener("keydown", onKeyDown);
+    if (backdrop === "close") {
+      onOverlayClick = (event) => {
+        if (event.target === overlay) close(CLOSE_REASON.BACKDROP);
+      };
+      overlay.addEventListener("click", onOverlayClick);
+    }
+    const items = focusables();
+    if (initialFocusFirst && items.length > 0) items[0].focus();
+    else if (typeof panel.focus === "function") panel.focus();
+    return {
+      overlay,
+      panel,
+      titleId,
+      body,
+      footer,
+      titleEl,
+      descEl,
+      buttons,
+      focusables,
+      close,
+      closed: () => isClosed,
+      /** 抓取进行中：禁用按钮并在 aria-busy 上标注，避免重复提交 */
+      setBusy: (busy) => {
+        panel.setAttribute("aria-busy", busy ? "true" : "false");
+        for (const btn of buttons) {
+          if (busy) {
+            btn.setAttribute("data-dbx-was-disabled", btn.disabled ? "1" : "0");
+            btn.disabled = true;
+          } else if (btn.getAttribute("data-dbx-was-disabled") !== "1") {
+            btn.disabled = false;
+          }
+        }
+      }
+    };
+  }
+  function createCheckboxList(doc, config = {}) {
+    const { options = [], checked = null, showToolbar = true, idPrefix = nextUid("dbx-cbl"), maxVisiblePx = 40 * 16 } = config;
+    const checkedSet = checked === null || checked === void 0 ? null : new Set(checked);
+    const container = doc.createElement("div");
+    container.id = idPrefix;
+    container.setAttribute("data-dbx-checkbox-list", "1");
+    const list = doc.createElement("div");
+    list.style.cssText = `display:flex;flex-direction:column;gap:6px;max-height:${maxVisiblePx}px;overflow:auto;`;
+    const inputs = [];
+    const labels = /* @__PURE__ */ new Map();
+    for (const opt of options) {
+      const row = doc.createElement("label");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;";
+      const cb = doc.createElement("input");
+      cb.type = "checkbox";
+      cb.value = opt.key;
+      cb.dataset.fieldKey = opt.key;
+      cb.checked = checkedSet ? checkedSet.has(opt.key) || !!opt.required : true;
+      cb.style.cssText = "margin:0;";
+      if (opt.required) {
+        cb.disabled = true;
+        cb.checked = true;
+        cb.title = "\u5FC5\u9700\u5B57\u6BB5\uFF0C\u4E0D\u53EF\u53D6\u6D88";
+        cb.setAttribute("data-dbx-required", "1");
+      }
+      const span = doc.createElement("span");
+      span.textContent = opt.required ? `${opt.label} (\u5FC5\u9700)` : opt.label;
+      span.title = opt.key;
+      if (opt.required) span.style.cssText = "color:#d97706;font-weight:600;";
+      row.appendChild(cb);
+      row.appendChild(span);
+      list.appendChild(row);
+      inputs.push(cb);
+      labels.set(opt.key, row);
+    }
+    container.appendChild(list);
+    const isRequired = (input) => input.getAttribute("data-dbx-required") === "1";
+    const selectedValues = () => inputs.filter((i) => i.checked).map((i) => i.value);
+    if (showToolbar) {
+      const toolbar = doc.createElement("div");
+      toolbar.setAttribute("data-dbx-toolbar", "1");
+      toolbar.style.cssText = "display:flex;gap:8px;align-items:center;margin-bottom:8px;font-size:12px;color:#666;";
+      const counter = doc.createElement("span");
+      counter.setAttribute("data-dbx-count", "1");
+      const mkBtn = (label, onClick, value) => {
+        const b = doc.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.style.cssText = BUTTON_STYLE.ghost;
+        if (value !== void 0) b.setAttribute("data-dbx-action", value);
+        b.addEventListener("click", () => {
+          onClick();
+          updateCounter();
+        });
+        toolbar.appendChild(b);
+        return b;
+      };
+      mkBtn("\u5168\u9009", () => setAll(true), "select-all");
+      mkBtn("\u5168\u4E0D\u9009", () => setAll(false), "select-none");
+      mkBtn("\u53CD\u9009", () => invert(), "invert");
+      const updateCounter = () => {
+        const c = count();
+        counter.textContent = `\u5DF2\u9009 ${c.selected}/${c.total}\uFF08\u542B\u5FC5\u9700 ${c.required} \u9879\uFF09`;
+      };
+      for (const input of inputs) input.addEventListener("change", updateCounter);
+      updateCounter();
+      toolbar.appendChild(counter);
+      container.insertBefore(toolbar, list);
+    }
+    function setAll(value) {
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = !!value;
+      }
+    }
+    function invert() {
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = !input.checked;
+      }
+    }
+    function apply(values) {
+      const set = new Set(values);
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = set.has(input.value);
+      }
+    }
+    function count() {
+      let required = 0;
+      for (const input of inputs) if (isRequired(input)) required += 1;
+      const selected = selectedValues().length;
+      return { selected, total: inputs.length, required };
+    }
+    return { container, inputs, labels, list, selectedValues, isChecked: (k) => inputs.some((i) => i.value === k && i.checked), setAll, invert, apply, count };
+  }
+  function createSelectionMemory(storage, config = {}) {
+    const { key, schemaVersion = 1, requiredIds = [], onNotice = null } = config;
+    const notice = (message) => {
+      if (typeof onNotice === "function") {
+        try {
+          onNotice(message);
+        } catch (_) {
+        }
+      }
+    };
+    const readRaw = () => {
+      let raw;
+      try {
+        if (!storage || typeof storage.getItem !== "function") return { ok: false, reason: "no-storage" };
+        raw = storage.getItem(key);
+      } catch (error) {
+        return { ok: false, reason: "read-error", error: String(error && error.message || error) };
+      }
+      if (!raw) return { ok: false, reason: "empty" };
+      try {
+        return { ok: true, value: JSON.parse(raw) };
+      } catch (error) {
+        return { ok: false, reason: "malformed", error: String(error && error.message || error) };
+      }
+    };
+    return {
+      key,
+      /**
+       * @param {string[]} availableIds 当前 schema 的全部字段 id
+       * @returns {{ok:boolean, values:Set<string>|null, dropped:string[], reason?:string}}
+       */
+      load(availableIds = []) {
+        const available = new Set(availableIds);
+        const read = readRaw();
+        if (!read.ok) return { ok: false, values: null, dropped: [], reason: read.reason, error: read.error };
+        const data = read.value;
+        if (!data || typeof data !== "object" || !Array.isArray(data.values)) {
+          return { ok: false, values: null, dropped: [], reason: "malformed" };
+        }
+        if (data.schemaVersion !== schemaVersion) {
+          notice("\u5B57\u6BB5\u5B9A\u4E49\u5DF2\u66F4\u65B0\uFF0C\u672C\u6B21\u6062\u590D\u9ED8\u8BA4\u9009\u62E9");
+          return { ok: false, values: null, dropped: [], reason: "schema-version" };
+        }
+        const dropped = [];
+        const kept = [];
+        for (const id of data.values) {
+          if (available.has(id)) kept.push(id);
+          else dropped.push(id);
+        }
+        const set = new Set(kept);
+        for (const id of requiredIds) {
+          if (available.has(id)) set.add(id);
+        }
+        if (dropped.length) notice(`\u5DF2\u5FFD\u7565 ${dropped.length} \u4E2A\u4E0D\u518D\u5B58\u5728\u7684\u5B57\u6BB5\u9009\u62E9`);
+        if (set.size === 0) return { ok: false, values: null, dropped, reason: "empty-after-filter" };
+        return { ok: true, values: set, dropped, reason: null };
+      },
+      save(values) {
+        const list = Array.from(values || []);
+        const payload = JSON.stringify({ schemaVersion, savedAt: (/* @__PURE__ */ new Date()).toISOString(), values: list });
+        try {
+          if (!storage || typeof storage.setItem !== "function") return { ok: false, reason: "no-storage" };
+          storage.setItem(key, payload);
+          return { ok: true, bytes: payload.length };
+        } catch (error) {
+          notice("\u504F\u597D\u672A\u80FD\u4FDD\u5B58\uFF08\u5B58\u6863\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u4E0B\u6B21\u5BFC\u51FA\u4F1A\u56DE\u5230\u9ED8\u8BA4\u52FE\u9009");
+          return { ok: false, reason: "write-error", error: String(error && error.message || error) };
+        }
+      },
+      clear() {
+        try {
+          if (storage && typeof storage.removeItem === "function") storage.removeItem(key);
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, reason: "remove-error", error: String(error && error.message || error) };
+        }
+      }
+    };
+  }
 
   // src/.temp_entry.js
   (function() {
@@ -1579,11 +2407,19 @@ var doubanExporter = (() => {
     const EXPORT_FLAG_LEGACY_PARAM = "douban_media_export";
     const RATE_LIMIT_MS = 2e3;
     const RETRY_TIMES = 2;
+    const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
+    const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
+    const FIELD_PREF_VERSION = 1;
+    const FIELD_PREF_KEY = getPreferenceKey("fields");
+    const FORMAT_PREF_KEY = getPreferenceKey("formats");
     const REQUEST_TIMEOUT_MS = 2e4;
     const DOWNLOAD_URL_KEEP_MS = 5 * 60 * 1e3;
     let lastRequestAt = 0;
-    const PANEL_COLLAPSED_KEY = `${STORAGE_PREFIX}:panel-collapsed`;
-    const OVERLAY_COLLAPSED_KEY = `${STORAGE_PREFIX}:overlay-collapsed`;
+    let runToken = null;
+    let currentRateGate = null;
+    let fetchProgress = null;
+    const PANEL_COLLAPSED_KEY = getPreferenceKey("panel-collapsed");
+    const OVERLAY_COLLAPSED_KEY = getPreferenceKey("overlay-collapsed");
     const DEFAULT_OPTION = "\u4E0D\u533A\u5206";
     const MEDIA = {
       book: {
@@ -1943,6 +2779,39 @@ ${storageNotice}` : message;
       const el = qs("#douban-media-export-actions", overlay);
       if (el) el.innerHTML = html;
     }
+    function setOverlayActionNodes(nodes) {
+      const overlay = ensureOverlay();
+      const el = qs("#douban-media-export-actions", overlay);
+      if (!el) return null;
+      el.textContent = "";
+      for (const node of nodes || []) {
+        if (node && node.nodeType) el.appendChild(node);
+      }
+      return el;
+    }
+    function renderCancelButton() {
+      if (!runToken) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "\u505C\u6B62\u672C\u8F6E\u6293\u53D6";
+      btn.setAttribute("data-dbx-action", "cancel-run");
+      btn.style.cssText = "padding:6px 12px;font-size:12px;border:1px solid #d9534f;border-radius:4px;background:#fff;color:#d9534f;cursor:pointer;";
+      btn.addEventListener("click", () => {
+        if (!runToken) return;
+        runToken.cancel("\u7528\u6237\u70B9\u51FB\u505C\u6B62");
+        btn.disabled = true;
+        btn.textContent = "\u6B63\u5728\u505C\u6B62\u2026";
+      });
+      const hint = document.createElement("span");
+      hint.textContent = `\u5DF2\u5B8C\u6210\u7684\u6761\u76EE\u4F1A\u4FDD\u7559\u5728\u5B58\u6863\u91CC\uFF0C\u4E0B\u6B21\u53EF\u7EED\u6293\u3002`;
+      hint.style.cssText = "display:block;margin-top:6px;font-size:11px;color:#888;";
+      setOverlayActionNodes([btn, hint]);
+    }
+    function clearRunControls() {
+      runToken = null;
+      currentRateGate = null;
+      fetchProgress = null;
+    }
     const REDOWNLOAD_COLORS = {
       spreadsheet: "#42bd56",
       notion: "#111",
@@ -2235,10 +3104,16 @@ ${storageNotice}` : message;
       if (mode === "doulist") return "\u8C46\u5217";
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    let lastListScope = null;
+    function getListScopeNotice() {
+      return lastListScope ? describeListScope(lastListScope) : "";
+    }
     function parseCurrentPageItems(selectedMedia, mode) {
       const items = [];
       const seen = /* @__PURE__ */ new Set();
-      const anchors = qsa('a[href*="/subject/"]');
+      const scope = pickListScope(document);
+      lastListScope = scope;
+      const anchors = scope.anchors;
       anchors.forEach((anchor) => {
         const href = anchor.getAttribute("href");
         if (!href || !/subject\/\d+/.test(href)) return;
@@ -2389,7 +3264,11 @@ ${storageNotice}` : message;
     }
     async function fetchWithRetry(url, attempt = 0) {
       try {
-        await waitRateLimit();
+        if (currentRateGate) {
+          await currentRateGate.acquire();
+        } else {
+          await waitRateLimit();
+        }
         return await httpGetText(url);
       } catch (error) {
         if (attempt >= RETRY_TIMES || !isRetryableError(error)) {
@@ -2947,74 +3826,98 @@ ${storageNotice}` : message;
       };
     }
     let blockedSignal = null;
-    async function enrichItemsSequentially(items, onCheckpoint) {
-      const enriched = [];
+    async function enrichItemsWithScheduler(items, onCheckpoint) {
+      const gate = currentRateGate || createRateGate({
+        minStartIntervalMs: RATE_LIMIT_MS,
+        jitterRatio: DETAIL_JITTER_RATIO
+      });
+      const token = runToken || createCancellationToken();
+      const progress = createProgress(items.length);
+      fetchProgress = progress;
+      const settled = [];
       const checkpoint = createCheckpointPolicy({
         itemInterval: CHECKPOINT_ITEM_INTERVAL,
         timeIntervalMs: CHECKPOINT_TIME_INTERVAL_MS
       });
+      const writeTask = createSerializedTask(async (snapshot) => {
+        if (typeof onCheckpoint === "function") {
+          await onCheckpoint(snapshot || []);
+        }
+      });
       const flushCheckpoint = async (force) => {
         if (!onCheckpoint) return;
-        if (!force && !checkpoint.shouldWrite(enriched.length)) return;
-        await onCheckpoint(enriched);
-        checkpoint.markWritten(enriched.length);
+        if (!force && !checkpoint.shouldWrite(settled.length)) return;
+        checkpoint.markWritten(settled.length);
+        await writeTask.run(settled.slice());
       };
-      for (let i = 0; i < items.length; i++) {
-        const current = items[i];
-        if (current.fetchStatus === "completed") {
-          enriched.push(current);
-          continue;
-        }
-        if (blockedSignal) {
-          enriched.push(
-            {
-              ...current,
-              fetchStatus: "pending",
-              fetchError: `\u5DF2\u89E6\u53D1\u98CE\u63A7\u7194\u65AD\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${blockedSignal}`
-            }
-          );
-          continue;
-        }
+      const renderStatus = (lastTitle) => {
+        const snap = progress.snapshot();
+        const eta = snap.etaMs > 0 ? `\u9884\u8BA1\u5269\u4F59\uFF1A${Math.max(1, Math.round(snap.etaMs / 1e3))}s
+` : "";
         setOverlayStatus(
-          `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875...
-\u5206\u7C7B\uFF1A${resolveItemMediaType(current) || "unknown"}
-\u5F53\u524D\u9875\u8FDB\u5EA6\uFF1A${i + 1}/${items.length}\uFF08${Math.round((i + 1) / items.length * 100)}%\uFF09
-\u6807\u9898\uFF1A${current.title || current.subjectId}`
+          `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875\u2026\uFF08\u5E76\u53D1 ${DETAIL_CONCURRENCY}\uFF09
+\u672C\u9875\u8FDB\u5EA6\uFF1A${snap.done}/${snap.total}\uFF08${snap.percent}%\uFF09
+` + eta + `\u6210\u529F ${snap.succeeded} / \u5931\u8D25 ${snap.failed}
+\u6700\u8FD1\uFF1A${lastTitle || "-"}`
         );
-        let detailItem;
-        try {
-          detailItem = await enrichItem(current);
-        } catch (error) {
-          const message = String(
-            error?.message || error || "unknown error"
-          );
-          if (isBlockedError(error)) {
-            blockedSignal = message;
-            setOverlayStatus(
-              `\u68C0\u6D4B\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002
-\u5DF2\u5B8C\u6210 ${enriched.length}/${items.length} \u6761\uFF0C\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
-            );
-            await flushCheckpoint(true);
+      };
+      renderStatus("");
+      const { results, stats } = await runPool({
+        items,
+        worker: async (item) => {
+          try {
+            const out = await enrichItem(item);
+            settled.push(out);
+            await flushCheckpoint(false);
+            return out;
+          } catch (error) {
+            if (isBlockedError(error)) {
+              blockedSignal = String(error?.message || error || "blocked");
+              await flushCheckpoint(true);
+            }
+            settled.push({
+              ...item,
+              fetchStatus: "failed",
+              fetchError: String(error?.message || error || "unknown error")
+            });
+            await flushCheckpoint(false);
+            throw error;
           }
-          detailItem = {
-            ...current,
-            fetchStatus: "failed",
-            fetchError: message,
-            fetchAttempts: (current.fetchAttempts || 0) + 1,
-            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-          };
+        },
+        concurrency: DETAIL_CONCURRENCY,
+        rateGate: gate,
+        token,
+        isBlocked: () => Boolean(blockedSignal),
+        blockedReason: () => blockedSignal || "blocked",
+        shouldSkip: (item) => item.fetchStatus === "completed",
+        onDispatch: ({ item }) => {
+          renderStatus(truncateForStatus(item.title || item.subjectId));
+        },
+        // 进度计数交给调度器的 settle 回调：状态由调度器判定，
+        // worker 自己猜（成功/失败/未派发）一定会和实际结果漂移。
+        onItemSettled: (result) => {
+          progress.tick(result.status);
         }
-        enriched.push(
-          detailItem
-        );
-        await flushCheckpoint(false);
-        await sleep(
-          RATE_LIMIT_MS
-        );
-      }
+      });
       await flushCheckpoint(true);
-      return { enriched, blocked: blockedSignal };
+      const enriched = poolResultsToItems(results, {
+        failedTransformer: (base, r) => ({
+          ...base,
+          fetchAttempts: (r.item.fetchAttempts || 0) + 1,
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        }),
+        notStartedError: (r) => token.cancelled ? `\u5DF2\u53D6\u6D88\u672C\u8F6E\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${token.reason}` : `\u5DF2\u89E6\u53D1\u98CE\u63A7\u7194\u65AD\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${r.reason || blockedSignal}`
+      });
+      fetchProgress = null;
+      return { enriched, blocked: blockedSignal, cancelled: token.cancelled, stats };
     }
+    function truncateForStatus(value, max = 40) {
+      const text = normalizeText(String(value || ""));
+      if (!text) return "-";
+      const chars = Array.from(text);
+      return chars.length > max ? `${chars.slice(0, max).join("")}\u2026` : text;
+    }
+    const enrichItemsSequentially = enrichItemsWithScheduler;
     function getRawNextPageHref() {
       const selectors = [
         ".paginator span.next a",
@@ -3144,218 +4047,127 @@ ${storageNotice}` : message;
         required: f.requiredForNotion
       }));
     }
+    const FORMAT_OPTIONS = [
+      { key: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
+      { key: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
+      { key: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
+      { key: EXPORT_FORMATS.XLSX, label: "Excel XLSX" },
+      { key: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" }
+    ];
+    function prefStorage() {
+      return typeof localStorage === "undefined" ? null : localStorage;
+    }
     function promptFieldSelection() {
       return new Promise((resolve) => {
         const options = collectFieldOptions();
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:20px;max-width:600px;max-height:80vh;overflow:auto;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5";
-        title.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
-        modal.appendChild(title);
-        const hint = document.createElement("p");
-        hint.textContent = '\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 "\u5FC5\u9700" \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002';
-        hint.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;";
-        modal.appendChild(hint);
-        const list = document.createElement("div");
-        list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:40vh;overflow:auto;";
-        modal.appendChild(list);
-        const checkboxes = [];
-        options.forEach((opt) => {
-          const label = document.createElement("label");
-          label.style.cssText = "display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = true;
-          cb.value = opt.key;
-          cb.style.cssText = "margin:0;";
-          if (opt.required) {
-            cb.disabled = true;
-            cb.title = "\u5FC5\u9700\u5B57\u6BB5\uFF0C\u4E0D\u53EF\u53D6\u6D88";
-          }
-          const span = document.createElement("span");
-          span.textContent = opt.label;
-          span.title = opt.key;
-          if (opt.required) {
-            span.textContent += " (\u5FC5\u9700)";
-            span.style.cssText = "color:#d97706;font-weight:600;";
-          }
-          label.appendChild(cb);
-          label.appendChild(span);
-          list.appendChild(label);
-          checkboxes.push(cb);
+        const allIds = options.map((o) => o.key);
+        const requiredIds = options.filter((o) => o.required).map((o) => o.key);
+        const memory = createSelectionMemory(prefStorage(), {
+          key: FIELD_PREF_KEY,
+          schemaVersion: FIELD_PREF_VERSION,
+          requiredIds
         });
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.textContent = "\u53D6\u6D88\u5BFC\u51FA";
-        cancelBtn.style.cssText = "padding:6px 14px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const okBtn = document.createElement("button");
-        okBtn.textContent = "\u786E\u8BA4\u5BFC\u51FA";
-        okBtn.style.cssText = "padding:6px 14px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(cancelBtn);
-        btns.appendChild(okBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        cancelBtn.addEventListener("click", () => {
-          cleanup();
-          resolve(null);
+        const remembered = memory.load(allIds);
+        const group = createCheckboxList(document, {
+          options,
+          // 无记忆时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
+          checked: remembered.ok ? remembered.values : null
         });
-        okBtn.addEventListener("click", () => {
-          const selected = new Set(
-            checkboxes.filter((cb) => cb.checked).map((cb) => cb.value)
-          );
-          cleanup();
-          resolve(selected);
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve(null);
+        const notice = document.createElement("p");
+        notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
+        notice.textContent = remembered.ok ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        openDialog(document, {
+          title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
+          description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+          contentNodes: [notice, group.container],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const selected = new Set(group.selectedValues());
+            if (selected.size === 0) {
+              resolve(null);
+              return;
+            }
+            memory.save([...selected]);
+            resolve(selected);
           }
         });
       });
     }
     function promptFormatSelection(defaultFormat) {
       return new Promise((resolve) => {
-        const formatOptions = [
-          { value: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
-          { value: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
-          { value: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
-          { value: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" },
-          { value: EXPORT_FORMATS.XLSX, label: "Excel XLSX" }
-        ];
-        const defaultSet = new Set(
-          defaultFormat === EXPORT_FORMATS.ALL ? formatOptions.map((o) => o.value) : [defaultFormat]
-        );
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:20px;max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F";
-        title.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
-        modal.appendChild(title);
-        const hint = document.createElement("p");
-        hint.textContent = "\u53EF\u52FE\u9009\u4E00\u4E2A\u6216\u591A\u4E2A\u683C\u5F0F\uFF0C\u5BFC\u51FA\u65F6\u4F1A\u6309\u987A\u5E8F\u4E0B\u8F7D\u9009\u4E2D\u7684\u6587\u4EF6\u3002";
-        hint.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;";
-        modal.appendChild(hint);
-        const list = document.createElement("div");
-        list.style.cssText = "display:flex;flex-direction:column;gap:8px;";
-        modal.appendChild(list);
-        const checkboxes = [];
-        formatOptions.forEach((opt) => {
-          const label = document.createElement("label");
-          label.style.cssText = "display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;padding:6px 8px;border:1px solid #eee;border-radius:6px;transition:background .15s,border-color .15s;";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = defaultSet.has(opt.value);
-          cb.value = opt.value;
-          cb.style.cssText = "margin:0;width:16px;height:16px;";
-          const span = document.createElement("span");
-          span.textContent = opt.label;
-          label.appendChild(cb);
-          label.appendChild(span);
-          list.appendChild(label);
-          checkboxes.push(cb);
+        const allKeys = FORMAT_OPTIONS.map((o) => o.key);
+        const memory = createSelectionMemory(prefStorage(), {
+          key: FORMAT_PREF_KEY,
+          schemaVersion: FIELD_PREF_VERSION
         });
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.textContent = "\u53D6\u6D88\u5BFC\u51FA";
-        cancelBtn.style.cssText = "padding:6px 14px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const okBtn = document.createElement("button");
-        okBtn.textContent = "\u786E\u8BA4\u5BFC\u51FA";
-        okBtn.style.cssText = "padding:6px 14px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(cancelBtn);
-        btns.appendChild(okBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        cancelBtn.addEventListener("click", () => {
-          cleanup();
-          resolve(null);
+        const remembered = memory.load(allKeys);
+        const initial = remembered.ok ? remembered.values : new Set(defaultFormat === EXPORT_FORMATS.ALL ? allKeys : [defaultFormat]);
+        const group = createCheckboxList(document, {
+          options: FORMAT_OPTIONS,
+          checked: [...initial],
+          showToolbar: false
         });
-        okBtn.addEventListener("click", () => {
-          const selected = new Set(
-            checkboxes.filter((cb) => cb.checked).map((cb) => cb.value)
-          );
-          cleanup();
-          resolve(selected.size > 0 ? selected : null);
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve(null);
+        openDialog(document, {
+          title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
+          description: "\u53EF\u591A\u9009\u3002\u53EA\u52FE\u4E00\u79CD\u4E5F\u53EF\u4EE5\u6B63\u5E38\u5BFC\u51FA\uFF08\u65E7\u7248\u5728\u8FD9\u79CD\u60C5\u51B5\u4F1A\u5D29\u5728\u6536\u5C3E\uFF09\u3002",
+          contentNodes: [group.container],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const selected = new Set(group.selectedValues());
+            if (selected.size === 0) {
+              setOverlayStatus("\u672A\u9009\u62E9\u4EFB\u4F55\u683C\u5F0F\uFF0C\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
+              resolve(null);
+              return;
+            }
+            memory.save([...selected]);
+            resolve(selected);
           }
         });
       });
     }
     function promptResumeOrRestart(state) {
       return new Promise((resolve) => {
-        const completedCount = state.items.filter(
-          (item) => item.fetchStatus === "completed"
-        ).length;
-        const failedCount = state.items.filter(
-          (item) => item.fetchStatus === "failed"
-        ).length;
+        const completedCount = state.items.filter((item) => item.fetchStatus === "completed").length;
+        const failedCount = state.items.filter((item) => item.fetchStatus === "failed").length;
+        const pendingCount = state.items.filter((item) => item.fetchStatus === "pending").length;
         const totalCount = state.items.length;
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:24px;max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u68C0\u6D4B\u5230\u5DF2\u6709\u672A\u5B8C\u6210\u7684\u5BFC\u51FA\u4EFB\u52A1";
-        title.style.cssText = "margin:0 0 16px 0;font-size:18px;color:#333;";
-        modal.appendChild(title);
-        const info = document.createElement("p");
-        info.textContent = `\u5DF2\u6709 ${totalCount} \u6761\u6761\u76EE\uFF08\u5DF2\u5B8C\u6210 ${completedCount}\uFF0C\u5931\u8D25 ${failedCount}\uFF09\u3002
-\u9009\u62E9\u201C\u6062\u590D\u201D\u5C06\u7EE7\u7EED\u4ECE\u4E0A\u6B21\u4E2D\u65AD\u5904\u6293\u53D6\uFF1B
-\u9009\u62E9\u201C\u91CD\u65B0\u5F00\u59CB\u201D\u5C06\u6E05\u9664\u65E7\u8FDB\u5EA6\u5E76\u91CD\u65B0\u6293\u53D6\u3002`;
-        info.style.cssText = "margin:0 0 20px 0;font-size:14px;color:#555;white-space:pre-line;";
-        modal.appendChild(info);
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify:flex-end;gap:12px;";
-        const restartBtn = document.createElement("button");
-        restartBtn.textContent = "\u91CD\u65B0\u5F00\u59CB";
-        restartBtn.style.cssText = "padding:8px 20px;font-size:14px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const resumeBtn = document.createElement("button");
-        resumeBtn.textContent = "\u6062\u590D\u5BFC\u51FA";
-        resumeBtn.style.cssText = "padding:8px 20px;font-size:14px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(restartBtn);
-        btns.appendChild(resumeBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        restartBtn.addEventListener("click", () => {
-          cleanup();
-          resolve("restart");
-        });
-        resumeBtn.addEventListener("click", () => {
-          cleanup();
-          resolve("resume");
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve("resume");
+        openDialog(document, {
+          title: "\u68C0\u6D4B\u5230\u5DF2\u6709\u672A\u5B8C\u6210\u7684\u5BFC\u51FA\u4EFB\u52A1",
+          description: `\u5DF2\u6709 ${totalCount} \u6761\u6761\u76EE\uFF08\u5DF2\u5B8C\u6210 ${completedCount}\uFF0C\u5931\u8D25 ${failedCount}\uFF0C\u672A\u6293\u53D6 ${pendingCount}\uFF09\u3002
+\u300C\u6062\u590D\u300D\u53EA\u8865\u6293\u672A\u5B8C\u6210\u7684\u90E8\u5206\uFF1B\u300C\u91CD\u65B0\u5F00\u59CB\u300D\u4F1A\u6E05\u6389\u5168\u90E8\u8FDB\u5EA6\u91CD\u65B0\u6293\u3002`,
+          // 遮罩点击与 ESC 一律按"取消"处理：误点继续抓取 = 白跑一小时，比误点取消危险得多
+          backdrop: "none",
+          contentNodes: [],
+          actions: [
+            { value: "cancel", label: "\u5148\u4E0D\u5BFC\u51FA", kind: "secondary" },
+            { value: "restart", label: "\u91CD\u65B0\u5F00\u59CB", kind: "secondary" },
+            { value: "resume", label: "\u6062\u590D\u5BFC\u51FA", kind: "primary" }
+          ],
+          onClose: (reason, action) => {
+            const value = action && action.value;
+            resolve(value === "restart" ? "restart" : value === "resume" ? "resume" : null);
           }
         });
       });
     }
-    async function exportAll(sourceId, selectedMedia, mode, state, format) {
+    async function exportAll(sourceId, selectedMedia, mode, state, format, options) {
+      const partial = Boolean(options && options.keepState);
       const items = state.items;
       setOverlayStatus(
         `\u51C6\u5907\u5BFC\u51FA...
@@ -3458,11 +4270,23 @@ ${storageNotice}` : message;
           error
         );
       }
-      clearState(
-        sourceId,
-        selectedMedia,
-        mode
-      );
+      if (partial) {
+        const pendingCount = items.filter(
+          (item) => item && (item.fetchStatus === "pending" || item.fetchStatus === "failed")
+        ).length;
+        setOverlayStatus(
+          `\u5DF2\u5BFC\u51FA\u672C\u8F6E\u5B8C\u6210\u7684 ${items.length - pendingCount} \u6761\uFF08\u5171 ${items.length} \u6761\uFF09\u3002
+\u672C\u8F6E\u672A\u6293\u5B8C\uFF0C\u5B58\u6863\u5DF2\u4FDD\u7559\uFF1A\u4E0B\u6B21\u6253\u5F00\u540C\u4E00\u9875\u9762\u70B9\u51FB\u5BFC\u51FA\u5373\u53EF\u7EED\u6293\u3002
+` + (options.reason ? `\u539F\u56E0\uFF1A${options.reason}
+` : "") + (storageNotice ? `${storageNotice}` : "")
+        );
+      } else {
+        clearState(
+          sourceId,
+          selectedMedia,
+          mode
+        );
+      }
       if (renderError || downloadError) {
         const reason = String((downloadError || renderError)?.message || downloadError || renderError);
         setOverlayStatus(
@@ -3471,7 +4295,7 @@ ${storageNotice}` : message;
         );
       }
     }
-    async function runExport() {
+    async function runExportFlow() {
       const currentStart = getCurrentStart();
       const payload = getExportPayloadFromUrl();
       const sourceId = payload.sourceId;
@@ -3522,6 +4346,11 @@ ${storageNotice}` : message;
             mode,
             state
           );
+        } else if (choice !== "resume") {
+          setOverlayStatus(
+            "\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u8FDB\u5165\u672C\u9875\u9762\u4ECD\u53EF\u7EE7\u7EED\u3002"
+          );
+          return;
         }
       }
       if (!Array.isArray(
@@ -3581,6 +4410,7 @@ ${storageNotice}` : message;
         noteParseStatus = result.status;
       } else {
         pageItems = parseCurrentPageItems(selectedMedia, mode);
+        console.info(`[\u8C46\u74E3\u5BFC\u51FA] ${getListScopeNotice()}`);
       }
       if (noteParseStatus === PARSE_STATUS.BLOCKED) {
         setOverlayStatus(
@@ -3604,6 +4434,12 @@ ${storageNotice}` : message;
         );
         return;
       }
+      runToken = createCancellationToken();
+      currentRateGate = createRateGate({
+        minStartIntervalMs: RATE_LIMIT_MS,
+        jitterRatio: DETAIL_JITTER_RATIO
+      });
+      renderCancelButton();
       if (!pageItems.length) {
         if (currentStart === 0) {
           setOverlayStatus(
@@ -3669,7 +4505,7 @@ start=${currentStart}`
           itemsToFetch.push(normalized);
         }
       });
-      const { enriched: newlyEnriched, blocked } = await enrichItemsSequentially(
+      const { enriched: newlyEnriched, blocked, cancelled } = await enrichItemsSequentially(
         itemsToFetch,
         async (currentBatch) => {
           mergeItemsIntoState(
@@ -3702,13 +4538,31 @@ start=${currentStart}`
           `\u9047\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u7FFB\u9875\u5E76\u5BFC\u51FA\u5DF2\u6709 ${state.items.length} \u6761\u6570\u636E\u3002
 \u539F\u56E0\uFF1A${blocked}`
         );
-        await exportAll(
+        await exportAll(sourceId, selectedMedia, mode, state, format, {
+          keepState: true,
+          reason: blocked
+        });
+        return;
+      }
+      if (cancelled) {
+        mergeItemsIntoState(
+          state,
+          [...reusedItems, ...newlyEnriched]
+        );
+        saveState(
           sourceId,
           selectedMedia,
           mode,
-          state,
-          format
+          state
         );
+        setOverlayStatus(
+          `\u5DF2\u505C\u6B62\u672C\u8F6E\u6293\u53D6\uFF0C\u6B63\u5728\u5BFC\u51FA\u5DF2\u5B8C\u6210\u7684 ${state.items.length} \u6761\u6570\u636E\u3002
+\u5B58\u6863\u5DF2\u4FDD\u7559\uFF0C\u4E0B\u6B21\u53EF\u7EED\u6293\u3002`
+        );
+        await exportAll(sourceId, selectedMedia, mode, state, format, {
+          keepState: true,
+          reason: `\u7528\u6237\u505C\u6B62`
+        });
         return;
       }
       const enrichedItems = [
@@ -3751,6 +4605,13 @@ start=${currentStart}`
         state,
         format
       );
+    }
+    async function runExport() {
+      try {
+        await runExportFlow();
+      } finally {
+        clearRunControls();
+      }
     }
     if (isHomepage()) {
       injectHomepageLinks();

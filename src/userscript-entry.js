@@ -67,10 +67,37 @@ import {
   readState as readStateFromStorage,
   persistState,
   removeState,
+  getPreferenceKey,
   createCheckpointPolicy,
+  createSerializedTask,
   CHECKPOINT_ITEM_INTERVAL,
   CHECKPOINT_TIME_INTERVAL_MS,
 } from './state.mjs';
+
+// 阶段 3 / P1-16：列表容器限定 —— 把侧栏推荐、页脚、评论里的 subject 链接挡在导出之外
+import {
+  pickListScope,
+  describeListScope,
+} from './list-scope.mjs';
+
+// 阶段 3+5：详情页补抓不再是"一条一条干等"，交给调度器（并发 + 限速闸门 + 取消 + 熔断）
+import {
+  SCHEDULER_DEFAULTS,
+  ITEM_STATUS,
+  createRateGate,
+  createCancellationToken,
+  createProgress,
+  runPool,
+  poolResultsToItems,
+} from './fetch-scheduler.mjs';
+
+// 阶段 5-a：三个模态框收敛到同一套可访问实现（role/焦点陷阱/ESC/全选反选/记住上次选择）
+import {
+  openDialog,
+  createCheckboxList,
+  createSelectionMemory,
+  CLOSE_REASON,
+} from './dialog.mjs';
 
 
   // .temp_entry.js
@@ -82,11 +109,27 @@ import {
     const EXPORT_FLAG_LEGACY_PARAM = "douban_media_export";
     const RATE_LIMIT_MS = 2e3;
     const RETRY_TIMES = 2;
+    // 阶段 3：并发补抓详情页。
+    // 限速闸门约束的是「请求发起时刻」的最小间隔（沿用 RATE_LIMIT_MS），
+    // 并发只是让多个请求的**响应等待时间**重叠 —— 对站点的请求频率不变，
+    // 省掉的是旧实现里"每条再 sleep(RATE_LIMIT_MS)"的干等（旧行为约 4s/条 → 现在约 2s/条）。
+    const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
+    const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
+    // 偏好记忆的 schema 版本：字段表增删时 +1，旧选择整体作废（见 dialog.mjs 的失效规则）
+    const FIELD_PREF_VERSION = 1;
+    const FIELD_PREF_KEY = getPreferenceKey("fields");
+    const FORMAT_PREF_KEY = getPreferenceKey("formats");
     const REQUEST_TIMEOUT_MS = 2e4;
     const DOWNLOAD_URL_KEEP_MS = 5 * 60 * 1e3;
     let lastRequestAt = 0;
-    const PANEL_COLLAPSED_KEY = `${STORAGE_PREFIX}:panel-collapsed`;
-    const OVERLAY_COLLAPSED_KEY = `${STORAGE_PREFIX}:overlay-collapsed`;
+    // 本轮抓取的控制面：runExport 开始时创建，结束时清空。
+    // 之所以放模块作用域，是因为"取消"必须由面板上的按钮（在抓取循环之外）触发。
+    let runToken = null;
+    let currentRateGate = null;
+    let fetchProgress = null;
+    // 偏好（折叠状态、上次勾选）与断点存档分前缀，见 state.mjs 的 PREF_PREFIX 注释
+    const PANEL_COLLAPSED_KEY = getPreferenceKey("panel-collapsed");
+    const OVERLAY_COLLAPSED_KEY = getPreferenceKey("overlay-collapsed");
     const DEFAULT_OPTION = "\u4E0D\u533A\u5206"; // 只用于 UI 下拉项，绝不写进数据（P1-9）
     const MEDIA = {
       book: {
@@ -454,6 +497,49 @@ import {
       const el = qs("#douban-media-export-actions", overlay);
       if (el) el.innerHTML = html;
     }
+    // P1-9 同一取向：动作区一律用 DOM API 装配，不把任何字符串当标记插入。
+    function setOverlayActionNodes(nodes) {
+      const overlay = ensureOverlay();
+      const el = qs("#douban-media-export-actions", overlay);
+      if (!el) return null;
+      el.textContent = "";
+      for (const node of nodes || []) {
+        if (node && node.nodeType) el.appendChild(node);
+      }
+      return el;
+    }
+    /**
+     * 抓取期间在动作区挂一个"停止本轮"按钮（阶段 5-b）。
+     * 取消的语义要写清楚，因为它决定用户能不能信任这个按钮：
+     *   - 在途请求自然结束（不 abort，避免半成品条目被当成完成写进存档）；
+     *   - 未派发的条目保持 fetchStatus=pending，存档保留 → 下次进来可续抓；
+     *   - 已抓到的数据照常导出（用户点停止多半是"等太久了"，不是"我不要了"）。
+     */
+    function renderCancelButton() {
+      if (!runToken) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "\u505C\u6B62\u672C\u8F6E\u6293\u53D6";
+      btn.setAttribute("data-dbx-action", "cancel-run");
+      btn.style.cssText = "padding:6px 12px;font-size:12px;border:1px solid #d9534f;border-radius:4px;background:#fff;color:#d9534f;cursor:pointer;";
+      btn.addEventListener("click", () => {
+        if (!runToken) return;
+        runToken.cancel("\u7528\u6237\u70B9\u51FB\u505C\u6B62");
+        btn.disabled = true;
+        btn.textContent = "\u6B63\u5728\u505C\u6B62\u2026";
+      });
+      const hint = document.createElement("span");
+      hint.textContent = `\u5DF2\u5B8C\u6210\u7684\u6761\u76EE\u4F1A\u4FDD\u7559\u5728\u5B58\u6863\u91CC\uFF0C\u4E0B\u6B21\u53EF\u7EED\u6293\u3002`;
+      hint.style.cssText = "display:block;margin-top:6px;font-size:11px;color:#888;";
+      setOverlayActionNodes([btn, hint]);
+    }
+    function clearRunControls() {
+      // 只回收控制面，**不动动作区**：抓取结束后那里要放"重新下载"按钮，
+      // 在这里清空会把刚渲染好的重下载链接一起抹掉（E2E.1 就是被这行打红的）。
+      runToken = null;
+      currentRateGate = null;
+      fetchProgress = null;
+    }
     const REDOWNLOAD_COLORS = {
       spreadsheet: "#42bd56",
       notion: "#111",
@@ -750,10 +836,21 @@ import {
       if (mode === "doulist") return "\u8C46\u5217";
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    // 最近一次扫描的容器限定结果，供状态栏/日志如实报告"忽略了列表外 N 个链接"
+    let lastListScope = null;
+    function getListScopeNotice() {
+      return lastListScope ? describeListScope(lastListScope) : "";
+    }
     function parseCurrentPageItems(selectedMedia, mode) {
       const items = [];
       const seen = /* @__PURE__ */ new Set();
-      const anchors = qsa('a[href*="/subject/"]');
+      // P1-16 修复点：旧版整篇文档扫 a[href*="/subject/"]，豆瓣侧栏「推荐」「相似条目」
+      // 与页脚的链接会被一并导出（凭空多出条目 + 一堆缺日期缺评分的半成品行）。
+      // 现在只在识别到的列表容器内取锚点；识别失败时 pickListScope 自己退回全页扫描，
+      // 不会因为限定过度而一条都导不出来（test_list_scope B.1 守着这条兜底）。
+      const scope = pickListScope(document);
+      lastListScope = scope;
+      const anchors = scope.anchors;
       anchors.forEach((anchor) => {
         const href = anchor.getAttribute("href");
         if (!href || !/subject\/\d+/.test(href)) return;
@@ -905,7 +1002,13 @@ import {
     }
     async function fetchWithRetry(url, attempt = 0) {
       try {
-        await waitRateLimit();
+        // 阶段 3：抓取期间由调度器的限速闸门统一排期（并发泳道共享同一个闸门），
+        // 没有闸门时（例如模态框之后的单发请求）才退回旧的 waitRateLimit。
+        if (currentRateGate) {
+          await currentRateGate.acquire();
+        } else {
+          await waitRateLimit();
+        }
         return await httpGetText(url);
       } catch (error) {
         if (attempt >= RETRY_TIMES || !isRetryableError(error)) {
@@ -1484,81 +1587,117 @@ import {
     // 但已抓到的数据照常导出，进度也已落盘，用户处理后可以从断点继续。
     let blockedSignal = null;
 
-    async function enrichItemsSequentially(items, onCheckpoint) {
-      const enriched = [];
-      // P0-6：checkpoint 节流。旧实现每抓完 1 条就 await onCheckpoint(全量)，
-      // 而回调内部 mergeItemsIntoState + JSON.stringify 都是全量操作 → O(n^2)，
-      // 大列表既慢又直接把 localStorage 撑爆。
+    // ============================================================
+    // 详情页补抓（阶段 3 重写：并发 + 限速闸门 + 可取消 + 熔断停发）
+    //
+    // 旧实现是一条串行 for 循环，每轮额外 `await sleep(RATE_LIMIT_MS)`：
+    //   1000 条 ≈ (限速 2s + 往返 + 收尾 sleep 2s) × 1000 ≈ 60 min，且中途无法停下 ——
+    //   用户只能关页面，靠断点存档补救。
+    // 现在由 src/fetch-scheduler.mjs 负责调度，本函数只管三件事：
+    //   1. 把 enrichItem 交给泳道（错误原样抛出，由调度器记为 failed）；
+    //   2. 命中风控 → 置 blockedSignal，调度器下一轮检查时立刻停发（不再像旧代码那样把剩下的全打一遍）；
+    //   3. checkpoint 写入串行化（并发泳道同时"读 state → 合并 → 写回"会整档互相覆盖，见 createSerializedTask）。
+    // ============================================================
+    async function enrichItemsWithScheduler(items, onCheckpoint) {
+      const gate =
+        currentRateGate ||
+        createRateGate({
+          minStartIntervalMs: RATE_LIMIT_MS,
+          jitterRatio: DETAIL_JITTER_RATIO,
+        });
+      const token = runToken || createCancellationToken();
+      const progress = createProgress(items.length);
+      fetchProgress = progress;
+      const settled = [];
       const checkpoint = createCheckpointPolicy({
         itemInterval: CHECKPOINT_ITEM_INTERVAL,
-        timeIntervalMs: CHECKPOINT_TIME_INTERVAL_MS
+        timeIntervalMs: CHECKPOINT_TIME_INTERVAL_MS,
+      });
+      // 并发泳道会交错触发存档 → 串行化 + 合并相邻写
+      const writeTask = createSerializedTask(async (snapshot) => {
+        if (typeof onCheckpoint === "function") {
+          await onCheckpoint(snapshot || []);
+        }
       });
       const flushCheckpoint = async (force) => {
         if (!onCheckpoint) return;
-        if (!force && !checkpoint.shouldWrite(enriched.length)) return;
-        await onCheckpoint(enriched);
-        checkpoint.markWritten(enriched.length);
+        if (!force && !checkpoint.shouldWrite(settled.length)) return;
+        checkpoint.markWritten(settled.length);
+        await writeTask.run(settled.slice());
       };
-      for (let i = 0; i < items.length; i++) {
-        const current = items[i];
-        if (current.fetchStatus === "completed") {
-          enriched.push(current);
-          continue;
-        }
-        if (blockedSignal) {
-          // 已经熔断：把剩余条目原样标记为待重试，不再打豆瓣
-          enriched.push(
-            {
-              ...current,
-              fetchStatus: "pending",
-              fetchError: `\u5DF2\u89E6\u53D1\u98CE\u63A7\u7194\u65AD\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${blockedSignal}`
-            }
-          );
-          continue;
-        }
+      const renderStatus = (lastTitle) => {
+        const snap = progress.snapshot();
+        const eta = snap.etaMs > 0 ? `\u9884\u8BA1\u5269\u4F59\uFF1A${Math.max(1, Math.round(snap.etaMs / 1000))}s\n` : "";
         setOverlayStatus(
-          `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875...
-\u5206\u7C7B\uFF1A${resolveItemMediaType(current) || "unknown"}
-\u5F53\u524D\u9875\u8FDB\u5EA6\uFF1A${i + 1}/${items.length}\uFF08${Math.round((i + 1) / items.length * 100)}%\uFF09
-\u6807\u9898\uFF1A${current.title || current.subjectId}`
+          `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875\u2026\uFF08\u5E76\u53D1 ${DETAIL_CONCURRENCY}\uFF09\n` +
+            `\u672C\u9875\u8FDB\u5EA6\uFF1A${snap.done}/${snap.total}\uFF08${snap.percent}%\uFF09\n` +
+            eta +
+            `\u6210\u529F ${snap.succeeded} / \u5931\u8D25 ${snap.failed}\n` +
+            `\u6700\u8FD1\uFF1A${lastTitle || "-"}`
         );
-        let detailItem;
-        try {
-          detailItem = await enrichItem(current);
-        } catch (error) {
-          const message = String(
-            error?.message || error || "unknown error"
-          );
-          // P1-12：登录/验证/限流属于"再打也没用"的信号，立即熔断整轮，
-          // 而不是像旧实现那样把剩下的条目继续请求一遍（README 一直声称会自动停止）。
-          if (isBlockedError(error)) {
-            blockedSignal = message;
-            setOverlayStatus(
-              `\u68C0\u6D4B\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u8BBF\u95EE\u3002
-\u5DF2\u5B8C\u6210 ${enriched.length}/${items.length} \u6761\uFF0C\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
-            );
-            await flushCheckpoint(true);
+      };
+      renderStatus("");
+      const { results, stats } = await runPool({
+        items,
+        worker: async (item) => {
+          try {
+            const out = await enrichItem(item);
+            settled.push(out);
+            await flushCheckpoint(false);
+            return out;
+          } catch (error) {
+            if (isBlockedError(error)) {
+              // P1-12：登录/验证/限流属于"再打也没用"的信号
+              blockedSignal = String(error?.message || error || "blocked");
+              await flushCheckpoint(true);
+            }
+            settled.push({
+              ...item,
+              fetchStatus: "failed",
+              fetchError: String(error?.message || error || "unknown error"),
+            });
+            await flushCheckpoint(false);
+            throw error;
           }
-          detailItem = {
-            ...current,
-            fetchStatus: "failed",
-            fetchError: message,
-            fetchAttempts: (current.fetchAttempts || 0) + 1,
-            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-          };
-        }
-        enriched.push(
-          detailItem
-        );
-        await flushCheckpoint(false);
-        await sleep(
-          RATE_LIMIT_MS
-        );
-      }
-      // 收尾强制写一次，保证"页面关掉也不丢已完成的部分"
+        },
+        concurrency: DETAIL_CONCURRENCY,
+        rateGate: gate,
+        token,
+        isBlocked: () => Boolean(blockedSignal),
+        blockedReason: () => blockedSignal || "blocked",
+        shouldSkip: (item) => item.fetchStatus === "completed",
+        onDispatch: ({ item }) => {
+          renderStatus(truncateForStatus(item.title || item.subjectId));
+        },
+        // 进度计数交给调度器的 settle 回调：状态由调度器判定，
+        // worker 自己猜（成功/失败/未派发）一定会和实际结果漂移。
+        onItemSettled: (result) => {
+          progress.tick(result.status);
+        },
+      });
+      // 收尾强制落盘一次，保证"关掉页面也不丢已完成的部分"
       await flushCheckpoint(true);
-      return { enriched, blocked: blockedSignal };
+      const enriched = poolResultsToItems(results, {
+        failedTransformer: (base, r) => ({
+          ...base,
+          fetchAttempts: (r.item.fetchAttempts || 0) + 1,
+          updatedAt: new Date().toISOString(),
+        }),
+        notStartedError: (r) =>
+          token.cancelled
+            ? `\u5DF2\u53D6\u6D88\u672C\u8F6E\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${token.reason}`
+            : `\u5DF2\u89E6\u53D1\u98CE\u63A7\u7194\u65AD\uFF0C\u672A\u5C1D\u8BD5\u6293\u53D6\uFF1A${r.reason || blockedSignal}`,
+      });
+      fetchProgress = null;
+      return { enriched, blocked: blockedSignal, cancelled: token.cancelled, stats };
     }
+    function truncateForStatus(value, max = 40) {
+      const text = normalizeText(String(value || ""));
+      if (!text) return "-";
+      const chars = Array.from(text);
+      return chars.length > max ? `${chars.slice(0, max).join("")}\u2026` : text;
+    }
+    const enrichItemsSequentially = enrichItemsWithScheduler;
     function getRawNextPageHref() {
       const selectors = [
         ".paginator span.next a",
@@ -1699,218 +1838,147 @@ import {
         required: f.requiredForNotion
       }));
     }
+    // ============================================================
+    // 三个模态框（阶段 5-a：收敛到 src/dialog.mjs）
+    //
+    // 旧版是三段各 ~70 行的手写 DOM，问题都在这几点（P2-14）：
+    //   无 role/aria、Tab 会跑到对话框背后、ESC 无效、
+    //   遮罩点击的含义不一致（字段框=取消，恢复框=恢复，后者误点等于白等一小时）、
+    //   没有全选/反选，勾 30 个字段要点 30 次；每次导出都要重新勾一遍。
+    // 现在统一由 openDialog() 提供语义与焦点行为，本层只负责"选完之后怎么办"。
+    // ============================================================
+    const FORMAT_OPTIONS = [
+      { key: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
+      { key: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
+      { key: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
+      { key: EXPORT_FORMATS.XLSX, label: "Excel XLSX" },
+      { key: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" },
+    ];
+    function prefStorage() {
+      // 偏好读写失败不影响导出（createSelectionMemory 内部已吞异常）
+      return typeof localStorage === "undefined" ? null : localStorage;
+    }
     function promptFieldSelection() {
       return new Promise((resolve) => {
         const options = collectFieldOptions();
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:20px;max-width:600px;max-height:80vh;overflow:auto;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5";
-        title.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
-        modal.appendChild(title);
-        const hint = document.createElement("p");
-        hint.textContent = '\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 "\u5FC5\u9700" \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002';
-        hint.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;";
-        modal.appendChild(hint);
-        const list = document.createElement("div");
-        list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:40vh;overflow:auto;";
-        modal.appendChild(list);
-        const checkboxes = [];
-        options.forEach((opt) => {
-          const label = document.createElement("label");
-          label.style.cssText = "display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = true;
-          cb.value = opt.key;
-          cb.style.cssText = "margin:0;";
-          if (opt.required) {
-            cb.disabled = true;
-            cb.title = "\u5FC5\u9700\u5B57\u6BB5\uFF0C\u4E0D\u53EF\u53D6\u6D88";
-          }
-          const span = document.createElement("span");
-          span.textContent = opt.label;
-          span.title = opt.key;
-          if (opt.required) {
-            span.textContent += " (\u5FC5\u9700)";
-            span.style.cssText = "color:#d97706;font-weight:600;";
-          }
-          label.appendChild(cb);
-          label.appendChild(span);
-          list.appendChild(label);
-          checkboxes.push(cb);
+        const allIds = options.map((o) => o.key);
+        const requiredIds = options.filter((o) => o.required).map((o) => o.key);
+        const memory = createSelectionMemory(prefStorage(), {
+          key: FIELD_PREF_KEY,
+          schemaVersion: FIELD_PREF_VERSION,
+          requiredIds,
         });
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.textContent = "\u53D6\u6D88\u5BFC\u51FA";
-        cancelBtn.style.cssText = "padding:6px 14px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const okBtn = document.createElement("button");
-        okBtn.textContent = "\u786E\u8BA4\u5BFC\u51FA";
-        okBtn.style.cssText = "padding:6px 14px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(cancelBtn);
-        btns.appendChild(okBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        cancelBtn.addEventListener("click", () => {
-          cleanup();
-          resolve(null);
+        const remembered = memory.load(allIds);
+        const group = createCheckboxList(document, {
+          options,
+          // 无记忆时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
+          checked: remembered.ok ? remembered.values : null,
         });
-        okBtn.addEventListener("click", () => {
-          const selected = new Set(
-            checkboxes.filter((cb) => cb.checked).map((cb) => cb.value)
-          );
-          cleanup();
-          resolve(selected);
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve(null);
-          }
+        const notice = document.createElement("p");
+        notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
+        notice.textContent = remembered.ok
+          ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002"
+          : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        openDialog(document, {
+          title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
+          description:
+            "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+          contentNodes: [notice, group.container],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const selected = new Set(group.selectedValues());
+            if (selected.size === 0) {
+              resolve(null);
+              return;
+            }
+            memory.save([...selected]);
+            resolve(selected);
+          },
         });
       });
     }
     function promptFormatSelection(defaultFormat) {
       return new Promise((resolve) => {
-        const formatOptions = [
-          { value: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV" },
-          { value: EXPORT_FORMATS.NOTION, label: "Notion CSV" },
-          { value: EXPORT_FORMATS.OBSIDIAN, label: "Obsidian Markdown" },
-          { value: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD" },
-          { value: EXPORT_FORMATS.XLSX, label: "Excel XLSX" }
-        ];
-        const defaultSet = new Set(
-          defaultFormat === EXPORT_FORMATS.ALL ? formatOptions.map((o) => o.value) : [defaultFormat]
-        );
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:20px;max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F";
-        title.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
-        modal.appendChild(title);
-        const hint = document.createElement("p");
-        hint.textContent = "\u53EF\u52FE\u9009\u4E00\u4E2A\u6216\u591A\u4E2A\u683C\u5F0F\uFF0C\u5BFC\u51FA\u65F6\u4F1A\u6309\u987A\u5E8F\u4E0B\u8F7D\u9009\u4E2D\u7684\u6587\u4EF6\u3002";
-        hint.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;";
-        modal.appendChild(hint);
-        const list = document.createElement("div");
-        list.style.cssText = "display:flex;flex-direction:column;gap:8px;";
-        modal.appendChild(list);
-        const checkboxes = [];
-        formatOptions.forEach((opt) => {
-          const label = document.createElement("label");
-          label.style.cssText = "display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;padding:6px 8px;border:1px solid #eee;border-radius:6px;transition:background .15s,border-color .15s;";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = defaultSet.has(opt.value);
-          cb.value = opt.value;
-          cb.style.cssText = "margin:0;width:16px;height:16px;";
-          const span = document.createElement("span");
-          span.textContent = opt.label;
-          label.appendChild(cb);
-          label.appendChild(span);
-          list.appendChild(label);
-          checkboxes.push(cb);
+        const allKeys = FORMAT_OPTIONS.map((o) => o.key);
+        const memory = createSelectionMemory(prefStorage(), {
+          key: FORMAT_PREF_KEY,
+          schemaVersion: FIELD_PREF_VERSION,
         });
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.textContent = "\u53D6\u6D88\u5BFC\u51FA";
-        cancelBtn.style.cssText = "padding:6px 14px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const okBtn = document.createElement("button");
-        okBtn.textContent = "\u786E\u8BA4\u5BFC\u51FA";
-        okBtn.style.cssText = "padding:6px 14px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(cancelBtn);
-        btns.appendChild(okBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        cancelBtn.addEventListener("click", () => {
-          cleanup();
-          resolve(null);
+        const remembered = memory.load(allKeys);
+        const initial = remembered.ok
+          ? remembered.values
+          : new Set(defaultFormat === EXPORT_FORMATS.ALL ? allKeys : [defaultFormat]);
+        const group = createCheckboxList(document, {
+          options: FORMAT_OPTIONS,
+          checked: [...initial],
+          showToolbar: false,
         });
-        okBtn.addEventListener("click", () => {
-          const selected = new Set(
-            checkboxes.filter((cb) => cb.checked).map((cb) => cb.value)
-          );
-          cleanup();
-          resolve(selected.size > 0 ? selected : null);
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve(null);
-          }
+        openDialog(document, {
+          title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
+          description:
+            "\u53EF\u591A\u9009\u3002\u53EA\u52FE\u4E00\u79CD\u4E5F\u53EF\u4EE5\u6B63\u5E38\u5BFC\u51FA\uFF08\u65E7\u7248\u5728\u8FD9\u79CD\u60C5\u51B5\u4F1A\u5D29\u5728\u6536\u5C3E\uFF09\u3002",
+          contentNodes: [group.container],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const selected = new Set(group.selectedValues());
+            if (selected.size === 0) {
+              // 一个都没勾 = 没有可生成的文件，按"取消"处理并给状态提示
+              setOverlayStatus("\u672A\u9009\u62E9\u4EFB\u4F55\u683C\u5F0F\uFF0C\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
+              resolve(null);
+              return;
+            }
+            memory.save([...selected]);
+            resolve(selected);
+          },
         });
       });
     }
     function promptResumeOrRestart(state) {
       return new Promise((resolve) => {
-        const completedCount = state.items.filter(
-          (item) => item.fetchStatus === "completed"
-        ).length;
-        const failedCount = state.items.filter(
-          (item) => item.fetchStatus === "failed"
-        ).length;
+        const completedCount = state.items.filter((item) => item.fetchStatus === "completed").length;
+        const failedCount = state.items.filter((item) => item.fetchStatus === "failed").length;
+        const pendingCount = state.items.filter((item) => item.fetchStatus === "pending").length;
         const totalCount = state.items.length;
-        const overlay = document.createElement("div");
-        overlay.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:2147483647;";
-        const modal = document.createElement("div");
-        modal.style.cssText = "background:#fff;border-radius:8px;padding:24px;max-width:520px;box-shadow:0 4px 20px rgba(0,0,0,0.3);font-family:sans-serif;";
-        const title = document.createElement("h3");
-        title.textContent = "\u68C0\u6D4B\u5230\u5DF2\u6709\u672A\u5B8C\u6210\u7684\u5BFC\u51FA\u4EFB\u52A1";
-        title.style.cssText = "margin:0 0 16px 0;font-size:18px;color:#333;";
-        modal.appendChild(title);
-        const info = document.createElement("p");
-        info.textContent = `\u5DF2\u6709 ${totalCount} \u6761\u6761\u76EE\uFF08\u5DF2\u5B8C\u6210 ${completedCount}\uFF0C\u5931\u8D25 ${failedCount}\uFF09\u3002
-\u9009\u62E9\u201C\u6062\u590D\u201D\u5C06\u7EE7\u7EED\u4ECE\u4E0A\u6B21\u4E2D\u65AD\u5904\u6293\u53D6\uFF1B
-\u9009\u62E9\u201C\u91CD\u65B0\u5F00\u59CB\u201D\u5C06\u6E05\u9664\u65E7\u8FDB\u5EA6\u5E76\u91CD\u65B0\u6293\u53D6\u3002`;
-        info.style.cssText = "margin:0 0 20px 0;font-size:14px;color:#555;white-space:pre-line;";
-        modal.appendChild(info);
-        const btns = document.createElement("div");
-        btns.style.cssText = "display:flex;justify:flex-end;gap:12px;";
-        const restartBtn = document.createElement("button");
-        restartBtn.textContent = "\u91CD\u65B0\u5F00\u59CB";
-        restartBtn.style.cssText = "padding:8px 20px;font-size:14px;border:1px solid #ccc;border-radius:4px;background:#fff;cursor:pointer;";
-        const resumeBtn = document.createElement("button");
-        resumeBtn.textContent = "\u6062\u590D\u5BFC\u51FA";
-        resumeBtn.style.cssText = "padding:8px 20px;font-size:14px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;";
-        btns.appendChild(restartBtn);
-        btns.appendChild(resumeBtn);
-        modal.appendChild(btns);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-        const cleanup = () => {
-          document.body.removeChild(overlay);
-        };
-        restartBtn.addEventListener("click", () => {
-          cleanup();
-          resolve("restart");
-        });
-        resumeBtn.addEventListener("click", () => {
-          cleanup();
-          resolve("resume");
-        });
-        overlay.addEventListener("click", (e) => {
-          if (e.target === overlay) {
-            cleanup();
-            resolve("resume");
-          }
+        openDialog(document, {
+          title: "\u68C0\u6D4B\u5230\u5DF2\u6709\u672A\u5B8C\u6210\u7684\u5BFC\u51FA\u4EFB\u52A1",
+          description: `\u5DF2\u6709 ${totalCount} \u6761\u6761\u76EE\uFF08\u5DF2\u5B8C\u6210 ${completedCount}\uFF0C\u5931\u8D25 ${failedCount}\uFF0C\u672A\u6293\u53D6 ${pendingCount}\uFF09\u3002\n\u300C\u6062\u590D\u300D\u53EA\u8865\u6293\u672A\u5B8C\u6210\u7684\u90E8\u5206\uFF1B\u300C\u91CD\u65B0\u5F00\u59CB\u300D\u4F1A\u6E05\u6389\u5168\u90E8\u8FDB\u5EA6\u91CD\u65B0\u6293\u3002`,
+          // 遮罩点击与 ESC 一律按"取消"处理：误点继续抓取 = 白跑一小时，比误点取消危险得多
+          backdrop: "none",
+          contentNodes: [],
+          actions: [
+            { value: "cancel", label: "\u5148\u4E0D\u5BFC\u51FA", kind: "secondary" },
+            { value: "restart", label: "\u91CD\u65B0\u5F00\u59CB", kind: "secondary" },
+            { value: "resume", label: "\u6062\u590D\u5BFC\u51FA", kind: "primary" },
+          ],
+          onClose: (reason, action) => {
+            const value = action && action.value;
+            resolve(value === "restart" ? "restart" : value === "resume" ? "resume" : null);
+          },
         });
       });
     }
-    async function exportAll(sourceId, selectedMedia, mode, state, format) {
+    async function exportAll(sourceId, selectedMedia, mode, state, format, options) {
+      // 阶段 3 新发现（P1-19）：风控 / 用户取消时也会走到这里，
+      // 而旧代码结尾无条件 clearState() —— 等于把"可从断点继续"的承诺当场吃掉：
+      // 剩下的条目还是 pending，存档却没了，下次进来只能从第 0 页重抓。
+      // 所以 partial（本轮没抓完）时必须保留存档，并在状态里说明怎么续。
+      const partial = Boolean(options && options.keepState);
       const items = state.items;
       setOverlayStatus(
         `\u51C6\u5907\u5BFC\u51FA...
@@ -2018,12 +2086,25 @@ import {
           error
         );
       }
-      // 导出已经落盘，断点进度不再需要：无论渲染是否出错都清理，避免下次进入误弹"恢复/重新开始"
-      clearState(
-        sourceId,
-        selectedMedia,
-        mode
-      );
+      // 完整导出：进度已落盘，断点存档不再需要 → 清理，避免下次进入误弹"恢复/重新开始"。
+      // 部分导出（风控/取消）：保留存档，pending 条目留待下轮续抓。
+      if (partial) {
+        const pendingCount = items.filter(
+          (item) => item && (item.fetchStatus === "pending" || item.fetchStatus === "failed")
+        ).length;
+        setOverlayStatus(
+          `\u5DF2\u5BFC\u51FA\u672C\u8F6E\u5B8C\u6210\u7684 ${items.length - pendingCount} \u6761\uFF08\u5171 ${items.length} \u6761\uFF09\u3002\n` +
+            `\u672C\u8F6E\u672A\u6293\u5B8C\uFF0C\u5B58\u6863\u5DF2\u4FDD\u7559\uFF1A\u4E0B\u6B21\u6253\u5F00\u540C\u4E00\u9875\u9762\u70B9\u51FB\u5BFC\u51FA\u5373\u53EF\u7EED\u6293\u3002\n` +
+            (options.reason ? `\u539F\u56E0\uFF1A${options.reason}\n` : "") +
+            (storageNotice ? `${storageNotice}` : "")
+        );
+      } else {
+        clearState(
+          sourceId,
+          selectedMedia,
+          mode
+        );
+      }
       if (renderError || downloadError) {
         const reason = String((downloadError || renderError)?.message || downloadError || renderError);
         setOverlayStatus(
@@ -2032,7 +2113,7 @@ import {
         );
       }
     }
-    async function runExport() {
+    async function runExportFlow() {
       const currentStart = getCurrentStart();
       const payload = getExportPayloadFromUrl();
       const sourceId = payload.sourceId;
@@ -2083,6 +2164,13 @@ import {
             mode,
             state
           );
+        } else if (choice !== "resume") {
+          // 旧代码只判 restart，于是 ESC / 点遮罩 / 「先不导出」都会**悄悄继续抓取**，
+          // 与按钮文案的承诺相反（点"取消"却开始跑一小时）。现在尊重取消意图，存档保持不动。
+          setOverlayStatus(
+            "\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u8FDB\u5165\u672C\u9875\u9762\u4ECD\u53EF\u7EE7\u7EED\u3002"
+          );
+          return;
         }
       }
       if (!Array.isArray(
@@ -2142,6 +2230,8 @@ import {
         noteParseStatus = result.status;
       } else {
         pageItems = parseCurrentPageItems(selectedMedia, mode);
+        // 把限定情况留痕：真机排查"为什么少了 N 条"时第一眼就能看到
+        console.info(`[\u8C46\u74E3\u5BFC\u51FA] ${getListScopeNotice()}`);
       }
 
       // 日记列表解析状态处理
@@ -2164,6 +2254,14 @@ import {
         return;
       }
 
+      // 阶段 3/5：本轮抓取的控制面（取消令牌 + 共享限速闸门 + 并发数）。
+      // 必须在任何 fetchWithRetry 之前建立，才能让列表页与详情页共用同一个闸门。
+      runToken = createCancellationToken();
+      currentRateGate = createRateGate({
+        minStartIntervalMs: RATE_LIMIT_MS,
+        jitterRatio: DETAIL_JITTER_RATIO,
+      });
+      renderCancelButton();
       if (!pageItems.length) {
         if (currentStart === 0) {
           setOverlayStatus(
@@ -2229,7 +2327,7 @@ start=${currentStart}`
           itemsToFetch.push(normalized);
         }
       });
-      const { enriched: newlyEnriched, blocked } = await enrichItemsSequentially(
+      const { enriched: newlyEnriched, blocked, cancelled } = await enrichItemsSequentially(
         itemsToFetch,
         async (currentBatch) => {
           mergeItemsIntoState(
@@ -2263,13 +2361,31 @@ start=${currentStart}`
           `\u9047\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\uFF0C\u5DF2\u505C\u6B62\u7FFB\u9875\u5E76\u5BFC\u51FA\u5DF2\u6709 ${state.items.length} \u6761\u6570\u636e\u3002
 \u539F\u56E0\uFF1A${blocked}`
         );
-        await exportAll(
+        await exportAll(sourceId, selectedMedia, mode, state, format, {
+          keepState: true,
+          reason: blocked,
+        });
+        return;
+      }
+      if (cancelled) {
+        // 阶段 5-b：用户主动停止 → 导出已有数据 + 保留存档 + 不再翻页
+        mergeItemsIntoState(
+          state,
+          [...reusedItems, ...newlyEnriched]
+        );
+        saveState(
           sourceId,
           selectedMedia,
           mode,
-          state,
-          format
+          state
         );
+        setOverlayStatus(
+          `\u5DF2\u505C\u6B62\u672C\u8F6E\u6293\u53D6\uFF0C\u6B63\u5728\u5BFC\u51FA\u5DF2\u5B8C\u6210\u7684 ${state.items.length} \u6761\u6570\u636e\u3002\n\u5B58\u6863\u5DF2\u4FDD\u7559\uFF0C\u4E0B\u6B21\u53EF\u7EED\u6293\u3002`
+        );
+        await exportAll(sourceId, selectedMedia, mode, state, format, {
+          keepState: true,
+          reason: `\u7528\u6237\u505C\u6B62`,
+        });
         return;
       }
       const enrichedItems = [
@@ -2312,6 +2428,18 @@ start=${currentStart}`
         state,
         format
       );
+    }
+    /**
+     * runExport 的唯一职责：保证本轮的控制面（取消令牌 / 限速闸门 / 停止按钮）
+     * 在任何退出路径下都被回收 —— 包括 throw 与 location.href 翻页。
+     * 留着旧令牌会让下一次导出立刻被上一次的 cancelled 状态误判为"已取消"。
+     */
+    async function runExport() {
+      try {
+        await runExportFlow();
+      } finally {
+        clearRunControls();
+      }
     }
     if (isHomepage()) {
       injectHomepageLinks();
