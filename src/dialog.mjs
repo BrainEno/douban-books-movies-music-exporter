@@ -428,6 +428,99 @@ export function createCheckboxList(doc, config = {}) {
  *   - requiredIds 永远并回（否则恢复出一份缺关键列的选择）
  *   - 剔除后为空集 → 视为无记忆（回落到默认全选），不要给用户一份空表
  */
+/**
+ * 决定"格式勾选框打开时应该勾上哪些"。
+ *
+ * 优先级是本轮修的产品级缺陷：旧实现只要 localStorage 有历史就无条件用历史，
+ * 于是用户在面板下拉里明确选了「只导出 Notion CSV」，弹窗却按上次记录勾上 5 个格式 ——
+ * 等于"点错一个格式就会顺带导出其他格式"（多下几个文件，用户还以为只导了一个）。
+ *
+ * 规则（从高到低）：
+ *   1. explicit：本次操作明确带进来的格式（面板下拉的值）→ 一定赢
+ *   2. remembered：v2 存档（schemaVersion 相符）
+ *   3. legacy：旧版存档（裸数组 / 逗号串 / 单字符串 / 已改名的键值）
+ *   4. defaults：首次使用
+ *
+ * @param {{allKeys:string[], explicit?:string|null, remembered?:Set<string>|null,
+ *          legacy?:string[]|null, defaults?:string[]|((string[])=>string[])}} input
+ * @returns {{values:Set<string>, source:'explicit'|'history'|'legacy'|'default'}}
+ *          纯函数：不碰 storage、不抛异常（脏输入按"不可用"处理）。
+ */
+export function resolveFormatSelection(input = {}) {
+  const allKeys = Array.isArray(input.allKeys) ? input.allKeys : [];
+  const all = new Set(allKeys);
+  const toSet = (list) => {
+    const out = new Set();
+    for (const k of list || []) if (all.has(k)) out.add(k);
+    return out;
+  };
+  // 默认值同样要过一遍合法集：调用方给的 defaults 可能来自旧快照（含已删除的格式），
+  // 直接返回会得到"勾了但不存在"的选择，确认后写回存档就变成脏数据。
+  const fallbackDefault = () =>
+    toSet(typeof input.defaults === 'function' ? input.defaults(allKeys) : allKeys);
+
+  const explicit = input.explicit ? String(input.explicit) : '';
+  if (explicit && all.has(explicit)) return { values: new Set([explicit]), source: 'explicit' };
+
+  const remembered = input.remembered instanceof Set ? toSet([...input.remembered]) : toSet(input.remembered);
+  if (remembered.size) return { values: remembered, source: 'history' };
+
+  const legacy = toSet(input.legacy);
+  if (legacy.size) return { values: legacy, source: 'legacy' };
+
+  return { values: fallbackDefault(), source: 'default' };
+}
+
+/**
+ * 读旧版格式偏好（升级兼容）。
+ *
+ * 为什么要专门处理：历史版本往同一个 key 里写过 **裸数组**（`["csv","json"]`）、
+ * **逗号串**（`"csv,json"`）、**单个字符串**（`"csv"`），以及已经改名/删掉的格式值
+ * （如早期的 `csv` → 现在的 `spreadsheet`）。createSelectionMemory 只认 v2 的
+ * `{schemaVersion, values}` 结构，遇到这些一律当"没有记忆"，
+ * 于是老用户的偏好会被无声清空。
+ *
+ * @param {unknown} raw JSON.parse 之后的值（或字符串）
+ * @param {string[]} allKeys 当前合法的格式键
+ * @param {Record<string,string>} [aliases] 旧键 → 新键
+ * @returns {string[]} 过滤+改名后的键列表（可能为空，表示确实没有可用记忆）
+ */
+export function normalizeLegacyFormatSelection(raw, allKeys = [], aliases = {}) {
+  const all = new Set(allKeys);
+  const push = (out, value) => {
+    const mapped = aliases[value] !== undefined ? aliases[value] : value;
+    if (all.has(mapped) && !out.includes(mapped)) out.push(mapped);
+  };
+  if (raw == null) return [];
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const v of raw) if (typeof v === 'string') push(out, v);
+    return out;
+  }
+  if (typeof raw === 'string') {
+    // 可能是 "csv,json"，也可能是 '["csv"]'（早期写成字符串套 JSON 的形态）
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        return normalizeLegacyFormatSelection(JSON.parse(trimmed), allKeys, aliases);
+      } catch (_) {
+        return [];
+      }
+    }
+    const out = [];
+    for (const part of trimmed.split(',')) {
+      const v = part.trim();
+      if (v) push(out, v);
+    }
+    return out;
+  }
+  if (typeof raw === 'object') {
+    // v2 结构（{schemaVersion, values}）也走这里，方便调用方一次性归一
+    if (Array.isArray(raw.values)) return normalizeLegacyFormatSelection(raw.values, allKeys, aliases);
+  }
+  return [];
+}
+
 export function createSelectionMemory(storage, config = {}) {
   const { key, schemaVersion = 1, requiredIds = [], onNotice = null } = config;
 

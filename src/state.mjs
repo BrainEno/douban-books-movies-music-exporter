@@ -45,8 +45,19 @@ export const PERSIST_LEVELS = ['full', 'lite', 'minimal'];
 /**
  * lite 级剥离的字段：这些字段体积最大（详情页原始信息、Markdown 正文、纯文本正文），
  * 但对"续抓索引"不是必需的。JSON 备份走内存里的完整条目，不受影响。
+ *
+ * ⚠️ 例外：广播（broadcast）。书影音条目的正文可以从详情页**再抓回来**，
+ * 而广播的正文只存在于列表页 —— 剥离它就等于"续抓完成后导出一份没有内容的广播"，
+ * 用户无法通过重抓找回（原帖可能已被删除）。所以广播正文改为**截断保留**，
+ * 见 BROADCAST_BODY_* 与 slimItem 里的分支。
  */
 export const LITE_EXCLUDED_FIELDS = ['rawInfo', 'bodyMarkdown', 'bodyText', 'intro'];
+
+/** 广播正文在各档位的保留上限（字符）。数值来自"一条广播通常在几百字以内"：
+ *  4000 字已覆盖绝大多数长文，又能让 1000 条广播的 lite 载荷保持在 MB 以下。 */
+export const BROADCAST_BODY_KEEP = { full: Infinity, lite: 4000, minimal: 300 };
+/** 截断标记字段：导出层/用户据此知道这条正文不完整（绝不静默冒充全文） */
+export const BROADCAST_BODY_TRUNCATED_FIELD = 'bodyTruncated';
 
 /**
  * minimal 级只保留这些字段——够用来做两件事：**续抓去重**（media + subjectId + fetchStatus）
@@ -136,6 +147,10 @@ export function readState(storage, key, { onCorrupted } = {}) {
   // 读回来的条目补齐 media / mediaType，兼容历史存档（旧存档里日记条目只有 mediaType）
   result.state.items = (result.state.items || []).map((item) => withMediaTypeAliases(item));
   if (!result.state.persistLevel) result.state.persistLevel = 'full';
+  // 广播流程元数据补齐形状：手改/旧版存档缺这块时给空壳，而不是让下游到处判 undefined
+  if (result.state.broadcast && typeof result.state.broadcast === 'object') {
+    if (!Array.isArray(result.state.broadcast.pages)) result.state.broadcast.pages = [];
+  }
   return result.state;
 }
 
@@ -152,6 +167,7 @@ function truncateChars(value, max) {
 
 export function slimItem(item, level) {
   if (level === 'full') return item;
+  const isBroadcast = resolveItemMediaType(item) === 'broadcast';
   if (level === 'minimal') {
     const out = {};
     MINIMAL_FIELDS.forEach((field) => {
@@ -170,21 +186,61 @@ export function slimItem(item, level) {
       }
       out[field] = item[field];
     });
+    if (isBroadcast && item.bodyMarkdown) {
+      const cap = BROADCAST_BODY_KEEP.minimal;
+      const body = String(item.bodyMarkdown);
+      out.bodyMarkdown = truncateChars(body, cap);
+      if (out.bodyMarkdown.length < body.length) out[BROADCAST_BODY_TRUNCATED_FIELD] = true;
+    }
     out.persistLevel = 'minimal';
     return out;
   }
   // level === 'lite'
   const out = {};
   Object.keys(item).forEach((field) => {
-    if (LITE_EXCLUDED_FIELDS.includes(field)) return;
+    if (LITE_EXCLUDED_FIELDS.includes(field)) {
+      // 广播正文走截断保留（理由见 LITE_EXCLUDED_FIELDS 上方注释）
+      if (isBroadcast && field === 'bodyMarkdown' && item.bodyMarkdown) {
+        const cap = BROADCAST_BODY_KEEP.lite;
+        const body = String(item.bodyMarkdown);
+        out.bodyMarkdown = truncateChars(body, cap);
+        if (out.bodyMarkdown.length < body.length) out[BROADCAST_BODY_TRUNCATED_FIELD] = true;
+      }
+      return;
+    }
     out[field] = item[field];
   });
   out.persistLevel = 'lite';
   return out;
 }
 
+/**
+ * 各档保留多少页的"翻页证据"。
+ *
+ * 上限的依据是 decideStopPaging 只需要**最后连续 N 页**（默认 N=2）来判断早停，
+ * 再多留纯属浪费配额；但也不能只留 1 页 —— 那样降级一次就把判定依据削没了，
+ * 于是第 2 页之后永远攒不够证据，用户只能一页页翻到底。
+ */
+export const FLOW_PAGE_KEEP = { full: 60, lite: 4, minimal: 3 };
+
+/**
+ * 流程元数据（时间筛选范围 + 每页证据）的降级视图。
+ * 非广播流程没有这块，返回 null 让调用方直接省略字段（旧存档形状不变）。
+ */
+export function toPersistedFlow(flow, level = 'full') {
+  if (!flow || typeof flow !== 'object') return null;
+  const keep = FLOW_PAGE_KEEP[level] ?? FLOW_PAGE_KEEP.full;
+  const pages = Array.isArray(flow.pages) ? flow.pages.slice(-keep) : [];
+  const out = { pages };
+  if (flow.filter) out.filter = flow.filter;
+  if (flow.filterLabel) out.filterLabel = flow.filterLabel;
+  if (flow.stoppedReason) out.stoppedReason = flow.stoppedReason;
+  return out;
+}
+
 export function toPersistedState(state, level = 'full') {
   const items = (state.items || []).map((item) => slimItem(item, level));
+  const flow = toPersistedFlow(state.broadcast, level);
   return {
     runId: state.runId,
     sourceId: state.sourceId,
@@ -196,6 +252,8 @@ export function toPersistedState(state, level = 'full') {
     visitedStarts: [...(state.visitedStarts || [])],
     persistLevel: level,
     storageWarning: state.storageWarning || '',
+    // 广播流程专用（时间筛选 + 早停证据）；其它流程这里是 undefined，字段直接不写
+    ...(flow ? { broadcast: flow } : {}),
   };
 }
 

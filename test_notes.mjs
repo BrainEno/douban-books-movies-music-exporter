@@ -98,7 +98,7 @@ function assertThrows(fn, msg) {
 console.log('\n===== 豆瓣日记导出 - 自动化测试（调用生产代码 src/note-parser.mjs） =====\n');
 
 // --- A.1 列表解析能识别所有样本条目 ---
-test('A.1 列表解析能识别所有样本条目', () => {
+await test('A.1 列表解析能识别所有样本条目', () => {
   const doc = parseHTML(noteListHTML);
   const { items, status } = parseNoteItems(doc, 'note');
   assertEqual(status, PARSE_STATUS.OK, '状态应为 OK');
@@ -106,7 +106,7 @@ test('A.1 列表解析能识别所有样本条目', () => {
 });
 
 // --- A.2 每篇日记的 ID 唯一且正确 ---
-test('A.2 每篇日记的 ID 唯一且正确', () => {
+await test('A.2 每篇日记的 ID 唯一且正确', () => {
   const doc = parseHTML(noteListHTML);
   const { items } = parseNoteItems(doc, 'note');
   const ids = items.map((i) => i.subjectId);
@@ -118,7 +118,7 @@ test('A.2 每篇日记的 ID 唯一且正确', () => {
 });
 
 // --- A.3 日期解析正确 ---
-test('A.3 日期解析正确', () => {
+await test('A.3 日期解析正确', () => {
   const doc = parseHTML(noteListHTML);
   const { items } = parseNoteItems(doc, 'note');
   const item1001 = items.find((i) => i.subjectId === '1001');
@@ -128,7 +128,7 @@ test('A.3 日期解析正确', () => {
 });
 
 // --- A.4 标题和发布时间分别提取，不混淆 ---
-test('A.4 标题和发布时间分别提取', () => {
+await test('A.4 标题和发布时间分别提取', () => {
   const doc = parseHTML(noteListHTML);
   const { items } = parseNoteItems(doc, 'note');
   const item1001 = items.find((i) => i.subjectId === '1001');
@@ -138,7 +138,7 @@ test('A.4 标题和发布时间分别提取', () => {
 });
 
 // --- A.5 兼容没有摘要、没有标签的日记 ---
-test('A.5 兼容没有摘要、没有标签的日记', () => {
+await test('A.5 兼容没有摘要、没有标签的日记', () => {
   const doc = parseHTML(noteListHTML);
   const { items } = parseNoteItems(doc, 'note');
   const item1003 = items.find((i) => i.subjectId === '1003');
@@ -148,7 +148,7 @@ test('A.5 兼容没有摘要、没有标签的日记', () => {
 });
 
 // --- A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态 ---
-test('A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态', () => {
+await test('A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态', () => {
   const emptyDoc = parseHTML('<html><body></body></html>');
   const { items, status } = parseNoteItems(emptyDoc, 'note');
   assertEqual(items.length, 0, '无列表容器应返回空数组');
@@ -156,7 +156,7 @@ test('A.6 无列表容器页面应返回 STRUCTURE_MISMATCH 状态', () => {
 });
 
 // --- A.7 重复 ID 去重 ---
-test('A.7 重复 ID 去重', () => {
+await test('A.7 重复 ID 去重', () => {
   const dupHTML = `
     <html><body>
       <div class="note-container" id="note-1001">
@@ -179,7 +179,7 @@ test('A.7 重复 ID 去重', () => {
 });
 
 // --- A.8 不同 URL 格式（相对/绝对链接） ---
-test('A.8 不同 URL 格式正确解析', () => {
+await test('A.8 不同 URL 格式正确解析', () => {
   const urlHTML = `
     <html><body>
       <div class="note-container" id="note-2001">
@@ -197,7 +197,7 @@ test('A.8 不同 URL 格式正确解析', () => {
 
 
 // --- A.9 未知页面结构（无列表容器）应返回 structure-mismatch ---
-test('A.9 未知页面结构应返回 structure-mismatch 状态', () => {
+await test('A.9 未知页面结构应返回 structure-mismatch 状态', () => {
   const unknownDoc = parseHTML('<html><body><div>未知页面内容</div></body></html>');
   const { items, status } = parseNoteItems(unknownDoc, 'note');
   assertEqual(items.length, 0, '未知页面应返回空数组');
@@ -205,7 +205,7 @@ test('A.9 未知页面结构应返回 structure-mismatch 状态', () => {
 });
 
 // --- A.10 真正登录页面应返回 blocked 状态 ---
-test('A.10 真正登录页面应返回 blocked 状态', () => {
+await test('A.10 真正登录页面应返回 blocked 状态', () => {
   const blockedDoc = parseHTML(noteLoginBlockedHTML);
   const { items, status } = parseNoteItems(blockedDoc, 'note');
   assertEqual(items.length, 0, '登录页面应返回空数组');
@@ -213,7 +213,7 @@ test('A.10 真正登录页面应返回 blocked 状态', () => {
 });
 
 // --- A.11 容器存在但无条目（真正的空列表）应返回 EMPTY 状态 ---
-test('A.11 容器存在但无条目应返回 EMPTY 状态', () => {
+await test('A.11 容器存在但无条目应返回 EMPTY 状态', () => {
   const emptyListHTML = `
     <html><body>
       <div class="note-container" id="note-9999"></div>
@@ -225,7 +225,7 @@ test('A.11 容器存在但无条目应返回 EMPTY 状态', () => {
 });
 
 // --- A.12 正常日记摘要包含“登录”不应误判 BLOCKED ---
-test('A.12 日记摘要包含登录关键词应正常解析', () => {
+await test('A.12 日记摘要包含登录关键词应正常解析', () => {
   const html = `
     <html><body>
       <div class="note-container" id="note-3001">
@@ -244,7 +244,7 @@ test('A.12 日记摘要包含登录关键词应正常解析', () => {
 });
 
 // --- A.13 正常日记摘要包含“异常”不应误判 BLOCKED ---
-test('A.13 日记摘要包含异常关键词应正常解析', () => {
+await test('A.13 日记摘要包含异常关键词应正常解析', () => {
   const html = `
     <html><body>
       <div class="note-container" id="note-3002">
@@ -263,7 +263,7 @@ test('A.13 日记摘要包含异常关键词应正常解析', () => {
 });
 
 // --- A.14 正常日记摘要包含“验证码”不应误判 BLOCKED ---
-test('A.14 日记摘要包含验证码关键词应正常解析', () => {
+await test('A.14 日记摘要包含验证码关键词应正常解析', () => {
   const html = `
     <html><body>
       <div class="note-container" id="note-3003">
@@ -282,7 +282,7 @@ test('A.14 日记摘要包含验证码关键词应正常解析', () => {
 });
 
 // --- A.15 正常日记标题包含“账号密码”不应误判 BLOCKED ---
-test('A.15 日记标题包含账号密码关键词应正常解析', () => {
+await test('A.15 日记标题包含账号密码关键词应正常解析', () => {
   const html = `
     <html><body>
       <div class="note-container" id="note-3004">
@@ -301,7 +301,7 @@ test('A.15 日记标题包含账号密码关键词应正常解析', () => {
 });
 
 // --- A.16 真正验证码页面应返回 blocked 状态 ---
-test('A.16 真正验证码页面应返回 blocked 状态', () => {
+await test('A.16 真正验证码页面应返回 blocked 状态', () => {
   const captchaHTML = `
     <html><body>
       <form action="/passport/login">
@@ -321,7 +321,7 @@ test('A.16 真正验证码页面应返回 blocked 状态', () => {
 // ============================================================
 
 // --- B.1 详情解析返回完整元数据 ---
-test('B.1 详情解析返回完整元数据', () => {
+await test('B.1 详情解析返回完整元数据', () => {
   const doc = parseHTML(noteDetailHTML);
   const item = { subjectId: '1001', link: 'https://www.douban.com/note/1001/' };
   const result = parseNoteDetail(doc, item);
@@ -334,7 +334,7 @@ test('B.1 详情解析返回完整元数据', () => {
 });
 
 // --- B.2 正文段落没有丢失 ---
-test('B.2 正文段落没有丢失', () => {
+await test('B.2 正文段落没有丢失', () => {
   const doc = parseHTML(noteDetailHTML);
   const item = { subjectId: '1001', link: 'https://www.douban.com/note/1001/' };
   const result = parseNoteDetail(doc, item);
@@ -359,7 +359,7 @@ test('B.2 正文段落没有丢失', () => {
 });
 
 // --- B.3 图片和视频引用没有丢失 ---
-test('B.3 图片和视频引用没有丢失', () => {
+await test('B.3 图片和视频引用没有丢失', () => {
   const doc = parseHTML(noteDetailHTML);
   const item = { subjectId: '1001', link: 'https://www.douban.com/note/1001/' };
   const result = parseNoteDetail(doc, item);
@@ -371,7 +371,7 @@ test('B.3 图片和视频引用没有丢失', () => {
 });
 
 // --- B.4 书影音链接没有丢失 ---
-test('B.4 书影音链接没有丢失', () => {
+await test('B.4 书影音链接没有丢失', () => {
   const doc = parseHTML(noteDetailHTML);
   const item = { subjectId: '1001', link: 'https://www.douban.com/note/1001/' };
   const result = parseNoteDetail(doc, item);
@@ -388,7 +388,7 @@ test('B.4 书影音链接没有丢失', () => {
 });
 
 // --- B.5 多图日记测试 ---
-test('B.5 多图日记图片引用', () => {
+await test('B.5 多图日记图片引用', () => {
   const doc = parseHTML(noteDetailImagesHTML);
   const item = { subjectId: '9999', link: 'https://www.douban.com/note/9999/' };
   const result = parseNoteDetail(doc, item);
@@ -397,14 +397,14 @@ test('B.5 多图日记图片引用', () => {
 });
 
 // --- B.6 登录验证页面被检测 ---
-test('B.6 登录验证页面被检测并抛出错误', () => {
+await test('B.6 登录验证页面被检测并抛出错误', () => {
   const doc = parseHTML(noteLoginBlockedHTML);
   const blocked = isBlockedResponse(doc);
   assertEqual(blocked, true, '应检测到登录/验证页面');
 });
 
 // --- B.7 空正文处理 ---
-test('B.7 空正文（容器存在但内容为空）应标记为完成', () => {
+await test('B.7 空正文（容器存在但内容为空）应标记为完成', () => {
   const emptyDoc = parseHTML('<html><head><title>空日记</title></head><body><h1>空标题</h1><div class="content"></div></body></html>');
   const item = { subjectId: '8888', link: 'https://www.douban.com/note/8888/' };
   const result = parseNoteDetail(emptyDoc, item);
@@ -414,7 +414,7 @@ test('B.7 空正文（容器存在但内容为空）应标记为完成', () => {
 });
 
 // --- B.7b 正文容器不存在应标记为失败 ---
-test('B.7b 正文容器不存在应标记为失败', () => {
+await test('B.7b 正文容器不存在应标记为失败', () => {
   const noContainerDoc = parseHTML('<html><head><title>无容器日记</title></head><body><h1>有标题</h1></body></html>');
   const item = { subjectId: '8889', link: 'https://www.douban.com/note/8889/' };
   const result = parseNoteDetail(noContainerDoc, item);
@@ -423,7 +423,7 @@ test('B.7b 正文容器不存在应标记为失败', () => {
 });
 
 // --- B.8 标题缺失应标记为失败 ---
-test('B.8 标题缺失应标记为失败', () => {
+await test('B.8 标题缺失应标记为失败', () => {
   // 有内容容器但没有标题容器
   const noTitleDoc = parseHTML('<html><body><div class="content">有正文但无标题</div></body></html>');
   const item = { subjectId: '7777', link: 'https://www.douban.com/note/7777/' };
@@ -434,7 +434,7 @@ test('B.8 标题缺失应标记为失败', () => {
 });
 
 // --- B.9 页面 DOM 结构变化时的容错 ---
-test('B.9 未知页面结构不应崩溃，应标记为失败', () => {
+await test('B.9 未知页面结构不应崩溃，应标记为失败', () => {
   // 有标题但没有正文容器
   const weirdDoc = parseHTML('<html><body><h1>有标题</h1><random-tag>奇怪内容</random-tag></body></html>');
   const item = { subjectId: '6666', link: 'https://www.douban.com/note/6666/' };
@@ -449,7 +449,7 @@ test('B.9 未知页面结构不应崩溃，应标记为失败', () => {
 // ============================================================
 
 // --- C.1 YAML 转义 ---
-test('C.1 YAML frontmatter 值转义', () => {
+await test('C.1 YAML frontmatter 值转义', () => {
   assertEqual(yamlEscape('普通值'), '普通值');
   // 双引号使用反斜杠转义（YAML 规范）
   const escapedQuote = yamlEscape('包含"引号"');
@@ -474,7 +474,7 @@ test('C.1 YAML frontmatter 值转义', () => {
 });
 
 // --- C.2 文件名清理 ---
-test('C.2 文件名清理和重复处理', () => {
+await test('C.2 文件名清理和重复处理', () => {
   const name1 = sanitizeFileName('正常标题', '1001', 0);
   assertEqual(name1, '正常标题-1001.md');
 
@@ -491,7 +491,7 @@ test('C.2 文件名清理和重复处理', () => {
 });
 
 // --- C.3 elementToMarkdown 保留段落 ---
-test('C.3 elementToMarkdown 保留段落结构', () => {
+await test('C.3 elementToMarkdown 保留段落结构', () => {
   const htmlDoc = parseHTML('<div><p>第一段</p><p>第二段</p></div>');
   const contentEl = qs('div', htmlDoc);
   const md = elementToMarkdown(contentEl);
@@ -502,7 +502,7 @@ test('C.3 elementToMarkdown 保留段落结构', () => {
 });
 
 // --- C.4 elementToMarkdown 处理图片和链接 ---
-test('C.4 elementToMarkdown 处理图片和链接', () => {
+await test('C.4 elementToMarkdown 处理图片和链接', () => {
   const htmlDoc = parseHTML(
     '<div><img src="https://example.com/img.jpg" alt="测试图片"><a href="/note/123/">关联日记</a></div>',
   );
@@ -517,7 +517,7 @@ test('C.4 elementToMarkdown 处理图片和链接', () => {
 // ============================================================
 
 // --- D.1 日记详情请求失败时不会伪装成成功 ---
-test('D.1 失败状态不应被伪装为 completed', () => {
+await test('D.1 失败状态不应被伪装为 completed', () => {
   const item = {
     media: 'note',
     subjectId: '9999',
@@ -531,7 +531,7 @@ test('D.1 失败状态不应被伪装为 completed', () => {
 });
 
 // --- D.2 book/movie/music 仍然使用旧解析器（结构测试） ---
-test('D.2 非 note 类型不应调用 parseNoteDetail', () => {
+await test('D.2 非 note 类型不应调用 parseNoteDetail', () => {
   const mediaTypes = ['book', 'movie', 'music', 'note'];
   const noteTypes = mediaTypes.filter((m) => m === 'note');
   const nonNoteTypes = mediaTypes.filter((m) => m !== 'note');
@@ -540,7 +540,7 @@ test('D.2 非 note 类型不应调用 parseNoteDetail', () => {
 });
 
 // --- D.3 重复分页不会生成重复日记 ---
-test('D.3 重复分页不会生成重复日记', () => {
+await test('D.3 重复分页不会生成重复日记', () => {
   const seen = new Set();
   const items = [
     { subjectId: '1001', title: 'A' },

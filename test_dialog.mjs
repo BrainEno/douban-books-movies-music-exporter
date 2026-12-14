@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { openDialog, createCheckboxList, createSelectionMemory, getFocusableElements, CLOSE_REASON, DIALOG_Z_INDEX } from './src/dialog.mjs';
+import { openDialog, createCheckboxList, createSelectionMemory, getFocusableElements, CLOSE_REASON, DIALOG_Z_INDEX, resolveFormatSelection, normalizeLegacyFormatSelection } from './src/dialog.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -47,7 +47,7 @@ function keyEvent(doc, key, opts = {}) {
 // A. 结构与语义
 // ============================================================
 
-test('A.1 对话框带 role/aria-modal/aria-labelledby/aria-describedby 与 tabindex', () => {
+await test('A.1 对话框带 role/aria-modal/aria-labelledby/aria-describedby 与 tabindex', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: '选择要导出的字段', description: '取消勾选不需要的字段' });
   assert.equal(d.panel.getAttribute('role'), 'dialog');
@@ -59,7 +59,7 @@ test('A.1 对话框带 role/aria-modal/aria-labelledby/aria-describedby 与 tabi
   assert.equal(d.overlay.style.zIndex, String(DIALOG_Z_INDEX));
 });
 
-test('A.2 标题渲染为 h3（沿用既有选择器与可见层级）', () => {
+await test('A.2 标题渲染为 h3（沿用既有选择器与可见层级）', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: '选择要导出的文件格式' });
   const h3 = d.panel.querySelector('h3');
@@ -68,7 +68,7 @@ test('A.2 标题渲染为 h3（沿用既有选择器与可见层级）', () => {
   assert.equal(h3.id, d.titleId);
 });
 
-test('A.3 contentNodes 插入到正文容器，动作按钮在正文之后', () => {
+await test('A.3 contentNodes 插入到正文容器，动作按钮在正文之后', () => {
   const doc = makeDoc();
   const p = doc.createElement('p');
   p.textContent = '已有 12 条条目';
@@ -78,7 +78,7 @@ test('A.3 contentNodes 插入到正文容器，动作按钮在正文之后', () 
   assert.equal(order[order.length - 1], true, '动作区应是最后一个子节点');
 });
 
-test('A.4 传入 HTML 字符串不会被当成节点插入（不给 innerHTML 留口子）', () => {
+await test('A.4 传入 HTML 字符串不会被当成节点插入（不给 innerHTML 留口子）', () => {
   const doc = makeDoc();
   const d = openDialog(doc, {
     title: 't',
@@ -90,7 +90,7 @@ test('A.4 传入 HTML 字符串不会被当成节点插入（不给 innerHTML �
   assert.equal(d.body.textContent, '', '字符串不该以文本形式落地');
 });
 
-test('A.5 close() 后遮罩从文档移除，closed() 为真且重复关闭只回调一次', () => {
+await test('A.5 close() 后遮罩从文档移除，closed() 为真且重复关闭只回调一次', () => {
   const doc = makeDoc();
   const reasons = [];
   const d = openDialog(doc, { title: 't', onClose: (r) => reasons.push(r) });
@@ -105,7 +105,7 @@ test('A.5 close() 后遮罩从文档移除，closed() 为真且重复关闭只�
 // B. 焦点管理
 // ============================================================
 
-test('B.1 打开后聚焦第一个可聚焦控件', () => {
+await test('B.1 打开后聚焦第一个可聚焦控件', () => {
   const doc = makeDoc();
   const btn = doc.getElementById('opener');
   btn.focus();
@@ -113,7 +113,7 @@ test('B.1 打开后聚焦第一个可聚焦控件', () => {
   assert.equal(doc.activeElement, d.buttons[0], '焦点应进入对话框');
 });
 
-test('B.2 焦点在最后一个控件时 Tab 绕回第一个（焦点陷阱）', () => {
+await test('B.2 焦点在最后一个控件时 Tab 绕回第一个（焦点陷阱）', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: 't', actions: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] });
   const last = d.buttons[d.buttons.length - 1];
@@ -123,7 +123,7 @@ test('B.2 焦点在最后一个控件时 Tab 绕回第一个（焦点陷阱）',
   assert.equal(doc.activeElement, d.buttons[0], 'Tab 不该跑到对话框外面');
 });
 
-test('B.3 焦点在第一个控件时 Shift+Tab 绕到最后一个', () => {
+await test('B.3 焦点在第一个控件时 Shift+Tab 绕到最后一个', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: 't', actions: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] });
   d.buttons[0].focus();
@@ -132,7 +132,7 @@ test('B.3 焦点在第一个控件时 Shift+Tab 绕到最后一个', () => {
   assert.equal(doc.activeElement, d.buttons[d.buttons.length - 1]);
 });
 
-test('B.4 焦点漏到页面背后时，Tab 会把它抓回对话框内', () => {
+await test('B.4 焦点漏到页面背后时，Tab 会把它抓回对话框内', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: 't', actions: [{ value: 'a', label: 'A' }], initialFocusFirst: false });
   doc.getElementById('opener').focus();
@@ -142,7 +142,7 @@ test('B.4 焦点漏到页面背后时，Tab 会把它抓回对话框内', () => 
   assert.equal(doc.activeElement, d.buttons[0], '绝不能让 Tab 停留在页面背后');
 });
 
-test('B.5 关闭后焦点归还给触发元素', () => {
+await test('B.5 关闭后焦点归还给触发元素', () => {
   const doc = makeDoc();
   const opener = doc.getElementById('opener');
   opener.focus();
@@ -152,7 +152,7 @@ test('B.5 关闭后焦点归还给触发元素', () => {
   assert.equal(doc.activeElement, opener, '键盘用户不该掉回页面顶部');
 });
 
-test('B.6 触发元素已被移除时关闭不崩（焦点回退到 body）', () => {
+await test('B.6 触发元素已被移除时关闭不崩（焦点回退到 body）', () => {
   const doc = makeDoc();
   const opener = doc.getElementById('opener');
   opener.focus();
@@ -162,7 +162,7 @@ test('B.6 触发元素已被移除时关闭不崩（焦点回退到 body）', ()
   assert.equal(d.closed(), true);
 });
 
-test('B.7 getFocusableElements 跳过 disabled 与 aria-hidden 元素', () => {
+await test('B.7 getFocusableElements 跳过 disabled 与 aria-hidden 元素', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: 't' });
   const box = doc.createElement('div');
@@ -179,7 +179,7 @@ test('B.7 getFocusableElements 跳过 disabled 与 aria-hidden 元素', () => {
 // C. ESC 与遮罩
 // ============================================================
 
-test('C.1 ESC 关闭并回报 reason=escape', () => {
+await test('C.1 ESC 关闭并回报 reason=escape', () => {
   const doc = makeDoc();
   let got = null;
   const d = openDialog(doc, { title: 't', onClose: (r) => (got = r) });
@@ -188,7 +188,7 @@ test('C.1 ESC 关闭并回报 reason=escape', () => {
   assert.equal(d.closed(), true);
 });
 
-test('C.2 escapable=false 时 ESC 不关闭（避免误按丢掉已勾好的字段）', () => {
+await test('C.2 escapable=false 时 ESC 不关闭（避免误按丢掉已勾好的字段）', () => {
   const doc = makeDoc();
   let closed = false;
   const d = openDialog(doc, { title: 't', escapable: false, onClose: () => (closed = true) });
@@ -197,7 +197,7 @@ test('C.2 escapable=false 时 ESC 不关闭（避免误按丢掉已勾好的字�
   assert.equal(d.closed(), false);
 });
 
-test('C.3 backdrop=close：点遮罩关闭，点面板内部不关闭', () => {
+await test('C.3 backdrop=close：点遮罩关闭，点面板内部不关闭', () => {
   const doc = makeDoc();
   const reasons = [];
   const d = openDialog(doc, { title: 't', onClose: (r) => reasons.push(r) });
@@ -207,7 +207,7 @@ test('C.3 backdrop=close：点遮罩关闭，点面板内部不关闭', () => {
   assert.deepEqual(reasons, [CLOSE_REASON.BACKDROP]);
 });
 
-test('C.4 backdrop=none：点遮罩不关闭（断点恢复框必须如此，误点等于继续抓取）', () => {
+await test('C.4 backdrop=none：点遮罩不关闭（断点恢复框必须如此，误点等于继续抓取）', () => {
   const doc = makeDoc();
   let closed = false;
   const d = openDialog(doc, { title: 't', backdrop: 'none', onClose: () => (closed = true) });
@@ -220,7 +220,7 @@ test('C.4 backdrop=none：点遮罩不关闭（断点恢复框必须如此，误
 // D. 动作按钮与 busy 态
 // ============================================================
 
-test('D.1 点击动作按钮携带 value 关闭', () => {
+await test('D.1 点击动作按钮携带 value 关闭', () => {
   const doc = makeDoc();
   const seen = [];
   const d = openDialog(doc, {
@@ -235,7 +235,7 @@ test('D.1 点击动作按钮携带 value 关闭', () => {
   assert.deepEqual(seen, [[CLOSE_REASON.ACTION, 'ok']]);
 });
 
-test('D.2 primary 动作带 data-dbx-primary 标记（样式与"默认动作"可被测试/屏幕阅读器识别）', () => {
+await test('D.2 primary 动作带 data-dbx-primary 标记（样式与"默认动作"可被测试/屏幕阅读器识别）', () => {
   const doc = makeDoc();
   const d = openDialog(doc, {
     title: 't',
@@ -248,7 +248,7 @@ test('D.2 primary 动作带 data-dbx-primary 标记（样式与"默认动作"可
   assert.equal(d.buttons[1].getAttribute('data-dbx-primary'), '1');
 });
 
-test('D.3 setBusy 禁用全部按钮并标 aria-busy，恢复时不动原本就禁用的按钮', () => {
+await test('D.3 setBusy 禁用全部按钮并标 aria-busy，恢复时不动原本就禁用的按钮', () => {
   const doc = makeDoc();
   const d = openDialog(doc, { title: 't', actions: [{ value: 'a', label: 'A' }] });
   const extra = doc.createElement('button');
@@ -276,19 +276,19 @@ const fieldOptions = [
   { key: 'intro', label: '简介 / Intro' },
 ];
 
-test('E.1 默认全选，selectedValues 与 options 顺序一致', () => {
+await test('E.1 默认全选，selectedValues 与 options 顺序一致', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions });
   assert.deepEqual(cbl.selectedValues(), fieldOptions.map((o) => o.key));
 });
 
-test('E.2 传入 checked 时按指定集合初始化，required 仍强制勾选', () => {
+await test('E.2 传入 checked 时按指定集合初始化，required 仍强制勾选', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions, checked: ['year'] });
   assert.deepEqual(cbl.selectedValues(), ['title', 'link', 'year'], '必需项不能被初始集合漏掉');
 });
 
-test('E.3 全不选 / 反选都不会清掉必需项（否则 Notion 导入缺关键列）', () => {
+await test('E.3 全不选 / 反选都不会清掉必需项（否则 Notion 导入缺关键列）', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions });
   cbl.setAll(false);
@@ -299,7 +299,7 @@ test('E.3 全不选 / 反选都不会清掉必需项（否则 Notion 导入缺�
   assert.equal(cbl.count().selected, 5);
 });
 
-test('E.4 required 项渲染为 disabled + 文案标注 (必需)', () => {
+await test('E.4 required 项渲染为 disabled + 文案标注 (必需)', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions });
   const titleInput = cbl.inputs.find((i) => i.value === 'title');
@@ -310,14 +310,14 @@ test('E.4 required 项渲染为 disabled + 文案标注 (必需)', () => {
   assert.equal(yearInput.disabled, false);
 });
 
-test('E.5 apply() 按集合设置勾选，未知 key 被忽略', () => {
+await test('E.5 apply() 按集合设置勾选，未知 key 被忽略', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions, checked: [] });
   cbl.apply(['tags', 'nope-not-exist']);
   assert.deepEqual(cbl.selectedValues(), ['title', 'link', 'tags']);
 });
 
-test('E.6 工具栏计数随用户勾选变化更新', () => {
+await test('E.6 工具栏计数随用户勾选变化更新', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions });
   const counter = cbl.container.querySelector('[data-dbx-count]');
@@ -328,7 +328,7 @@ test('E.6 工具栏计数随用户勾选变化更新', () => {
   assert.match(counter.textContent, /已选 4\/5/, 'change 后计数必须刷新');
 });
 
-test('E.7 工具栏按钮通过 data-dbx-action 暴露语义（测试与自动化都靠它，不靠中文文案）', () => {
+await test('E.7 工具栏按钮通过 data-dbx-action 暴露语义（测试与自动化都靠它，不靠中文文案）', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions });
   const btns = [...cbl.container.querySelectorAll('[data-dbx-action]')].map((b) => b.getAttribute('data-dbx-action'));
@@ -338,7 +338,7 @@ test('E.7 工具栏按钮通过 data-dbx-action 暴露语义（测试与自动�
   assert.deepEqual(cbl.selectedValues(), ['title', 'link'], '点"反选"后只剩必需项');
 });
 
-test('E.8 单个复选框可被直接点击（label 包裹，鼠标点文字也生效）', () => {
+await test('E.8 单个复选框可被直接点击（label 包裹，鼠标点文字也生效）', () => {
   const doc = makeDoc();
   const cbl = createCheckboxList(doc, { options: fieldOptions, checked: [] });
   const row = cbl.labels.get('intro');
@@ -378,7 +378,7 @@ class FakeStorage {
   }
 }
 
-test('F.1 没有存档时返回 ok:false / values:null（回落默认全选）', () => {
+await test('F.1 没有存档时返回 ok:false / values:null（回落默认全选）', () => {
   const mem = createSelectionMemory(new FakeStorage(), { key: 'k', schemaVersion: 1, requiredIds: ['title'] });
   const r = mem.load(['title', 'year']);
   assert.equal(r.ok, false);
@@ -386,7 +386,7 @@ test('F.1 没有存档时返回 ok:false / values:null（回落默认全选）',
   assert.equal(r.reason, 'empty');
 });
 
-test('F.2 保存后读取一致，且 savedAt/schemaVersion 落盘', () => {
+await test('F.2 保存后读取一致，且 savedAt/schemaVersion 落盘', () => {
   const storage = new FakeStorage();
   const mem = createSelectionMemory(storage, { key: 'prefs', schemaVersion: 3 });
   const res = mem.save(['title', 'year']);
@@ -399,7 +399,7 @@ test('F.2 保存后读取一致，且 savedAt/schemaVersion 落盘', () => {
   assert.deepEqual([...back.values].sort(), ['title', 'year']);
 });
 
-test('F.3 schemaVersion 变化时整份丢弃（字段表改了，老选择没有意义）', () => {
+await test('F.3 schemaVersion 变化时整份丢弃（字段表改了，老选择没有意义）', () => {
   const storage = new FakeStorage();
   const v1 = createSelectionMemory(storage, { key: 'p', schemaVersion: 1 });
   v1.save(['year']);
@@ -411,7 +411,7 @@ test('F.3 schemaVersion 变化时整份丢弃（字段表改了，老选择没�
   assert.equal(notices.length, 1, '要给用户可见提示，不能静默换默认值');
 });
 
-test('F.4 只剔除 schema 里已不存在的字段，其余保留；requiredIds 强制并回', () => {
+await test('F.4 只剔除 schema 里已不存在的字段，其余保留；requiredIds 强制并回', () => {
   const storage = new FakeStorage();
   const mem = createSelectionMemory(storage, { key: 'p', schemaVersion: 1, requiredIds: ['title'] });
   mem.save(['gone-field', 'year', 'tags']);
@@ -421,7 +421,7 @@ test('F.4 只剔除 schema 里已不存在的字段，其余保留；requiredIds
   assert.deepEqual(r.dropped, ['gone-field']);
 });
 
-test('F.5 剔除后什么都不剩 → 视为无记忆（不能给用户一份只剩必需列的空选择）', () => {
+await test('F.5 剔除后什么都不剩 → 视为无记忆（不能给用户一份只剩必需列的空选择）', () => {
   const storage = new FakeStorage();
   const mem = createSelectionMemory(storage, { key: 'p', schemaVersion: 1 });
   mem.save(['deleted-a', 'deleted-b']);
@@ -431,7 +431,7 @@ test('F.5 剔除后什么都不剩 → 视为无记忆（不能给用户一份�
   assert.equal(r.values, null);
 });
 
-test('F.6 存档损坏（非 JSON / 非对象）不抛异常，只报告 malformed', () => {
+await test('F.6 存档损坏（非 JSON / 非对象）不抛异常，只报告 malformed', () => {
   const storage = new FakeStorage();
   storage.setItem('p', '{坏掉的 JSON');
   const mem = createSelectionMemory(storage, { key: 'p', schemaVersion: 1 });
@@ -446,7 +446,7 @@ test('F.6 存档损坏（非 JSON / 非对象）不抛异常，只报告 malform
   assert.equal(r2.reason, 'malformed');
 });
 
-test('F.7 配额写不进去只降级为提示，绝不抛异常打断导出', () => {
+await test('F.7 配额写不进去只降级为提示，绝不抛异常打断导出', () => {
   const notices = [];
   const mem = createSelectionMemory(new FakeStorage({ throwOnSet: true }), {
     key: 'p',
@@ -462,7 +462,7 @@ test('F.7 配额写不进去只降级为提示，绝不抛异常打断导出', (
   assert.equal(notices.length, 1);
 });
 
-test('F.8 读取抛错（隐私模式 / SecurityError）安全降级', () => {
+await test('F.8 读取抛错（隐私模式 / SecurityError）安全降级', () => {
   const mem = createSelectionMemory(new FakeStorage({ throwOnGet: true }), { key: 'p' });
   const r = mem.load(['title']);
   assert.equal(r.ok, false);
@@ -470,7 +470,7 @@ test('F.8 读取抛错（隐私模式 / SecurityError）安全降级', () => {
   assert.ok(r.error.includes('SecurityError'));
 });
 
-test('F.9 storage 为 null/undefined 时 load/save/clear 全部安全', () => {
+await test('F.9 storage 为 null/undefined 时 load/save/clear 全部安全', () => {
   for (const storage of [null, undefined, {}]) {
     const mem = createSelectionMemory(storage, { key: 'p' });
     assert.equal(mem.load(['a']).ok, false);
@@ -479,7 +479,7 @@ test('F.9 storage 为 null/undefined 时 load/save/clear 全部安全', () => {
   }
 });
 
-test('F.10 clear() 移除键；removeItem 抛错也不崩', () => {
+await test('F.10 clear() 移除键；removeItem 抛错也不崩', () => {
   const storage = new FakeStorage();
   const mem = createSelectionMemory(storage, { key: 'p', schemaVersion: 1 });
   mem.save(['title']);
@@ -487,6 +487,104 @@ test('F.10 clear() 移除键；removeItem 抛错也不崩', () => {
   assert.equal(storage.getItem('p'), null);
   const mem2 = createSelectionMemory(new FakeStorage({ throwOnRemove: true }), { key: 'p' });
   assert.doesNotThrow(() => assert.equal(mem2.clear().ok, false));
+});
+
+// ============================================================
+// G. 格式选择优先级与旧版存档兼容（PR #7 遗留问题 3）
+//    旧行为：只要 localStorage 有历史就无条件用历史 → 面板里明确选了「只导出 Notion」
+//    也会被改回上次的 6 个格式，等于"点一个格式结果下了一堆文件"。
+// ============================================================
+console.log('\n--- G. 格式选择优先级 ---');
+
+const KEYS = ['spreadsheet', 'notion', 'obsidian', 'json', 'xlsx', 'docx'];
+
+await test('G.1 明确选择优先于历史（这是本轮修的主案）', () => {
+  const r = resolveFormatSelection({
+    allKeys: KEYS,
+    explicit: 'notion',
+    remembered: new Set(['spreadsheet', 'obsidian', 'json']),
+  });
+  assert.deepEqual([...r.values], ['notion']);
+  assert.equal(r.source, 'explicit');
+});
+
+await test('G.2 没有明确选择时才用历史', () => {
+  const r = resolveFormatSelection({
+    allKeys: KEYS,
+    explicit: null,
+    remembered: new Set(['xlsx']),
+    legacy: ['json'],
+  });
+  assert.deepEqual([...r.values], ['xlsx']);
+  assert.equal(r.source, 'history');
+});
+
+await test('G.3 历史里残留的已删除格式被剔除（不能勾出一个不存在的选项）', () => {
+  const r = resolveFormatSelection({
+    allKeys: KEYS,
+    remembered: new Set(['xlsx', 'ftp', 'csv']),
+  });
+  assert.deepEqual([...r.values], ['xlsx']);
+});
+
+await test('G.4 历史是空集时不算"有记忆"，要落到默认而不是产出一份空勾选', () => {
+  const r = resolveFormatSelection({ allKeys: KEYS, remembered: new Set(), defaults: () => new Set(KEYS) });
+  assert.equal(r.source, 'default');
+  assert.equal(r.values.size, KEYS.length);
+});
+
+await test('G.5 默认值支持函数形态（"面板选了全部"时给全部）', () => {
+  const r = resolveFormatSelection({
+    allKeys: KEYS,
+    defaults: (all) => new Set(all),
+  });
+  assert.equal(r.source, 'default');
+  assert.deepEqual([...r.values], KEYS);
+});
+
+await test('G.6 未知/非法的 explicit 值不覆盖任何东西', () => {
+  const r = resolveFormatSelection({ allKeys: KEYS, explicit: 'ftp', remembered: new Set(['json']) });
+  assert.deepEqual([...r.values], ['json']);
+  assert.equal(r.source, 'history');
+  const r2 = resolveFormatSelection({ allKeys: KEYS, explicit: undefined, remembered: null });
+  assert.equal(r2.source, 'default');
+});
+
+// ---------- 旧版 localStorage 兼容 ----------
+await test('G.7 旧版裸数组 / 逗号串 / 单字符串 / 字符串套 JSON 都能读出来', () => {
+  assert.deepEqual(normalizeLegacyFormatSelection('["obsidian","json"]', KEYS), ['obsidian', 'json']);
+  assert.deepEqual(normalizeLegacyFormatSelection('json', KEYS), ['json']);
+  assert.deepEqual(normalizeLegacyFormatSelection('json,xlsx', KEYS), ['json', 'xlsx']);
+  assert.deepEqual(normalizeLegacyFormatSelection(['notion'], KEYS), ['notion']);
+});
+
+await test('G.8 旧值改名映射（csv→spreadsheet、excel→xlsx），未知值丢弃', () => {
+  const aliases = { csv: 'spreadsheet', excel: 'xlsx' };
+  assert.deepEqual(normalizeLegacyFormatSelection('csv,excel,bogus', KEYS, aliases), ['spreadsheet', 'xlsx']);
+  // 去重：'csv,spreadsheet' 映射后是同一个键，不能出现两次
+  assert.deepEqual(normalizeLegacyFormatSelection('csv,spreadsheet', KEYS, aliases), ['spreadsheet']);
+});
+
+await test('G.9 脏输入一律安全降级为空（不能抛异常把导出流程带崩）', () => {
+  for (const raw of [null, undefined, 0, 42, true, {}, [], '', '   ', '[]', '{}', '"json"', ['a', 1, null], { values: 'nope' }]) {
+    assert.doesNotThrow(() => normalizeLegacyFormatSelection(raw, KEYS), `不应抛异常：${JSON.stringify(raw)}`);
+  }
+  assert.deepEqual(normalizeLegacyFormatSelection({ schemaVersion: 1, values: ['json'] }, KEYS), ['json']);
+});
+
+await test('G.10 v2 存档与 legacy 存档同时存在时以 v2 为准（迁移不能反向覆盖新数据）', () => {
+  const r = resolveFormatSelection({
+    allKeys: KEYS,
+    remembered: new Set(['docx']),
+    legacy: ['json', 'xlsx'],
+  });
+  assert.equal(r.source, 'history');
+  assert.deepEqual([...r.values], ['docx']);
+});
+
+await test('G.11 allKeys 为空时不得凭空造出勾选（防止把空列表当"全选"）', () => {
+  const r = resolveFormatSelection({ allKeys: [], remembered: new Set(['json']), defaults: () => new Set(['json']) });
+  assert.equal(r.values.size, 0);
 });
 
 console.log(`\n===== 模态框可访问性测试结果: ${passed} 通过, ${failed} 失败 =====\n`);

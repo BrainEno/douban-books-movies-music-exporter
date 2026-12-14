@@ -41,7 +41,7 @@ function hrefs(anchors) {
 // A. 已知结构：限定到列表容器
 // ============================================================
 
-test('A.1 污染页只保留 .grid-view 内的条目链接，侧栏/页脚/评论链接被忽略', () => {
+await test('A.1 污染页只保留 .grid-view 内的条目链接，侧栏/页脚/评论链接被忽略', () => {
   const doc = docFile('book-list-polluted.html');
   const scope = pickListScope(doc);
   assert.equal(scope.scoped, true, '应命中已知容器而不是退回全页');
@@ -52,7 +52,7 @@ test('A.1 污染页只保留 .grid-view 内的条目链接，侧栏/页脚/评�
   assert.equal(scope.droppedOutside, 5, '侧栏 3 + 页脚 1 + 评论 1 = 5 个应被忽略');
 });
 
-test('A.2 被忽略的确实是容器外那些链接（不是随便砍掉 N 个）', () => {
+await test('A.2 被忽略的确实是容器外那些链接（不是随便砍掉 N 个）', () => {
   const doc = docFile('book-list-polluted.html');
   const scope = pickListScope(doc);
   const kept = hrefs(scope.anchors);
@@ -65,7 +65,7 @@ test('A.2 被忽略的确实是容器外那些链接（不是随便砍掉 N 个�
   assert.ok(dropped.some((h) => h.includes('800001')), '评论里的电影链接必须被忽略');
 });
 
-test('A.3 结果按文档顺序输出（同一选择器命中多个元素也不会乱序）', () => {
+await test('A.3 结果按文档顺序输出（同一选择器命中多个元素也不会乱序）', () => {
   const doc = docFile('book-list-many.html');
   const scope = pickListScope(doc);
   const ids = hrefs(scope.anchors)
@@ -76,7 +76,7 @@ test('A.3 结果按文档顺序输出（同一选择器命中多个元素也不�
   assert.equal(new Set(ids).size, 8, '8 条都应在');
 });
 
-test('A.4 干净页（无侧栏污染）不丢任何条目', () => {
+await test('A.4 干净页（无侧栏污染）不丢任何条目', () => {
   const doc = docFile('book-list.html');
   const scope = pickListScope(doc);
   assert.equal(scope.scoped, true);
@@ -88,7 +88,7 @@ test('A.4 干净页（无侧栏污染）不丢任何条目', () => {
 // B. 未知结构：必须退回全页扫描
 // ============================================================
 
-test('B.1 豆瓣改版（候选容器全部失效）→ 退回整篇扫描，一条都不丢', () => {
+await test('B.1 豆瓣改版（候选容器全部失效）→ 退回整篇扫描，一条都不丢', () => {
   const doc = docFile('book-list-unknown-structure.html');
   const scope = pickListScope(doc);
   assert.equal(scope.scoped, false, '没命中任何候选容器时必须走兜底');
@@ -98,14 +98,14 @@ test('B.1 豆瓣改版（候选容器全部失效）→ 退回整篇扫描，一
   assert.equal(scope.droppedOutside, 0, '兜底不做任何过滤');
 });
 
-test('B.2 兜底路径可被 UI 文案识别（不能让用户以为已经限定过容器）', () => {
+await test('B.2 兜底路径可被 UI 文案识别（不能让用户以为已经限定过容器）', () => {
   const doc = docFile('book-list-unknown-structure.html');
   const text = describeListScope(pickListScope(doc));
   assert.match(text, /未识别到列表容器/);
   assert.match(text, /全页/);
 });
 
-test('B.3 空文档 / 无 subject 链接的文档不崩', () => {
+await test('B.3 空文档 / 无 subject 链接的文档不崩', () => {
   const empty = docOf('<html><body><div id="content">什么都没有</div></body></html>');
   const scope = pickListScope(empty);
   assert.equal(scope.scoped, false);
@@ -113,7 +113,7 @@ test('B.3 空文档 / 无 subject 链接的文档不崩', () => {
   assert.equal(scope.scannedTotal, 0);
 });
 
-test('B.4 root 为 null / 非 DOM 对象时安全返回空结果', () => {
+await test('B.4 root 为 null / 非 DOM 对象时安全返回空结果', () => {
   for (const bad of [null, undefined, {}, 'string', 0]) {
     const scope = pickListScope(bad);
     assert.equal(scope.scoped, false);
@@ -126,7 +126,7 @@ test('B.4 root 为 null / 非 DOM 对象时安全返回空结果', () => {
 // C. 选择器策略
 // ============================================================
 
-test('C.1 同选择器命中多个元素时合并计数（多个 li 才是真正的列表）', () => {
+await test('C.1 同选择器命中多个元素时合并计数（多个 li 才是真正的列表）', () => {
   const doc = docOf(`
     <div id="content">
       <ul class="item-list">
@@ -142,7 +142,7 @@ test('C.1 同选择器命中多个元素时合并计数（多个 li 才是真正
   assert.equal(scope.containers.length, 1);
 });
 
-test('C.2 多个同类容器（分页块）全部纳入，而不是只取第一个', () => {
+await test('C.2 多个同类容器（分页块）全部纳入，而不是只取第一个', () => {
   const doc = docOf(`
     <div class="grid-view">
       <a href="https://book.douban.com/subject/31/">a</a>
@@ -156,7 +156,7 @@ test('C.2 多个同类容器（分页块）全部纳入，而不是只取第一�
   assert.equal(scope.anchors.length, 3);
 });
 
-test('C.3 嵌套容器不会重复计数（同一锚点只出现一次）', () => {
+await test('C.3 嵌套容器不会重复计数（同一锚点只出现一次）', () => {
   const doc = docOf(`
     <div class="grid-view">
       <div class="item"><a href="https://book.douban.com/subject/41/">a</a></div>
@@ -167,7 +167,7 @@ test('C.3 嵌套容器不会重复计数（同一锚点只出现一次）', () =
   assert.equal(new Set(byGridView.anchors).size, 2);
 });
 
-test('C.4 自定义 selectors 优先于默认列表（留给后续适配新结构，不必改生产代码）', () => {
+await test('C.4 自定义 selectors 优先于默认列表（留给后续适配新结构，不必改生产代码）', () => {
   const doc = docFile('book-list-unknown-structure.html');
   const scope = pickListScope(doc, { selectors: ['.new-douban-cards-2027'] });
   assert.equal(scope.scoped, true);
@@ -175,7 +175,7 @@ test('C.4 自定义 selectors 优先于默认列表（留给后续适配新结�
   assert.equal(scope.anchors.length, 3);
 });
 
-test('C.5 页面级元素（body / #aside / #footer）即使匹配选择器也不会被当成列表容器', () => {
+await test('C.5 页面级元素（body / #aside / #footer）即使匹配选择器也不会被当成列表容器', () => {
   const doc = docOf(`
     <body><div id="aside"><a href="https://book.douban.com/subject/51/">侧栏</a></div>
     <div class="items"><a href="https://book.douban.com/subject/52/">列表</a></div></body>`);
@@ -184,7 +184,7 @@ test('C.5 页面级元素（body / #aside / #footer）即使匹配选择器也�
   assert.equal(scope.droppedOutside, 1);
 });
 
-test('C.6 默认候选列表是只读的（Object.freeze，防止运行时被别处改写）', () => {
+await test('C.6 默认候选列表是只读的（Object.freeze，防止运行时被别处改写）', () => {
   assert.equal(Object.isFrozen(LIST_CONTAINER_SELECTORS), true);
   assert.ok(LIST_CONTAINER_SELECTORS.includes('ul.item-list'));
 });
@@ -193,21 +193,21 @@ test('C.6 默认候选列表是只读的（Object.freeze，防止运行时被别
 // D. 文案
 // ============================================================
 
-test('D.1 限定成功且忽略过外部链接时，文案如实报告数量', () => {
+await test('D.1 限定成功且忽略过外部链接时，文案如实报告数量', () => {
   const doc = docFile('book-list-polluted.html');
   const text = describeListScope(pickListScope(doc));
   assert.match(text, /列表容器：\.grid-view/);
   assert.match(text, /忽略容器外 5 个/);
 });
 
-test('D.2 限定成功且没有忽略任何链接时，不出现"忽略"字样（避免误导）', () => {
+await test('D.2 限定成功且没有忽略任何链接时，不出现"忽略"字样（避免误导）', () => {
   const doc = docFile('book-list.html');
   const text = describeListScope(pickListScope(doc));
   assert.match(text, /列表容器/);
   assert.doesNotMatch(text, /忽略/);
 });
 
-test('D.3 describeListScope 接收 null 不崩', () => {
+await test('D.3 describeListScope 接收 null 不崩', () => {
   assert.equal(typeof describeListScope(null), 'string');
   assert.equal(typeof describeListScope(undefined), 'string');
 });

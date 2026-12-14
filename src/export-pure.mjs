@@ -156,6 +156,30 @@ export function getFieldValue(item, fieldId) {
     // 日记的发布时间字段名历史上叫 publishedAt；缺失时退回 dateText（列表页可能抓到）
     return toCellText(item.publishedAt || item.dateText || '');
   }
+  // ---- 广播专属 ----
+  if (fieldId === 'repost') {
+    const r = item.repost;
+    if (!r || typeof r !== 'object') return '';
+    // 表格单元格里要的是"转播自谁 + 原文摘要"，不是整个 JSON
+    const who = r.author ? `转播自 @${r.author}` : (r.id ? `转播自广播 ${r.id}` : '转播自原文');
+    const text = typeof r.text === 'string' ? r.text.replace(/\s+/g, ' ').trim() : '';
+    const snippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+    const link = r.link || '';
+    return [who, snippet, link].filter(Boolean).join(' — ');
+  }
+  if (fieldId === 'subjectRef') {
+    const s = item.subjectRef;
+    if (!s || typeof s !== 'object') return '';
+    const parts = [s.title, s.url, s.rating ? `${s.rating} 星` : ''].filter(Boolean);
+    return parts.join(' | ');
+  }
+  if (fieldId === 'activityLabel') return toCellText(item.activityLabel || item.activity || '');
+  if (fieldId === 'visibility') {
+    if (item.visibility) return toCellText(item.visibility);
+    // 抓取失败/内容为空的广播要在表格里看得见"为什么这行是空的"，
+    // 否则用户以为脚本漏抓了（审计里 CSV 版日记就是这个问题）
+    return item.fetchStatus === 'failed' ? 'unavailable' : '';
+  }
   return toCellText(item[fieldId]);
 }
 
@@ -208,8 +232,55 @@ export const NOTE_FIELD_SCHEMA = [
 
 export const NOTE_FIELD_IDS = new Set(NOTE_FIELD_SCHEMA.map((f) => f.id));
 
-function effectiveSchema(options) {
-  return options && options.includeNoteFields ? FIELD_SCHEMA.concat(NOTE_FIELD_SCHEMA) : FIELD_SCHEMA;
+// ============================================================
+// 广播专属字段（与日记同一套"按需出现"规则）
+//
+// 广播没有"豆瓣评分/发行日期"这些书影音列，但有活动时间、转发关系、
+// 卡片条目等自己的结构。仍然不塞进 FIELD_SCHEMA 常驻：书影音导出
+// 多出 8 列空值只会让表更难用。
+// ============================================================
+export const BROADCAST_MEDIA = 'broadcast';
+
+export function isBroadcastItem(item) {
+  return resolveItemMediaType(item) === BROADCAST_MEDIA;
+}
+
+export const BROADCAST_FIELD_SCHEMA = [
+  { id: 'activityLabel', label: '动态类型 / Activity', spreadsheetKey: 'activityLabel', notionKey: 'Activity' },
+  { id: 'publishedAt', label: '发布时间 / Published At', spreadsheetKey: 'publishedAt', notionKey: 'Published At' },
+  { id: 'bodyMarkdown', label: '广播内容 / Body', spreadsheetKey: 'bodyMarkdown', notionKey: 'Body' },
+  { id: 'repost', label: '转播来源 / Repost Of', spreadsheetKey: 'repost', notionKey: 'Repost Of' },
+  { id: 'subjectRef', label: '关联条目 / Linked Subject', spreadsheetKey: 'subjectRef', notionKey: 'Linked Subject' },
+  { id: 'images', label: '图片链接 / Image URLs', spreadsheetKey: 'images', notionKey: 'Image URLs' },
+  { id: 'videos', label: '视频链接 / Video URLs', spreadsheetKey: 'videos', notionKey: 'Video URLs' },
+  { id: 'embeddedLinks', label: '内嵌链接 / Links', spreadsheetKey: 'embeddedLinks', notionKey: 'Links' },
+  { id: 'broadcastId', label: '广播ID / Broadcast ID', spreadsheetKey: 'broadcastId', notionKey: 'Broadcast ID' },
+  { id: 'visibility', label: '可见性 / Visibility', spreadsheetKey: 'visibility', notionKey: 'Visibility' },
+];
+
+export const BROADCAST_FIELD_IDS = new Set(BROADCAST_FIELD_SCHEMA.map((f) => f.id));
+
+export function effectiveSchema(options) {
+  // 日记列与广播列互不干扰：混合导出（一次跑完 广播+日记）时两组都出现，
+  // 各自只在对应类型的行上有值——这比"为了少两列而丢掉正文"要好。
+  const includeNote = Boolean(options && options.includeNoteFields);
+  const includeBroadcast = Boolean(options && options.includeBroadcastFields);
+  if (!includeNote && !includeBroadcast) return FIELD_SCHEMA;
+  const merged = FIELD_SCHEMA.concat(
+    includeNote ? NOTE_FIELD_SCHEMA : [],
+    includeBroadcast ? BROADCAST_FIELD_SCHEMA : []
+  );
+  // 两组扩展字段有同名 id（publishedAt / bodyMarkdown / images / videos / embeddedLinks）。
+  // 不去重的后果很具体：CSV 出现两个「发布时间 / Published At」表头，
+  // 导入 Notion 时第二列会被改名成 "... (1)"，用户以为数据错乱。
+  const seen = new Set();
+  const out = [];
+  for (const field of merged) {
+    if (seen.has(field.id)) continue;
+    seen.add(field.id);
+    out.push(field);
+  }
+  return out;
 }
 
 export const REQUIRED_FIELD_IDS = new Set(

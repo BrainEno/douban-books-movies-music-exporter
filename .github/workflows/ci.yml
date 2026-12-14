@@ -31,18 +31,17 @@ jobs:
       - name: 语法检查 (node --check) - 构建产物
         run: node --check script.js
 
+      # 第 5 轮修正：原来的 `grep -qE 'import |from '` 会命中普通代码
+      # （例如 `const from = params.get('t_from')` 里的 "from "），
+      # 于是合法产物也报红。判定收敛到 src/build-guard.mjs 一处，CI 与 build.mjs 共用同一规则。
       - name: 验证构建产物不包含 ESM import
-        run: |
-          if grep -qE 'import |from ' script.js; then
-            echo "错误：构建产物包含 ESM import 语句"
-            exit 1
-          fi
-          echo "验证通过：构建产物不包含 ESM import 语句"
+        run: node tools/check-bundle-esm.mjs
 
       - name: 构建产物一致性检查
         run: |
           # 验证入口文件导入所有直接依赖的生产模块（入口自身不导入自身）
-          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder"
+          # 第 5 轮补上广播相关模块：漏在这里的话，"新增模块没被入口引用"就没人挡
+          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder export-pure state fetch-scheduler dialog list-scope zip-builder docx-builder time-filter broadcast-parser broadcast-flow build-guard"
           for mod in $EXPECTED_IMPORTS; do
             if ! grep -q "$mod" src/userscript-entry.js; then
               echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
@@ -71,6 +70,10 @@ jobs:
             exit 1
           fi
           echo "验证通过：构建产物不包含未打包的 ESM 语句"
+
+          # test() 漏 await 会让"全绿"变成假象（本轮就是这么发现 12 个套件的异步断言
+          # 根本没进汇总，而且崩溃还会把 && 链后面的套件全跳过）
+          node tools/check-test-await.mjs
 
       # 阶段 1 修正：script.js 必须由提交里的 src/ 重新构建后保持一致，
       # 否则"改源码忘 build"会让发布出去的油猴脚本与仓库里的代码不是同一份东西。

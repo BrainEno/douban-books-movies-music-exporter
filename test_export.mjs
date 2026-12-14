@@ -61,7 +61,7 @@ console.log('\n===== 豆瓣书影音导出工具 - 自动化测试（第三轮�
 // -----------------------------------------------------------
 // 1. 字段全部选择
 // -----------------------------------------------------------
-test('1. 字段全部选择 - 所有字段均应出现在表头', () => {
+await test('1. 字段全部选择 - 所有字段均应出现在表头', () => {
   const allFields = new Set(FIELD_SCHEMA.map((f) => f.id));
   const spHeaders = getSpreadsheetHeaders(allFields);
   const notHeaders = getNotionHeaders(allFields);
@@ -73,7 +73,7 @@ test('1. 字段全部选择 - 所有字段均应出现在表头', () => {
 // -----------------------------------------------------------
 // 2. 字段部分选择
 // -----------------------------------------------------------
-test('2. 字段部分选择 - 仅选中部分字段，Notion 必须包含 Name', () => {
+await test('2. 字段部分选择 - 仅选中部分字段，Notion 必须包含 Name', () => {
   const partial = new Set(['title', 'creators', 'doubanRating']);
   const spHeaders = getSpreadsheetHeaders(partial);
   const notHeaders = getNotionHeaders(partial);
@@ -87,7 +87,7 @@ test('2. 字段部分选择 - 仅选中部分字段，Notion 必须包含 Name',
 // -----------------------------------------------------------
 // 3. 字段全部取消 - 应阻止导出
 // -----------------------------------------------------------
-test('3. 字段全部取消 - validateSelectedFields 应返回 invalid', () => {
+await test('3. 字段全部取消 - validateSelectedFields 应返回 invalid', () => {
   const result = validateSelectedFields(new Set());
   assertEqual(result.valid, false);
   assertOk(result.error.includes('至少需要选择一个字段'), '应有明确错误提示');
@@ -96,7 +96,7 @@ test('3. 字段全部取消 - validateSelectedFields 应返回 invalid', () => {
 // -----------------------------------------------------------
 // 4. 通用 CSV 与 Notion CSV 字段映射
 // -----------------------------------------------------------
-test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数与表头一致', () => {
+await test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数与表头一致', () => {
   const allFields = new Set(FIELD_SCHEMA.map((f) => f.id));
   const spHeaders = getSpreadsheetHeaders(allFields);
   const notHeaders = getNotionHeaders(allFields);
@@ -131,7 +131,7 @@ test('4. 字段映射 - 通用 CSV 和 Notion CSV 列数与表头一致', () => 
 // -----------------------------------------------------------
 // 5. 中文、日文编码
 // -----------------------------------------------------------
-test('5. 中文日文编码 - CSV 中日文字符应正确保留', () => {
+await test('5. 中文日文编码 - CSV 中日文字符应正确保留', () => {
   const allFields = new Set(['title']);
   const spHeaders = getSpreadsheetHeaders(allFields);
 
@@ -155,7 +155,7 @@ test('5. 中文日文编码 - CSV 中日文字符应正确保留', () => {
 // -----------------------------------------------------------
 // 6. CSV 特殊字符转义
 // -----------------------------------------------------------
-test('6. CSV 特殊字符转义 - 逗号、引号、换行应被正确转义', () => {
+await test('6. CSV 特殊字符转义 - 逗号、引号、换行应被正确转义', () => {
   const testItems = [
     { title: '普通标题', creators: '作者' },
     { title: '包含,逗号', creators: '作者' },
@@ -177,7 +177,7 @@ test('6. CSV 特殊字符转义 - 逗号、引号、换行应被正确转义', (
 // -----------------------------------------------------------
 // 7. CSV 公式注入防护
 // -----------------------------------------------------------
-test('7. CSV 公式注入防护 - 以 = + - @ 开头的单元格应被制表符前置', () => {
+await test('7. CSV 公式注入防护 - 以 = + - @ 开头的单元格应被制表符前置', () => {
   const testItems = [
     { title: '=CMD|\'/C calc\'!A0', creators: '作者' },
     { title: '+SUM(A1:A10)', creators: '作者' },
@@ -200,7 +200,7 @@ test('7. CSV 公式注入防护 - 以 = + - @ 开头的单元格应被制表符�
 // -----------------------------------------------------------
 // 8. 网络超时和重试（逻辑测试）
 // -----------------------------------------------------------
-test('8. 网络超时重试逻辑 - isRetryableError 应正确分类', () => {
+await test('8. 网络超时重试逻辑 - isRetryableError 应正确分类', () => {
   assertEqual(isRetryableError(new Error('HTTP 429')), true, '429 应可重试');
   assertEqual(isRetryableError(new Error('timeout')), true, '超时应可重试');
   assertEqual(isRetryableError(new Error('network error')), true, '网络错误应可重试');
@@ -213,14 +213,14 @@ test('8. 网络超时重试逻辑 - isRetryableError 应正确分类', () => {
 // -----------------------------------------------------------
 // 9. HTTP 429 处理
 // -----------------------------------------------------------
-test('9. HTTP 429 处理 - 429 错误应被标记为可重试', () => {
+await test('9. HTTP 429 处理 - 429 错误应被标记为可重试', () => {
   assertEqual(isRetryableError(new Error('HTTP 429 Too Many Requests')), true);
 });
 
 // -----------------------------------------------------------
 // 10. 分页去重（mergeItemsIntoState）
 // -----------------------------------------------------------
-test('10. 分页去重 - 相同 media:subjectId 不应重复', () => {
+await test('10. 分页去重 - 相同 media:subjectId 不应重复', () => {
   const state = { items: [] };
   const item1 = { media: 'book', subjectId: '123', title: 'A', fetchStatus: 'completed' };
   const item2 = { media: 'book', subjectId: '123', title: 'B', fetchStatus: 'completed' }; // 重复
@@ -235,7 +235,7 @@ test('10. 分页去重 - 相同 media:subjectId 不应重复', () => {
 // -----------------------------------------------------------
 // 11. 中途断点恢复 - 状态结构支持 per-item fetchStatus
 // -----------------------------------------------------------
-test('11. 中途断点恢复 - 状态应支持 per-item fetchStatus', () => {
+await test('11. 中途断点恢复 - 状态应支持 per-item fetchStatus', () => {
   const state = {
     runId: 'test_run',
     items: [
@@ -259,7 +259,7 @@ test('11. 中途断点恢复 - 状态应支持 per-item fetchStatus', () => {
 // -----------------------------------------------------------
 // 12. 失败条目重新抓取 - fetchAttempts 应递增
 // -----------------------------------------------------------
-test('12. 失败条目重新抓取 - fetchAttempts 应递增', () => {
+await test('12. 失败条目重新抓取 - fetchAttempts 应递增', () => {
   let attempts = 0;
   const simulateFetch = () => {
     attempts++;
@@ -283,7 +283,7 @@ test('12. 失败条目重新抓取 - fetchAttempts 应递增', () => {
 // -----------------------------------------------------------
 // 13. P1 回归测试：失败状态不被覆盖为 completed
 // -----------------------------------------------------------
-test('13. P1 回归：失败状态不被覆盖为 completed', () => {
+await test('13. P1 回归：失败状态不被覆盖为 completed', () => {
   // 模拟 enrichItem 抛出错误，enrichItemsSequentially 应该保留 failed
   // 这里测试的是状态标记逻辑：failed 条目不应被当作 completed 跳过
   const item = {
@@ -306,7 +306,7 @@ test('13. P1 回归：失败状态不被覆盖为 completed', () => {
 // -----------------------------------------------------------
 // 14. P1 回归：HTTP 429/500/超时/404/网络断开重试策略
 // -----------------------------------------------------------
-test('14. P1 回归：各类网络错误的重试策略', () => {
+await test('14. P1 回归：各类网络错误的重试策略', () => {
   const retryableCases = [
     { error: new Error('HTTP 429'), desc: 'HTTP 429 限流' },
     { error: new Error('HTTP 500'), desc: 'HTTP 500 服务器错误' },
@@ -341,7 +341,7 @@ test('14. P1 回归：各类网络错误的重试策略', () => {
 // -----------------------------------------------------------
 // 15. P1 回归：failed 条目不被恢复逻辑当作 completed 跳过
 // -----------------------------------------------------------
-test('15. P1 回归：failed 条目不被当作 completed 跳过', () => {
+await test('15. P1 回归：failed 条目不被当作 completed 跳过', () => {
   const state = {
     items: [
       { media: 'book', subjectId: '1', title: 'A', fetchStatus: 'completed' },
@@ -387,7 +387,7 @@ test('15. P1 回归：failed 条目不被当作 completed 跳过', () => {
 // -----------------------------------------------------------
 // 16. P1 回归：重试成功后才允许将失败状态更新为 completed
 // -----------------------------------------------------------
-test('16. P1 回归：重试成功后才允许将失败状态更新为 completed', () => {
+await test('16. P1 回归：重试成功后才允许将失败状态更新为 completed', () => {
   // 模拟一个条目先失败后成功的场景
   const item = {
     media: 'book',
@@ -411,7 +411,7 @@ test('16. P1 回归：重试成功后才允许将失败状态更新为 completed
 // -----------------------------------------------------------
 // 17. P1 回归：不能丢失之前已经抓取成功的其他字段
 // -----------------------------------------------------------
-test('17. P1 回归：失败记录不能丢失已抓取的其他字段', () => {
+await test('17. P1 回归：失败记录不能丢失已抓取的其他字段', () => {
   const item = {
     media: 'book',
     subjectId: '999',

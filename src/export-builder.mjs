@@ -18,6 +18,7 @@ import {
   buildSpreadsheetRows,
   buildNotionRows,
   isNoteItem,
+  isBroadcastItem,
   resolveItemMediaType,
 } from './export-pure.mjs';
 
@@ -26,6 +27,7 @@ import {
   yamlSerializeString,
   yamlSerializeArray,
   buildNoteFileName,
+  normalizeFileBaseName,
 } from './note-parser.mjs';
 
 export { DOCX_MIME_TYPE };
@@ -55,7 +57,10 @@ export function buildObsidianMd(items) {
   // 统一走 isNoteItem（media 为真源、mediaType 为别名），
   // 避免旧实现只认 mediaType 导致的"日记被当成普通条目合并导出"。
   const noteItems = items.filter(isNoteItem);
-  const otherItems = items.filter((item) => !isNoteItem(item));
+  // 广播必须独立分支：走 otherItems 的话会被并进"书影音合并文件"，
+  // 那份模板只写 豆瓣评分/发行日期 等字段，广播的正文/转发/关联条目会**静默丢失**。
+  const broadcastItems = items.filter(isBroadcastItem);
+  const otherItems = items.filter((item) => !isNoteItem(item) && !isBroadcastItem(item));
 
   const files = [];
 
@@ -217,7 +222,115 @@ export function buildObsidianMd(items) {
     files.push({ fileName, content: lines.join('\n') });
   });
 
+  // 广播条目：每条一个 .md（与日记一致的 Obsidian 习惯：一条 = 一个可双链的笔记）。
+  broadcastItems.forEach((item, index) => {
+    const fileName = buildBroadcastMdFileName(item, index);
+    files.push({ fileName, content: buildBroadcastMarkdown(item, { now, escapeMd }) });
+  });
+
   return files;
+}
+
+/** 广播 Markdown 文件名：日期 + 活动类型 + 广播 ID（ID 保证同一天多条不重名，createZip 对重名是抛错的） */
+export function buildBroadcastMdFileName(item, index = 0) {
+  const day = String((item && item.publishedAt) || '').slice(0, 10) || 'unknown-date';
+  const id = String((item && item.broadcastId) || (item && item.subjectId) || index + 1);
+  const base = normalizeFileBaseName(item && item.title, { maxLen: 48, fallback: `${item && item.activityLabel ? item.activityLabel : '广播'}` });
+  const safe = base.replace(/[\\/:*?\"<>|]/g, '-').slice(0, 48) || `broadcast-${index + 1}`;
+  return `broadcasts/${day}-${safe}-${id}.md`;
+}
+
+/**
+ * 一条广播 → 一个 Markdown 文档（含 YAML frontmatter）。
+ * @param {object} item parseBroadcastItem 的产物
+ * @param {{now?:string, escapeMd?:(string)=>string}} [options]
+ * @returns {string}
+ */
+export function buildBroadcastMarkdown(item, options = {}) {
+  const now = options.now || new Date().toISOString();
+  const escapeMd = options.escapeMd || ((t) => String(t || ''));
+  const lines = [];
+  lines.push('---');
+  lines.push(`title: ${yamlSerializeString(item.title || (item.activityLabel || '广播'))}`);
+  lines.push('media_type: broadcast');
+  lines.push(`broadcast_id: ${yamlSerializeString(String(item.broadcastId || ''))}`);
+  lines.push(`douban_url: ${yamlSerializeString(item.link || '')}`);
+  lines.push(`activity: ${yamlSerializeString(item.activity || '')}`);
+  lines.push(`activity_label: ${yamlSerializeString(item.activityLabel || '')}`);
+  lines.push(`published_at: ${yamlSerializeString(item.publishedAt || '')}`);
+  // 页面原文一并保留：时间解析有近似（相对时间）时，这是唯一能对账的线索
+  lines.push(`published_at_raw: ${yamlSerializeString(item.publishedAtRaw || '')}`);
+  lines.push(`author: ${yamlSerializeString(item.author || '')}`);
+  if (item.visibility) lines.push(`visibility: ${yamlSerializeString(item.visibility)}`);
+  lines.push('export_source: douban-books-movies-music-exporter');
+  lines.push(`export_time: ${yamlSerializeString(now)}`);
+  lines.push('---');
+  lines.push('');
+  lines.push(`# ${item.activityLabel || '广播'} · ${String(item.publishedAt || '').slice(0, 10) || '时间未知'}`);
+  lines.push('');
+
+  if (item.bodyMarkdown || item.bodyText) {
+    lines.push(item.bodyMarkdown || item.bodyText);
+    lines.push('');
+  } else if (item.fetchStatus === 'failed') {
+    lines.push(`> ${item.fetchError || '该条广播没有可导出的内容（已删除或仅特定人群可见）。'}`);
+    lines.push('');
+  }
+
+  if (item.subjectRef && (item.subjectRef.title || item.subjectRef.url)) {
+    const sr = item.subjectRef;
+    const head = sr.url ? `[${escapeMd(sr.title || '关联条目')}](${sr.url})` : escapeMd(sr.title || '关联条目');
+    lines.push(`## 关联条目`);
+    lines.push('');
+    lines.push(`- ${head}${sr.rating ? ` · 我的评分 ${sr.rating} 星` : ''}`);
+    if (sr.summary) lines.push(`- 摘要：${escapeMd(sr.summary)}`);
+    lines.push('');
+  }
+
+  if (item.repost) {
+    const r = item.repost;
+    lines.push('## 转播来源');
+    lines.push('');
+    const who = r.author ? escapeMd(r.author) : '未知作者';
+    const link = r.link ? ` — [原文](${r.link})` : '';
+    lines.push(`> 转播自 ${who}${r.id ? `（广播 ${r.id}）` : ''}${link}`);
+    if (r.text) lines.push(`> ${escapeMd(r.text).replace(/\n/g, ' ')}`);
+    if (Array.isArray(r.images) && r.images.length) {
+      lines.push('>');
+      r.images.forEach((img) => lines.push(`> ![${escapeMd(img.alt || '')}](${img.url})`));
+    }
+    if (r.card && (r.card.title || r.card.url)) {
+      lines.push('>');
+      lines.push(`> 关联条目：${r.card.url ? `[${escapeMd(r.card.title || '')}](${r.card.url})` : escapeMd(r.card.title || '')}`);
+    }
+    lines.push('');
+  }
+
+  if (item.images && item.images.length) {
+    lines.push('## 图片');
+    lines.push('');
+    item.images.forEach((img) => lines.push(`![${escapeMd(img.alt || '')}](${img.url})`));
+    lines.push('');
+  }
+  if (item.videos && item.videos.length) {
+    lines.push('## 视频');
+    lines.push('');
+    item.videos.forEach((v) => lines.push(`[视频链接](${v.url})`));
+    lines.push('');
+  }
+  if (item.embeddedLinks && item.embeddedLinks.length) {
+    lines.push('## 内嵌链接');
+    lines.push('');
+    item.embeddedLinks.forEach((l) => lines.push(`- [${escapeMd(l.text || l.url)}](${l.url})`));
+    lines.push('');
+  }
+  if (item.stats && (item.stats.likes || item.stats.comments)) {
+    lines.push(`> 互动：赞 ${item.stats.likes || 0} · 回应 ${item.stats.comments || 0}`);
+    lines.push('');
+  }
+  lines.push(`> 来源：豆瓣广播 · ${item.link || ''}`);
+  lines.push('');
+  return lines.join('\n');
 }
 
 // ============================================================
@@ -273,7 +386,9 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   // 只有当这批条目里真的存在日记时，才加"正文 / 标签 / 发布时间"这几列。
   // 书影音导出多出一整列空值，比少一列更烦人（表头噪声、Notion 里多一个空属性）。
   const includeNoteFields = sortedItems.some(isNoteItem);
-  const headerOptions = { includeNoteFields };
+  // 广播同理：只有本次条目里真的有广播时才加那 10 列
+  const includeBroadcastFields = sortedItems.some(isBroadcastItem);
+  const headerOptions = { includeNoteFields, includeBroadcastFields };
   const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
   const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
 

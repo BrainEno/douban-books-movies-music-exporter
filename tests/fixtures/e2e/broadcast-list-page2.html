@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<!--
+  广播列表第 2 页（?start=30）。
+  结构特征：与第 1 页一致，但条目更少（末页），且 **paginator 里没有 next**
+  （脚本据此判定"分页结束"，见 E2E 广播场景）。
+  去重测试点：4001 与第 1 页重复（豆瓣翻页边界会重叠），4010/4011 是新条目。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我的广播 第2页</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1>我的广播</h1>
+    <div class="stream-items">
+      <div class="new-status status-wrapper" data-sid="4001" data-atype="status" id="status-4001">
+        <div class="status-item"><div class="mod">
+          <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+          <div class="bd"><div class="text"><span class="activity">说句话：</span>今天把阳台的多肉换完了盆，土里挖出两只西瓜虫。</div></div>
+          <div class="actions"><span class="created_at" title="2026-11-02 21:14:03"><a class="lnk-time" href="https://www.douban.com/people/test/status/4001/">11月2日</a></span></div>
+        </div></div>
+      </div>
+      <div class="new-status status-wrapper" data-sid="4010" data-atype="movie" id="status-4010">
+        <div class="status-item"><div class="mod">
+          <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+          <div class="bd">
+            <div class="text"><span class="activity">看过</span> 《<a href="https://movie.douban.com/subject/200002/">步履不停</a>》</div>
+            <div class="subject-card">
+              <div class="title"><a href="https://movie.douban.com/subject/200002/">步履不停</a></div>
+              <span class="rating-stars" title="推荐 8.5">4星</span>
+            </div>
+          </div>
+          <div class="actions"><span class="created_at" title="2026-06-18 20:05:00"><a class="lnk-time" href="https://www.douban.com/people/test/status/4010/">6月18日</a></span></div>
+        </div></div>
+      </div>
+      <div class="new-status status-wrapper" data-sid="4011" data-atype="status" id="status-4011">
+        <div class="status-item"><div class="mod">
+          <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+          <div class="bd"><div class="text"><span class="activity">说句话：</span>2023 年冬天存的一条，翻出来看看时间筛选还在不在。</div></div>
+          <div class="actions"><span class="created_at" title="2023-12-20 09:15:30"><a class="lnk-time" href="https://www.douban.com/people/test/status/4011/">2023年12月20日</a></span></div>
+        </div></div>
+      </div>
+    </div>
+    <div class="paginator">
+      <span class="prev"><a href="https://www.douban.com/people/test/statuses?start=0">前页</a></span>
+    </div>
+  </div>
+</div>
+</body>
+</html>
