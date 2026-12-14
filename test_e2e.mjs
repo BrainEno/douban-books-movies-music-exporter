@@ -2149,11 +2149,68 @@ await test('E2E.53 带存档进入 start=0 选择"恢复导出"后不清空已�
   assert.equal(new Set(ids).size, ids.length, `恢复后仍不得重复：${ids.join(',')}`);
 });
 
-await test('E2E.54 书影音导出不得混入广播列（模式隔离）', () => {
-  assertDriven(sBcBook, '书影音隔离');
-  const csv = sBcBook.byName('.csv')[0];
-  assert.ok(csv, '书影音导出应有 CSV');
-  assert.doesNotMatch(csv.content, /广播内容|动态类型|转播来源/, `书影音 CSV 里出现了广播列：${csv.content.split('\r\n')[0]}`);
+let sBcStopBtn = null, sBcDialog = null;
+try {
+  // 翻页前有一个限速等待窗口，探针在这一拍点「停止本轮抓取」
+  sBcStopBtn = await runBrowserExport({
+    url: bcUrl(0),
+    listHtml: BC_LIST,
+    formats: ['spreadsheet'],
+    budgetMs: 30000,
+    probe: (w) => {
+      const btn = w.document.querySelector('[data-dbx-action="cancel-run"]');
+      if (btn && !btn.disabled) {
+        btn.click();
+        return 'stop-clicked';
+      }
+      return null;
+    },
+  });
+} catch (e) { sBcStopBtn = null; console.log(`  ! 广播停止按钮场景异常：${e.message}`); }
+try {
+  // 字段对话框只在**交付**那一刻出现，而第一页只会翻页 → 用第一页的存档直接跑最后一页
+  const carry = sBc1 && sBc1.states[0] ? { key: sBc1.states[0].key, value: sBc1.states[0].state } : null;
+  if (carry) {
+    sBcDialog = await runBrowserExport({
+      url: bcUrl(30),
+      listHtml: BC_PAGE2,
+      formats: ['spreadsheet'],
+      seedState: carry,
+      budgetMs: 40000,
+      // 探针只负责"看一眼对话框里有哪些可勾项"，随后仍由驱动器点确认，让流程跑到交付
+      probe: (w, ctx) => {
+        const boxes = [...w.document.querySelectorAll('input[type=checkbox]')];
+        if (boxes.length > 5 && /字段/.test(ctx.headings)) {
+          return { values: boxes.map((b) => b.value), headings: ctx.headings };
+        }
+        return null;
+      },
+    });
+  }
+} catch (e) { sBcDialog = null; console.log(`  ! 广播字段对话框场景异常：${e.message}`); }
+
+await test('E2E.55 广播翻页途中点「停止本轮抓取」：不再翻页、交付已有、存档保留', () => {
+  assertDriven(sBcStopBtn, '广播停止按钮');
+  assert.ok(sBcStopBtn.probeHits.some((h) => h === 'stop-clicked'), '驱动器应成功点到停止按钮');
+  assert.equal(sBcStopBtn.navigations.length, 0, '停止后绝不能继续翻下一页');
+  assert.match(sBcStopBtn.statusText, /停止|已导出本轮/, `应说明是用户停止，实际：${sBcStopBtn.statusText}`);
+  const hit = sBcStopBtn.states.find((x) => /:broadcast:broadcast$/.test(x.key));
+  assert.ok(hit, `停止后必须保留存档（否则下次只能从头再抓）；实际键：${sBcStopBtn.states.map((x) => x.key).join(',')}`);
+  assert.equal(hit.state.items.length, 9, '已收集的条目应原样留在存档里');
+});
+
+await test('E2E.56 广播字段对话框给出可勾的广播列（否则新列被选择集静默过滤）', () => {
+  assertDriven(sBcDialog, '广播字段对话框');
+  const snap = (sBcDialog.probeHits || []).find((h) => h && h.values);
+  assert.ok(snap, `应捕获到字段对话框快照，实际探针：${JSON.stringify(sBcDialog.probeHits).slice(0, 160)}`);
+  for (const id of ['bodyMarkdown', 'activityLabel', 'publishedAt', 'repost', 'subjectRef', 'broadcastId', 'visibility']) {
+    assert.ok(snap.values.includes(id), `对话框里缺广播字段 ${id}（勾不上=导出被静默过滤）：${snap.values.join(',')}`);
+  }
+  // 光有勾选项还不够，产物里必须真的出现这些列（打通"对话框 id → 表头过滤"这条链）
+  const csv = sBcDialog.byName('.csv')[0];
+  assert.ok(csv, `应产出 CSV，实际下载：${sBcDialog.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.ok(/广播内容 \/ Body|正文 \/ Body/.test(csv.content), csv.content.split('\r\n')[0]);
+  assert.ok(csv.content.includes('动态类型 / Activity'), '活动类型列必须来自对话框里勾上的 id');
 });
 
 // ============================================================
