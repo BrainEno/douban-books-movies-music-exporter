@@ -168,6 +168,9 @@ douban-exporter.user.js 再拖进管理器新建的脚本里保存。
 
 ## 4. GitHub Release 流程
 
+> 事实来源：下列每一行都在本轮（2026-12-13）实际执行过。第 5 轮的 PR #8 已合并为 `371a104`，
+> 第 6 轮走 **PR #9**。<https://github.com/BrainEno/douban-books-movies-music-exporter/pull/9>
+
 已完成的（本轮实测）：
 
 ```bash
@@ -179,13 +182,13 @@ gh release create v2.2.0 --draft \
 #    `gh api .../tags` 确认为空，所以公开发布前不会污染标签列表）
 ```
 
-`[待人工执行]` PR #8 合并后：
+`[待人工执行]` PR #9（第 6 轮）合并后：
 
 1. 打开 <https://github.com/BrainEno/douban-books-movies-music-exporter/releases> → 编辑草稿 → **Publish release**。
    - 发布时 GitHub 会在 `target_commitish` 上创建 `v2.2.0` 标签。
    - 若 PR 是以 **squash** 方式合并的，请把 `target_commitish` 改成 `main` 再发布
      （否则标签会指到一个只存在于 PR ref 上的提交）。本仓库历史用的是 merge commit
-     （见 `02d5dca Merge pull request #7`），标签落在合并后的可达历史里。
+     （见 `371a104 Merge pull request #8`），标签落在合并后的可达历史里。
 2. 命令行等价操作：
    ```bash
    gh release edit v2.2.0 --draft=false --target main
