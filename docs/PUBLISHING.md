@@ -24,9 +24,9 @@
 ```bash
 npm ci
 npm run build          # 内含两道校验：@version == package.json version；产物无 ESM 残留
-npm test               # 19 个单元套件 + 端到端（本版本：573 + 64 条断言，exit 0）
+npm test               # 19 个单元套件 + 端到端（本版本：581 + 65 条断言，exit 0）
 npm run lint           # node --check + lint-src + check-test-await + check-bundle-esm + check-bundle-modules
-node tools/mutation-check.mjs        # 变异检验：21 条必须全部被抓住（0 逃逸）
+node tools/mutation-check.mjs        # 变异检验：24 条必须全部被抓住（0 逃逸，约 20 分钟）
 git status --short     # 必须为空：script.js 是可复现构建产物
 ```
 
@@ -91,7 +91,9 @@ git status --short     # 必须为空：script.js 是可复现构建产物
 - **本地**：数据从浏览器以你的登录态取回，直接写进本地下载目录，不经过任何第三方服务器；
 - **自重**：请求之间限速、尊重 `Retry-After`，一出现验证码 / 登录跳转就立刻停止翻页并保留进度；
 - **不骗人**：看不懂的页面结构、抓不到的条目、没跑完的类别，都会写在清单和状态栏里，
-  而不是产出一个看起来很正常、其实少了一半东西的文件。
+  而不是产出一个看起来很正常、其实少了一半东西的文件；
+- **不欠账**：断点存档存在你浏览器的 `localStorage` 里，面板底部会列出有几份、各多少条、
+  占多大、哪些超过 7 天，可逐份清理（备份全部成功后脚本自己会清掉）。
 
 ## 用法
 
@@ -101,6 +103,7 @@ git status --short     # 必须为空：script.js 是可复现构建产物
 4. 右下角浮窗 → 「开始一键全量备份」→ 勾类别 → 等它跑完 → 下载 zip。
 
 中途可以停；关掉了再点，会问你要不要「继续抓取未完成部分」或「直接打包上次的结果」。
+面板底部的「本地断点存档」能看到脚本在你浏览器里留了些什么，并可一键清理。
 
 ## 已知边界
 
@@ -109,7 +112,7 @@ git status --short     # 必须为空：script.js 是可复现构建产物
 - 广播列表页的时间是相对文字，个别条目可能取不到绝对时间；这类条目会被明确计数，而不是静默丢弃。
 
 源码与测试：https://github.com/BrainEno/douban-books-movies-music-exporter
-（`npm test` 637 条断言、21 条变异检验全部通过；构建可复现）
+（`npm test` 646 条断言、24 条变异检验全部通过；构建可复现）
 ```
 
 ### 2.2 English description (for the same listing / OpenUserJS)
@@ -133,6 +136,10 @@ timeline), Obsidian Markdown with YAML frontmatter, and raw JSON.
 Privacy: read-only GET requests, issued by your own browser with your own session. Nothing is
 uploaded to any third party. The script throttles requests, honours `Retry-After`, and stops
 immediately when Douban shows a captcha or login wall.
+
+Checkpoints stay in your browser's `localStorage` and are never invisible: the panel lists every
+saved checkpoint (category, item count, size, age) so you can inspect or delete them one by one,
+including entries that failed to parse. A completed backup clears its own checkpoint.
 
 Usage: install Tampermonkey/Violentmonkey → install this script → open
 `https://www.douban.com/people/<your-id>/` → floating panel → "Start full backup".

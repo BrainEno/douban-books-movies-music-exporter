@@ -784,8 +784,10 @@ promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并�
 | R6-8 | **`state.backup` 不落盘**：`toPersistedState()` 是白名单式重组对象，没列出的字段写盘时凭空消失 → 续跑时"哪一类抓到第几页"全丢 | 新写的 `test_state` I.1（R5-3 同族缺陷，这轮提前堵住） | `toPersistedBackup()` 显式放行任务表；lite/minimal 仍**保留全部任务键**（少一个键等于告诉续跑逻辑"这类从没跑过"），只裁可重建的展示字段 |
 | R6-9 | 五类内容混进一张表：书不会有"广播正文"，日记不会有"ISBN"，合表 = Notion 里几十列空值 | 设计阶段自审 + E2E.59 断言"书的表头不含广播列" | 按类别分目录、每类各出一套文件；字段对话框只弹一次（id 是共用词表），避免 8 次弹窗 |
 | R6-10 | `@version` 与 `package.json` 各写一份、可以长期不一致：脚本管理器以为自己是最新的，而清单里的 `scriptVersion` 说的是另一个号 | 发布准备时发现没有单一真源 | `package.json` 为唯一真源，`build.mjs` 注入 `__DBX_VERSION__` 并在不一致时**直接构建失败** |
+| R6-11 | **`listStateKeys()` 在真实浏览器里永远返回空数组**：它只认 `storage.keys()`，而 `localStorage` 没有这个方法（只有 `length` + `key(i)`）。单测注入的是 Map 型假对象，恰好有 `keys()` ⇒ 绿灯是假的，功能上线即失效 | 写面板的存档列表时，E2E.66 里 `probeHits` 全空；顺着查下去发现 `listStateKeys(localStorage)` 根本列不出东西 | 新增 `enumerateStorageKeys()`：先试 `keys()`，再退到 `length` + `key(i)`。用**与真实 localStorage 同形状**的 double 固化（`test_state` D.8 + 变异 M22） |
+| R6-12 | 面板的「本地断点存档」区块被 `panelBody.innerHTML = ...` 整段覆盖：渲染顺序在赋值之前，节点刚建好就被冲掉 | 同一批 E2E.66 探针（修好 R6-11 后仍全空） | 调用挪到 `injectHomepageLinks()` 结尾；`node test_e2e.mjs` 必须跑真实 bundle 才测得出这类顺序问题 |
 
-### 11.3 备份的判定契约（`src/backup-plan.mjs`，65 条单测）
+### 11.3 备份的判定契约（`src/backup-plan.mjs`，73 条单测）
 
 - **终态唯一判定口** `backupTaskOutcome()`：`skipped` 优先 → 一页没跑 = `pending`（没开始不等于失败） →
   零条目且全页失败 = `failed` → 有失败页但有数据 = `partial` → 触到 120 页 / 3600 条上限 = `partial` →
@@ -799,7 +801,7 @@ promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并�
 - **包内名字全部 ASCII 目录**（`books/ movies/ music/ notes/ broadcasts/`）：zip 里的非 ASCII 路径
   在部分解压工具与老版 Windows 上会乱码；文件名保留导出器原名，重名才加序号（`createZip` 对重名是抛错的）。
 
-### 11.4 端到端覆盖（`test_e2e.mjs` E2E.57 ~ E2E.65，跑的是 `script.js` 产物本体）
+### 11.4 端到端覆盖（`test_e2e.mjs` E2E.57 ~ E2E.66，跑的是 `script.js` 产物本体）
 
 | 场景 | 证明的事 |
 | --- | --- |
@@ -812,6 +814,7 @@ promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并�
 | E2E.63 | 断点续跑：已完成的类别不重抓、沿用存档里的页码记账、条目仍进包；「直接打包上次的结果」= 0 请求 1 文件 |
 | E2E.64 | 范围对话框点取消：0 请求、0 文件、存档不动、不假装成功 |
 | E2E.65 | 分页链接指向别的用户：停在该类别并写明原因，其余类别不受影响 |
+| E2E.66 | 面板列出本地断点存档（类别 / 条数 / 待补抓 / 体积），坏存档单独报出，「清理」要二次确认，两份存档最终都被删掉，且全程 0 请求 |
 
 ### 11.5 未验证 / 未做（发布这件事的真实边界）
 

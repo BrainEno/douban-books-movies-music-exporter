@@ -218,6 +218,8 @@ npm test          # 单元 + 端到端
 5. 抓完后照例确认字段与格式，最后**只下载一个 zip**。
 6. 中途关掉了浏览器 / 网络断了？再点一次同一个按钮，脚本会问你要不要「继续抓取未完成部分」，
    已完成的类别不会重抓。若只想把上次抓到的结果重新打包，选「直接打包上次的结果」（不再发请求）。
+7. 浮窗底部「本地断点存档」列出脚本在你浏览器里留下的存档（类别、条数、待补抓、体积、年龄），
+   可逐份清理，也可一键清掉读不出来的坏存档；备份全部成功后会自动清掉那份备份存档。
 
 > 需要管理器允许跨域请求：脚本在 `www.douban.com` 页面里向 `book/movie/music.douban.com` 取列表页。
 > Tampermonkey / Violentmonkey 默认允许（头部已声明 `@connect`）；若你的管理器开了严格模式，
@@ -408,7 +410,7 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
   列表结构是从多个开源广播导出器与 RSSHub 的记录交叉印证后构造的。
   真实页面若结构不同，脚本会报「未识别到广播列表结构」并保留存档（不会产出空文件冒充成功），
   此时请把页面结构反馈给维护者更新选择器。详见 `CODE_REVIEW.md` 第 10、11 节。
-  一键全量备份的端到端场景（`test_e2e.mjs` E2E.57 ~ E2E.65）用的是**按同一结构手工构造的夹具**，
+  一键全量备份的端到端场景（`test_e2e.mjs` E2E.57 ~ E2E.66）用的是**按同一结构手工构造的夹具**，
   能证明编排、失败隔离、熔断、断点续跑、单包交付这些行为成立，但**不能代替真机验证**。
 
 ---
@@ -452,16 +454,16 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `test_xlsx.mjs`：XLSX 真实解析测试（23 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
-- `test_state.mjs`：断点存档单元测试（45 个测试，用可注入容量上限的 storage double 验证三级降级、"永不抛异常"契约与串行化写入）
+- `test_state.mjs`：断点存档单元测试（45 个测试，用可注入容量上限的 storage double 验证三级降级、"永不抛异常"契约与串行化写入；含与真实 `localStorage` 同形状的 double——只有 `length` + `key(i)`，用来守住"测试替身比真依赖更强"这类假绿灯）
 - `test_export_pure.mjs`：导出纯逻辑回归测试（40 个测试：媒介统一、单元格序列化、表头 schema、存档合并、错误分类、CSV 不变量）
 - `test_filename.mjs`：文件名与日记命名测试（15 个测试，含控制字符 / Windows 保留名 / 代理对安全截断）
 - `test_scheduler.mjs`：抓取调度器测试（34 个测试：限速闸门的排队/抖动/reset、并发池的取消与熔断、进度 ETA、结果回填）
 - `test_dialog.mjs`：模态框测试（48 个测试：语义标注、焦点圈定与归还、ESC/遮罩/关闭原因、复选框工具条、选择记忆的四种失效路径）
 - `test_list_scope.mjs`：列表容器限定测试（17 个测试：污染页过滤、改版兜底、同类多容器合并、只读候选表）
-- `test_backup_plan.mjs`：一键备份纯逻辑测试（65 个测试：任务表覆盖、翻页守卫与上限、记账、终态判定、清单字段、包内布局、清单自身体积收敛、README）
+- `test_backup_plan.mjs`：一键备份纯逻辑测试（73 个测试：任务表覆盖、翻页守卫与上限、记账、终态判定、清单字段、包内布局、清单自身体积收敛、README、本地断点存档汇总与清理候选）
 - `test_broadcast_parser.mjs` / `test_time_filter.mjs` / `test_broadcast_flow.mjs` / `test_broadcast_export.mjs`：广播的解析（29）、时间筛选（25）、流程层（30）、导出集成（19）
 - `test_zip_builder.mjs` / `test_docx.mjs`：ZIP 层（41）与 Word 导出（50，含 mammoth 真实读回）
-- `test_e2e.mjs`：端到端验收测试（64 条断言，含一键备份的 E2E.57 ~ E2E.65），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `test_e2e.mjs`：端到端验收测试（65 条断言，含一键备份的 E2E.57 ~ E2E.66），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
 - `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列 / 广播 / 备份页面结构夹具（**手工构造**，非抓包快照）
 - `CHANGELOG.md`：版本变更（发布说明的来源）
 - `docs/PUBLISHING.md`：上架脚本托管平台的流程与可直接粘贴的文案
@@ -525,10 +527,11 @@ npm run test:broadcast  # 只跑广播四层：解析 29 · 时间筛选 25 · �
 
 ```bash
 node tools/mutation-check.mjs --fast   # 只跑不依赖构建产物的（秒级）
-node tools/mutation-check.mjs          # 全部（含两条需要重新构建 + 跑端到端的）
+node tools/mutation-check.mjs          # 全部 24 条（含 6 条需要重新构建 + 跑端到端的，约 20 分钟）
 ```
 
-本轮 13 条变异全部被对应断言抓住（0 逃逸），清单见 `CODE_REVIEW.md` 第 10 节。
+第 6 轮的 24 条变异（含 6 条需要重新构建产物再跑端到端的）全部被对应断言抓住，0 逃逸；
+清单见 `CODE_REVIEW.md` 第 10、11 节。
 
 ## License
 

@@ -407,21 +407,22 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 ## 16. 第 6 轮（一键全量备份 + 发布就绪）验证记录 · 2026-12-13
 
 基线：分支 `arena/06123267-douban-books-movies-music-expo` 的第 5 轮末端 `a72936b`。
-本轮提交：`2365dd9`（已推送）。PR：**#8**（同一 PR 内含第 5 轮与本轮）。
+本轮提交：`2365dd9`、`9b4a5db`、`e1f72d4`、`29eeba2`（均已推送）。
+第 5 轮的 PR #8 已合并进 `main`（合并提交 `371a104`），本轮走 **PR #9**。
 
 ### 16.1 本轮跑过的命令与实测结果
 
 | 命令 | 实测结果 |
 | --- | --- |
 | `npm ci` | 成功（沙箱 `node_modules` 初始为空，先装再测） |
-| `npm run build` | `script.js` 318.29 KB / 325,932 字节；`验证通过：构建产物不包含 ESM import 语句` |
-| 连续两次构建 | `sha256` 一致（`ff0a2dde67d882ce…`）→ **可复现构建** |
-| `npm test` | **exit 0**：19 个单元套件 **573 通过 / 0 失败** + 端到端 **64 通过 / 0 失败** = **637 条断言**，`✗` 行 0 |
+| `npm run build` | `script.js` 327.92 KB / 335,789 字节；`验证通过：构建产物不包含 ESM import 语句` |
+| 连续两次构建 | `sha256` 一致（当前头 `7cb3ddfeb0171205…`；一键备份主体提交时为 `ff0a2dde67d882ce…`）→ **可复现构建** |
+| `npm test` | **exit 0**：19 个单元套件 **581 通过 / 0 失败** + 端到端 **65 通过 / 0 失败** = **646 条断言**，`✗` 行 0（数字为 `29eeba2` 之后重跑） |
 | `npm run lint` | exit 0，5 项全过（`node --check` / `lint-src` 21 文件 / `check-test-await` 20 套件 630 处调用 / `check-bundle-esm` / `check-bundle-modules` 16 项接线 + 15 项产物符号） |
-| `node tools/mutation-check.mjs --fast` | 16 条变异全部被预期断言抓住 |
-| `--only=M9` / `M10` / `M19` / `M20` / `M21` | 5 条端到端级变异（需重建产物）也全部被抓住 → 合计 **21/21，0 逃逸** |
-| `git diff --shortstat a72936b HEAD` | **21 files changed, 3645 insertions(+), 46 deletions(-)** |
-| 手写行数分布（同一 diff 内除 `script.js` 855 行为构建产物） | `src/` 1083（其中新增 `src/backup-plan.mjs`）、测试 1194、夹具 258、`tools/` 82、文档 152、其它 21 → **手写 ≈2790 行** |
+| `node tools/mutation-check.mjs --fast` | 18 条不依赖构建产物的变异全部被预期断言抓住 |
+| `node tools/mutation-check.mjs`（全量） | **24 条变异：24 抓住 / 0 逃逸**（其中 6 条 `needsBuild`，跑真实 bundle：M9、M10、M19、M20、M21、M24） |
+| `git diff --shortstat a72936b HEAD` | **24 files changed, 4782 insertions(+), 51 deletions(-)**（第 6 轮四个提交合计） |
+| 手写行数分布（同一 diff 内 `script.js` 1087 行是构建产物，不计入） | `src/` 1361、`test_*.mjs` 1383、夹具 258、`tools/` 111、文档 561、其它 21 → **手写 ≈3695 行** |
 | `gh api repos/.../releases` | `{"draft":true,"tag_name":"v2.2.0","name":"v2.2.0 一键全量备份"}` |
 | `gh api repos/.../tags` | `0`（草稿发布不生成标签，公开前不污染标签列表） |
 | `gh release create v0.0.0-verify ... asset.txt` | 释放创建成功、**资产上传失败**：`Post https://uploads.github.com/... EOF` → 该自检草稿已删除 |
@@ -468,3 +469,41 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 教训与本轮的另一条同类事故（R6-8：`state.backup` 不落盘）是同一件事的两面：
 **"东西还在"和"系统认为它在"是两回事**——工作区文件在但不在提交里，等于没在；
 对象字段在内存里但不在持久化白名单里，也等于没在。两者都要靠断言/命令去证，不能靠眼看。
+
+### 16.5 闭环复诊：还有没有"看不见的承诺"（提交 `29eeba2`）
+
+一键备份主体（16.2）落地后，我按一条标准重新过了一遍产品：**脚本对用户做出的每一句承诺，
+用户是否都有对应的、看得见的出口**。逐条结果：
+
+| 承诺 | 改前状态 | 本轮动作 |
+| --- | --- | --- |
+| "一次点完 8 类" | 已有入口 | 不动 |
+| "只交付一个 zip + 清单" | 已有 | 不动 |
+| "类别失败不带走整轮" | 已有 | 不动 |
+| "中途可停、下次从断点继续" | **只有机制，没有出口**：断点躺在 `localStorage`，用户唯一的查看方式是开控制台 | 面板底部新增「本地断点存档」（列出 / 体积 / 年龄 / 逐份清理 / 坏存档批量清理） |
+| "上架到脚本托管平台" | 受出网限制无法由本环境完成 | 保持"未上架"表述，见 16.3 |
+
+补这一步时抓到两条**只有跑真实 bundle 才会暴露**的缺陷（详见 `CODE_REVIEW.md` 11.2 的 R6-11、R6-12）：
+
+1. `listStateKeys()` 只认 `storage.keys()`，真实 `localStorage` 没有这个方法
+   （只有 `length` + `key(i)`）⇒ 它在浏览器里**永远返回空数组**；单测注入的 Map 型假对象
+   恰好有 `keys()`，所以一直绿。这是"测试替身比真实依赖更强"的假绿灯，与前一轮 R6-6
+   （字段对话框缺列，单测用 `selectedFields=null` 看不见）同族。
+2. 存档区块先渲染、随后被 `panelBody.innerHTML = ...` 整段冲掉——纯函数层（`describeArchives`）
+   全绿，用户却什么都看不见。
+
+本步实测（同一轮内执行）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `node test_backup_plan.mjs` | **73 通过 / 0 失败**（新增 L.1 ~ L.8） |
+| `node test_state.mjs` | **45 通过 / 0 失败**（D.8 补真实 `localStorage` 形状断言） |
+| `node test_e2e.mjs` | **65 通过 / 0 失败**（新增 E2E.66） |
+| `npm test` | **exit 0**，646 条断言，0 失败 |
+| `npm run lint` | **exit 0**（5 项） |
+| `node tools/mutation-check.mjs` | **24 条变异：24 抓住 / 0 逃逸**（新增 M22 只认 `keys()`、M23 静默丢坏存档、M24 面板不再枚举存档） |
+| `npm run build` ×2 | 字节一致（`sha256 7cb3ddfeb0171205…`，335,789 字节） |
+| `git push origin arena/…` | `e1f72d4..29eeba2` 推送成功 |
+
+仍未验证的部分与 16.3 相同：真实豆瓣页面、真实脚本管理器的安装/更新、Notion / Excel / Word /
+Obsidian 的导入观感，以及"上架"本身（出网被限制）。
