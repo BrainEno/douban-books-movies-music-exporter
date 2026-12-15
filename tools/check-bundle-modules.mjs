@@ -38,6 +38,10 @@ const REQUIRED_IMPORTS = {
     'broadcast-parser',
     'broadcast-flow',
     'backup-plan',
+    // 第 7 轮：导出方案。两个都必须直接接上——profile-ui 不在入口被调一次，
+    // 面板上就没有方案条，用户看得到功能没接线和没实现长得一模一样。
+    'export-profile',
+    'profile-ui',
   ],
   'src/export-builder.mjs': [
     'xlsx-builder',
@@ -64,6 +68,8 @@ const BUNDLE_SYMBOLS = {
   'broadcast-parser': 'parseBroadcastItems',
   'broadcast-flow': 'mergeBroadcastPage',
   'backup-plan': 'stabilizeManifestFiles',
+  'export-profile': 'resolveRunPlan',
+  'profile-ui': 'createProfileUi',
   'build-guard': null, // 只在构建期使用，**不该**进产物
 };
 
@@ -97,6 +103,10 @@ if (!fs.existsSync(BUNDLE)) {
   }
   // 广播相关的用户可见字符串必须在产物里（比"符号名在"更接近"功能真的在"）：
   // 中文界面文案、Markdown 落盘目录、列表页路径
+  // 方案条的 DOM id 必须在产物里：它比符号名更接近"面板上真的有这一行"
+  for (const needle of ['douban-media-export-profile-bar', 'douban-media-export-profile', 'renderProfileBar']) {
+    if (!bundle.includes(needle)) problems.push(`产物里找不到导出方案接线标记：${needle}`);
+  }
   for (const needle of ['\u5E7F\u64AD', 'broadcasts/', '/statuses']) {
     const label = needle === '\u5E7F\u64AD' ? '「广播」文案' : needle;
     if (!bundle.includes(needle) && !new RegExp(needle).test(bundle)) {

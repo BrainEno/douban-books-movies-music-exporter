@@ -27,7 +27,7 @@
 ```bash
 npm ci
 npm run build          # 内含两道校验：@version == package.json version；产物无 ESM 残留
-npm test               # 19 个单元套件 + 端到端（本版本：581 + 65 条断言，exit 0）
+npm test               # 21 个单元套件 + 端到端（本版本：667 + 68 条断言，exit 0）
 npm run lint           # node --check + lint-src + check-test-await + check-bundle-esm + check-bundle-modules
 node tools/mutation-check.mjs        # 变异检验：24 条必须全部被抓住（0 逃逸，约 20 分钟）
 git status --short     # 必须为空：script.js 是可复现构建产物
@@ -115,7 +115,7 @@ git status --short     # 必须为空：script.js 是可复现构建产物
 - 广播列表页的时间是相对文字，个别条目可能取不到绝对时间；这类条目会被明确计数，而不是静默丢弃。
 
 源码与测试：https://github.com/BrainEno/douban-books-movies-music-exporter
-（`npm test` 646 条断言、24 条变异检验全部通过；构建可复现）
+（`npm test` 735 条断言、28 条变异检验全部通过；构建可复现）
 ```
 
 ### 2.2 English description (for the same listing / OpenUserJS)

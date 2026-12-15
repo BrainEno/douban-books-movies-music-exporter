@@ -34,6 +34,8 @@ import {
   isBlockedError,
   isRetryableError,
   escapeCsvValue,
+  applyColumnLabels,
+  COLUMN_LABEL_MAX,
 } from './src/export-pure.mjs';
 
 const results = [];
@@ -442,6 +444,46 @@ await test('G.10 Notion 行的日记列用英文属性名（key），label 仍�
   const body = heads.find((h) => h.key === 'Body');
   assert.ok(body, 'Notion 属性名应为 Body');
   assert.equal(body.label, '正文 / Body');
+});
+
+// ============================================================
+// H. 自定义列名（第 7 轮：方案里的 columnLabels 落到表头）
+//
+// 为什么单列一组：列名是**用户可见文本**，改错了不影响解析、只影响他导入 Notion /
+// 打开 Excel 时看到什么，所以最容易在重构里被静默丢掉。三条断言分别守：
+// 生效、不重名、不动 key（key 一动，Notion 的属性映射就全断了）。
+// ============================================================
+
+await test('H.1 自定义列名改的是表头 label，取值仍按原字段', () => {
+  const headers = getSpreadsheetHeaders(null, { columnLabels: { title: '\u4E66\u540D' } });
+  const title = headers.find((h) => h.id === 'title');
+  assert.equal(title.label, '\u4E66\u540D', '\u8868\u5934\u5E94\u7528\u7528\u6237\u8D77\u7684\u540D\u5B57');
+  assert.equal(title.key, FIELD_SCHEMA.find((f) => f.id === 'title').spreadsheetKey, 'key \u4E0D\u80FD\u88AB\u6539\uFF08\u6539\u4E86 Notion \u5C5E\u6027\u6620\u5C04\u5C31\u65AD\u4E86\uff09');
+  // 行数据是按 key 组织的对象：列名只影响表头文本，取值仍走 spreadsheetKey
+  const rows = buildSpreadsheetRows([BOOK_ITEM]);
+  assert.equal(rows[0][title.key], BOOK_ITEM.title, '\u5217\u540D\u6539\u4E86\u4E5F\u4E0D\u80FD\u6362\u6210\u522B\u4EBA\u7684\u53D6\u503C');
+  const csv = createCsvText(rows, headers);
+  assert.ok(csv.split('\n')[0].includes('\u4E66\u540D'), 'CSV \u8868\u5934\u5E94\u8BE5\u7528\u4E0A\u81EA\u5B9A\u4E49\u5217\u540D');
+});
+
+await test('H.2 同名两列自动加序号（Notion/Excel 里重复表头没法用）', () => {
+  const headers = getSpreadsheetHeaders(null, { columnLabels: { title: '\u6807\u9898', summary: '\u6807\u9898' } });
+  const labels = headers.map((h) => h.label);
+  assert.equal(new Set(labels).size, labels.length, `\u8868\u5934\u4E0D\u5141\u8BB8\u91CD\u540D\uFF1A${labels.join(' | ')}`);
+  assert.ok(labels.includes('\u6807\u9898 (2)'), `\u7B2C\u4E8C\u4E2A\u540C\u540D\u5217\u5E94\u62FF\u5230\u5E8F\u53F7\uFF1A${labels.join(' | ')}`);
+});
+
+await test('H.3 空白列名与超长列名：空 = 不改，超长按码点截', () => {
+  const untouched = getSpreadsheetHeaders(null, { columnLabels: { title: '   ' } });
+  assert.equal(untouched.find((h) => h.id === 'title').label, FIELD_SCHEMA.find((f) => f.id === 'title').label, '\u7A7A\u767D\u5217\u540D\u7B49\u4E8E\u6CA1\u6539');
+  const long = applyColumnLabels([{ key: 'k', label: 'L', id: 'title' }], { title: '\u554A'.repeat(COLUMN_LABEL_MAX + 20) });
+  assert.equal(Array.from(long[0].label).length, COLUMN_LABEL_MAX, `\u957F\u5EA6\u4E0A\u9650\u6309\u7801\u70B9\uFF1A${Array.from(long[0].label).length}`);
+});
+
+await test('H.4 Notion 表头同样应用列名，但必填列一个都不能少', () => {
+  const headers = getNotionHeaders(new Set(['title']), { columnLabels: { title: '\u4E66\u540D' } });
+  assert.equal(headers.find((h) => h.id === 'title').label, '\u4E66\u540D');
+  for (const id of REQUIRED_FIELD_IDS) assert.ok(headers.some((h) => h.id === id), `\u5FC5\u586B\u5217 ${id} \u4E0D\u80FD\u88AB\u5217\u540D\u903B\u8F91\u642D\u6389`);
 });
 
 // ============================================================

@@ -369,7 +369,13 @@ export function buildMarkdownBundle(files, baseName, meta = {}) {
   return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: 'application/zip' };
 }
 
-export function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
+/**
+ * @param {object} [options]
+ *   - columnLabels: {fieldId: 新列名} —— 来自导出方案（profile）。
+ *     只改表头文字，不改取数键（rows 仍按 spreadsheetKey / notionKey 取值），
+ *     所以改名不会让任何一列变空。
+ */
+export function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options = {}) {
   const validation = validateSelectedFields(selectedFields);
   if (!validation.valid) {
     throw new Error(validation.error);
@@ -388,7 +394,11 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   const includeNoteFields = sortedItems.some(isNoteItem);
   // 广播同理：只有本次条目里真的有广播时才加那 10 列
   const includeBroadcastFields = sortedItems.some(isBroadcastItem);
-  const headerOptions = { includeNoteFields, includeBroadcastFields };
+  const headerOptions = {
+    includeNoteFields,
+    includeBroadcastFields,
+    columnLabels: options && options.columnLabels ? options.columnLabels : null,
+  };
   const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
   const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
 

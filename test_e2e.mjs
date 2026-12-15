@@ -222,6 +222,23 @@ class MockStorage {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 读取面板"导出格式"下拉的 option 声明（值 + 文案）
+/** 面板里「导出方案」那一行的结构快照（读不到返回 null，让断言直接报"没接上"） */
+function panelProfileBar(w) {
+  const bar = w.document.getElementById('douban-media-export-profile-bar');
+  if (!bar) return null;
+  const select = bar.querySelector('#douban-media-export-profile');
+  const summary = bar.querySelector('#douban-media-export-profile-summary');
+  const auto = bar.querySelector('#douban-media-export-profile-auto');
+  return {
+    text: (bar.textContent || '').replace(/\s+/g, ' ').trim(),
+    options: select ? [...select.querySelectorAll('option')].map((o) => ({ value: o.value, label: o.textContent.trim() })) : [],
+    value: select ? select.value : null,
+    summary: summary ? summary.textContent.replace(/\s+/g, ' ').trim() : '',
+    autoChecked: auto ? Boolean(auto.checked) : null,
+    buttons: [...bar.querySelectorAll('button')].map((b) => b.textContent.trim()),
+  };
+}
+
 function panelFormatSelect(w) {
   return w.document.getElementById('douban-media-export-format');
 }
@@ -550,6 +567,10 @@ async function runBrowserExport({
     dialogSteps,
     statusText: readStatus(),
     actionsHtml: (w.document.getElementById('douban-media-export-actions') || {}).innerHTML || '',
+    // 第 7 轮：方案条要在真实面板上被断言。E2E.66 那类 probe 是"现场点按钮"，
+    // 而方案条是常驻的一行，收进 run 结果比塞进某个探针回调更清楚。
+    profileBar: panelProfileBar(w),
+    dialogOpen: Boolean(w.document.querySelector('[role="dialog"]')),
     // 面板"导出格式"下拉的声明（P1-2：README 承诺可以只导出 Excel XLSX，需与实际选项一致）
     formatOptions: panelFormatOptions(w),
     formatLabels: panelFormatLabels(w),
@@ -1725,6 +1746,12 @@ const formatProbe = (w) => {
   };
 };
 
+/** 只观察格式对话框的开箱状态（预选值、提示条文案） */
+const profileFormatProbe = (w) => {
+  const hit = formatProbe(w);
+  return hit ? { kind: 'formats', ...hit } : null;
+};
+
 function seededRun(seedValue, format, count = 1, confirmFormats = null) {
   return runBrowserExport({
     url: noteUrlFor(count, format),
@@ -2675,6 +2702,138 @@ await test('E2E.66 面板列出本地断点存档，并能一键清掉（含读�
   const left = sBkPanel.states.map((x) => x.key);
   assert.deepEqual(left, [], `两份存档都应被清掉，实际残留：${left.join(', ')}`);
   assert.equal(sBkPanel.requests.length, 0, '看/清存档不该发任何网络请求');
+});
+
+// ============================================================
+// 第 7 轮：导出方案 E2E.67 ~ E2E.69
+//
+// 单元测试只能证明 src/profile-ui.mjs 自己渲染得对；**面板上的那一行到底在不在**
+// 取决于装配层有没有在每次 innerHTML 之后重新挂回去（第 6 轮 E2E.66 就是这么抓到
+// 渲染顺序 bug 的）。所以这一组必须在真实 bundle + 真实面板上验：
+//   67 面板里出现了方案条（下拉/摘要/管理/直接导出勾选框）
+//   68 勾了「按方案直接导出」+ 一份轻量方案：一个对话框都不弹，产物就是方案说的那几列那几份
+//   69 没勾时：方案只作预选，对话框照旧出现，用户当场改的算数
+// ============================================================
+
+const PROFILE_PREF_KEY = 'douban_media_export_pref:profiles';
+// 键名必须和生产一致：getPreferenceKey('profile-auto-run')
+const PROFILE_AUTO_KEY = 'douban_media_export_pref:profile-auto-run';
+
+function profileSeed(profiles, activeId) {
+  return JSON.stringify({
+    kind: 'douban-personal-export-profiles',
+    version: 1,
+    activeId: activeId || 'default',
+    profiles,
+  });
+}
+
+let sPfBar, sPfAuto, sPfSuggest;
+try {
+  sPfBar = await runBrowserExport({
+    url: 'https://www.douban.com/people/test/notes',
+    listHtml: buildNoteListHtml(1),
+    routes: {},
+    formats: [],
+    budgetMs: 2600,
+    autoDriveModals: false,
+    seedStorage: {
+      [PROFILE_PREF_KEY]: profileSeed([
+        { id: 'notion', name: '只进 Notion', formats: ['notion'], fields: ['title', 'year'] },
+      ], 'notion'),
+    },
+  });
+} catch (err) {
+  sPfBar = null;
+  console.log(`  [基础设施] 方案条场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+try {
+  // 「按方案直接导出」+ 轻量方案：驱动器不点任何对话框，跑完整条导出链路
+  sPfAuto = await runBrowserExport({
+    url: `https://www.douban.com/people/test/notes?${EXPORT_FLAG_PARAM}&start=0&media=note&export_mode=note&source_id=notes-auto&format=all`,
+    listHtml: buildNoteListHtml(1),
+    routes: NOTE_ROUTES_ALL,
+    formats: null, // 不给对话框勾选值：真走通了就不该出现对话框
+    budgetMs: 20000,
+    autoDriveModals: false,
+    seedStorage: {
+      [PROFILE_AUTO_KEY]: '1',
+      [PROFILE_PREF_KEY]: profileSeed([
+        {
+          id: 'light',
+          name: '轻量',
+          formats: ['spreadsheet'],
+          fields: ['title', 'year'],
+          columnLabels: { title: '书名', year: '年份' },
+        },
+      ], 'light'),
+    },
+  });
+} catch (err) {
+  sPfAuto = null;
+  console.log(`  [基础设施] 直接导出场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+try {
+  // 没勾「直接导出」：方案只作预选，对话框必须出现，且预选值来自方案
+  sPfSuggest = await runBrowserExport({
+    url: `https://www.douban.com/people/test/notes?${EXPORT_FLAG_PARAM}&start=0&media=note&export_mode=note&source_id=notes-suggest&format=all`,
+    listHtml: buildNoteListHtml(1),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['spreadsheet'],
+    budgetMs: 20000,
+    seedStorage: {
+      [PROFILE_PREF_KEY]: profileSeed([
+        { id: 'light', name: '轻量', formats: ['spreadsheet'], fields: ['title', 'year'] },
+      ], 'light'),
+    },
+    probe: profileFormatProbe,
+  });
+} catch (err) {
+  sPfSuggest = null;
+  console.log(`  [基础设施] 预选场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.67 真实面板里出现了「导出方案」这一行（接线没被 innerHTML 冲掉）', () => {
+  assert.ok(sPfBar, '面板场景应完成');
+  const bar = sPfBar.profileBar;
+  assert.ok(bar, '方案条必须在面板里：它曾被后续 innerHTML 赋值整段冲掉，纯函数单测看不见');
+  const labels = bar.options.map((o) => o.label);
+  assert.ok(labels.some((t) => t.includes('只进 Notion')), `下拉里应列出用户存的方案：${labels.join(' / ')}`);
+  assert.equal(labels[0].includes('默认方案') && labels[0].includes('推荐'), true, `内置默认必须排第一并标为推荐（懒人路径的落点）：${labels.join(' / ')}`);
+  assert.equal(bar.value, 'notion', '上次用的方案应被恢复');
+  // 摘要不重复方案名（下拉里就在正上方），它要说的是"这个方案具体会产出什么"
+  assert.match(bar.summary, /2\/\d+ 字段/, `摘要要说清列数（含全集分母，用户才知道裁掉了多少）：${bar.summary}`);
+  assert.match(bar.summary, /Notion CSV/, `摘要要点名会产出哪种格式：${bar.summary}`);
+  assert.match(bar.summary, /仍会弹确认/, `摘要要说这次还会不会弹确认（那是用户最想知道的差别）：${bar.summary}`);
+  assert.ok(bar.buttons.some((t) => t.includes('管理方案')), `应能进入方案管理：${bar.buttons.join('/')}`);
+  assert.ok(bar.buttons.some((t) => t.includes('列名')), `应能改列名：${bar.buttons.join('/')}`);
+  assert.equal(bar.autoChecked, false, '没设置时默认仍逐项确认——「要确认」是默认状态，不是回归');
+});
+
+await test('E2E.68 勾了「按方案直接导出」：一个对话框都不弹，产物就是方案说的那几列那几份', () => {
+  assert.ok(sPfAuto, '直接导出场景应完成');
+  assert.equal(sPfAuto.dialogOpen, false, '按方案跑完后不该有对话框留在页面上');
+  const csv = sPfAuto.firstByName('.csv');
+  assert.ok(csv && csv.content, `应交付方案指定的那 1 份 CSV，实际下载：${sPfAuto.downloads.map((d) => d.fileName).join(', ') || '（无）'}`);
+  assert.equal(sPfAuto.downloads.length, 1, `产物份数必须等于方案的格式数，实际：${sPfAuto.downloads.map((d) => d.fileName).join(', ')}`);
+  // 驱动器全程没点过任何按钮（autoDriveModals:false）却拿到了产物——
+  // 这就是"没被对话框卡住"最硬的证明，比再读一遍 dialogSteps 更实在。
+  assert.deepEqual(Object.keys(sPfAuto.clicked).filter((k) => sPfAuto.clicked[k]), [], '驱动器一次都没点，导出却完成了');
+  const header = csv.content.split('\n')[0].replace(/^\uFEFF/, '');
+  assert.match(header, /书名/, `表头该用方案的自定义列名：${header}`);
+  assert.match(header, /年份/, `表头该用方案的自定义列名：${header}`);
+  assert.equal(/评分|收藏|标签/.test(header), false, `方案没勾的列不能混进来：${header}`);
+});
+
+await test('E2E.69 没勾「直接导出」时方案只作预选，对话框照旧出现（自定义永远优先）', () => {
+  assert.ok(sPfSuggest, '预选场景应完成');
+  const seen = (sPfSuggest.probeHits || []).filter(Boolean);
+  const fmt = seen.find((h) => h.kind === 'formats');
+  assert.ok(fmt, '格式对话框必须出现：默认路径永远保留逐项确认');
+  assert.deepEqual(fmt.checked, ['spreadsheet'], `预选应来自方案里存的格式，实际：${fmt.checked.join(',')}`);
+  assert.match(fmt.notice, /方案/, `提示条要说明这次是按方案预填的，实际：${fmt.notice}`);
 });
 
 // ============================================================
