@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.2.0
+// @version      2.3.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -91,6 +91,16 @@ import {
   defaultBackupInclude,
 } from './backup-plan.mjs';
 import { createZip, utf8Bytes } from './zip-builder.mjs';
+// 第 7 轮：导出方案（Profile）。纯逻辑与界面各自成模块，装配层只做接线——
+// 这样"方案存了什么、怎么落到这一次导出"能被单元测试独立守住，而不是只能靠端到端。
+import {
+  createProfileStore,
+  resolveRunPlan,
+  isDefaultLike,
+  DEFAULT_PROFILE_ID,
+  PROFILE_SCHEMA_VERSION,
+} from './export-profile.mjs';
+import { createProfileUi } from './profile-ui.mjs';
 
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
@@ -184,6 +194,10 @@ import {
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
     // 格式偏好的结构版本（与字段偏好分开算）：v2 起用 {schemaVersion, values} 存
     const FORMAT_PREF_VERSION = 2;
+    // 方案存在 pref 命名空间下：listStateKeys() 只列 state 前缀，
+    // 混进 state 前缀会让方案被当成"未完成的断点存档"列出来（第 5 轮踩过这个坑）。
+    const PROFILES_PREF_KEY = getPreferenceKey("profiles");
+    const PROFILE_AUTO_RUN_KEY = getPreferenceKey("profile-auto-run");
     // 旧版写进 localStorage 的格式值 → 现在的键。改名不迁移就等于偷偷丢掉用户偏好。
     const FORMAT_VALUE_ALIASES = {
       csv: EXPORT_FORMATS.SPREADSHEET,
@@ -863,6 +877,7 @@ import {
 
       <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
     `;
+      renderProfileBar(panelBody);
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const backupRange = qs("#douban-backup-time-range", panelBody);
@@ -998,6 +1013,7 @@ import {
         \u5BFC\u51FA\u5F53\u524D\u8C46\u5217 / \u4E66\u5355
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const button = qs("#douban-doulist-export-button", panelBody);
       button?.addEventListener("click", () => {
@@ -1029,6 +1045,7 @@ import {
         \u5BFC\u51FA\u6211\u7684\u65E5\u8BB0
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const button = qs("#douban-note-export-button", panelBody);
       button?.addEventListener("click", () => {
@@ -1093,6 +1110,7 @@ import {
         导出我的广播
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const range = qs("#douban-broadcast-time-range", panelBody);
       const extra = qs("#douban-broadcast-time-extra", panelBody);
@@ -2104,7 +2122,7 @@ import {
       a.click();
       document.body.removeChild(a);
     }
-    function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
+    function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options) {
       const validation = validateSelectedFields(selectedFields);
       if (!validation.valid) {
         throw new Error(validation.error);
@@ -2120,7 +2138,9 @@ import {
         selectedMedia,
         mode,
         selectedFields,
-        selectedFormats
+        selectedFormats,
+        // 方案里的自定义列名从这里进产物：只改表头文字，取数键不变
+        options || {}
       );
 
       const datePart = (/* @__PURE__ */ new Date()).toISOString().split("T")[0].replaceAll("-", "");
@@ -2290,6 +2310,164 @@ import {
       // 偏好读写失败不影响导出（createSelectionMemory 内部已吞异常）
       return typeof localStorage === "undefined" ? null : localStorage;
     }
+    // ---------- 第 7 轮：导出方案（Profile）接线 ----------
+    // 这一层只做三件事：把 store/UI 建起来、把面板上的方案条挂上去、把方案翻译成
+    // "这一次导出要怎么跑"。字段/格式/时间/详情页/列名的语义全在 export-profile.mjs，
+    // 渲染细节全在 profile-ui.mjs，装配层不留第二份判断（否则迟早两边不一致）。
+    const profileBars = [];
+    let profileUiHandle = null;
+    function profileFieldUniverse() {
+      // 字段全集取 backup 的并集（含日记 / 广播列）：同一份方案要同时管单类导出和
+      // 一键备份，若按入口分别取集合，切个入口列就会莫名其妙变了。
+      return collectFieldOptions("backup");
+    }
+    function profileTaskUniverse() {
+      return backupTaskDefinitions().map((task) => task.key);
+    }
+    function isProfileAutoRun() {
+      try {
+        const storage = prefStorage();
+        return storage ? storage.getItem(PROFILE_AUTO_RUN_KEY) === "1" : false;
+      } catch (error) {
+        return false;
+      }
+    }
+    function setProfileAutoRun(value) {
+      try {
+        const storage = prefStorage();
+        if (!storage) return false;
+        if (value) storage.setItem(PROFILE_AUTO_RUN_KEY, "1");
+        else storage.removeItem(PROFILE_AUTO_RUN_KEY);
+        return true;
+      } catch (error) {
+        // 写不进偏好只是"下次还要弹确认"，不该打扰导出
+        return false;
+      }
+    }
+    function activeProfile() {
+      try {
+        return profileUi().storeActive();
+      } catch (error) {
+        return null;
+      }
+    }
+    function profileUi() {
+      if (profileUiHandle) return profileUiHandle;
+      const store = createProfileStore(prefStorage(), {
+        key: PROFILES_PREF_KEY,
+        logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-${kind}: ${detail}`),
+      });
+      profileUiHandle = createProfileUi({
+        document,
+        store,
+        fieldOptions: profileFieldUniverse,
+        formatOptions: () => FORMAT_OPTIONS,
+        taskKeys: profileTaskUniverse,
+        isAutoRun: isProfileAutoRun,
+        setAutoRun: setProfileAutoRun,
+        downloadText: (fileName, text, mimeType) => {
+          const url = createBlobUrl(text, mimeType || "application/json;charset=utf-8;");
+          triggerDownload(url, fileName);
+        },
+        onNotice: (message) => {
+          console.log(`[\u8C46\u74E3\u5907\u4EFD] ${message}`);
+          try {
+            setOverlayStatus(message);
+          } catch (error) {
+            /* 状态栏不可用时只留控制台 */
+          }
+        },
+        onChanged: () => {
+          for (const bar of profileBars) {
+            try {
+              bar.refresh();
+            } catch (error) {
+              /* 某个面板已卸载 */
+            }
+          }
+        },
+      });
+      // 装配层需要一个不依赖 UI 的入口拿当前方案（UI 只暴露 planForRun）
+      profileUiHandle.storeActive = () => store.active();
+      profileUiHandle.storeRef = store;
+      return profileUiHandle;
+    }
+    /** 在面板里插入"导出方案"行。必须在 panelBody.innerHTML 赋值之后调用。 */
+    function renderProfileBar(panelBody) {
+      if (!panelBody) return;
+      try {
+        const bar = profileUi().renderBar(panelBody);
+        if (bar) profileBars.push(bar);
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-bar-failed: ${String((error && error.message) || error)}`);
+      }
+    }
+    /**
+     * 方案 → 这一轮的计划。取不到方案时返回 null，调用方退回原有的"逐项弹确认"路径，
+     * 绝不让方案层的故障把导出本身带崩。
+     */
+    function profileRunPlan() {
+      try {
+        return profileUi().planForRun();
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-plan-failed: ${String((error && error.message) || error)}`);
+        return null;
+      }
+    }
+    /** 面板勾了"直接导出"才跳过确认对话框；其它情况一律照旧弹窗 */
+    function profileAutoPlan() {
+      if (!isProfileAutoRun()) return null;
+      return profileRunPlan();
+    }
+    /** 把这一次的勾选存成方案（对话框里的「存为方案」入口） */
+    function saveProfileFromRun(run) {
+      try {
+        profileUi().promptSaveAs(run, () => {});
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String((error && error.message) || error)}`);
+      }
+    }
+    /**
+     * "按方案直接导出"打开时算出这一轮的选择；任何一项凑不齐就返回 null，
+     * 让调用方退回逐项确认——静默导出一张空表比多弹一个对话框严重得多。
+     */
+    function autoSelectionFor(selectedMedia) {
+      const plan = profileAutoPlan();
+      if (!plan) return null;
+      const options = collectFieldOptions(selectedMedia);
+      const allowed = new Set(options.map((o) => o.key));
+      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      for (const o of options) {
+        if (o.required) fields.add(o.key);
+      }
+      if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      return {
+        fields,
+        formats: plan.formats,
+        notes: plan.notes,
+        columnLabels: plan.columnLabels,
+      };
+    }
+    /**
+     * 列名与"要不要跳过确认"是两件事：列名属于方案本身，用户没勾那个复选框不该改变它。
+     * 两条路都取方案列名，但只解析一次（resolveRunPlan 不是免费的，导出主路径上别白跑）。
+     */
+    function autoRunColumnLabels(auto) {
+      if (auto && auto.columnLabels) return auto.columnLabels;
+      return (profileRunPlan() || {}).columnLabels || null;
+    }
+    /** 方案信息进备份清单（回溯"这次是用哪套口径备的"） */
+    function profileStamp() {
+      const profile = activeProfile();
+      if (!profile) return null;
+      return {
+        id: profile.id,
+        name: profile.name,
+        builtin: profile.id === DEFAULT_PROFILE_ID,
+        customised: !isDefaultLike(profile),
+        schemaVersion: PROFILE_SCHEMA_VERSION,
+      };
+    }
     function promptFieldSelection(selectedMedia) {
       return new Promise((resolve) => {
         const options = collectFieldOptions(selectedMedia);
@@ -2301,16 +2479,30 @@ import {
           requiredIds,
         });
         const remembered = memory.load(allIds);
+        // 方案优先于"上次碰巧勾的"：方案是用户显式存下来的口径，记忆只是操作残留。
+        const profile = activeProfile();
+        const plan = profileRunPlan();
+        let initialChecked = remembered.ok ? remembered.values : null;
+        let noticeText = remembered.ok
+          ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002"
+          : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
+          const allowed = new Set(allIds);
+          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          for (const id of requiredIds) picked.add(id);
+          if (picked.size) {
+            initialChecked = picked;
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+          }
+        }
         const group = createCheckboxList(document, {
           options,
-          // 无记忆时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
-          checked: remembered.ok ? remembered.values : null,
+          // 无记忆也无方案时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
+          checked: initialChecked,
         });
         const notice = document.createElement("p");
         notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        notice.textContent = remembered.ok
-          ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002"
-          : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        notice.textContent = noticeText;
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
           description:
@@ -2332,11 +2524,14 @@ import {
               return;
             }
             memory.save([...selected]);
+            lastFieldSelection = [...selected];
             resolve(selected);
           },
         });
       });
     }
+    // 「存为方案」需要知道刚才的字段勾选；对话框是分两步的，这里做一次窄范围传递。
+    let lastFieldSelection = null;
     function promptFormatSelection(explicitFormat, options = {}) {
       return new Promise((resolve) => {
         const allKeys = FORMAT_OPTIONS.map((o) => o.key);
@@ -2371,10 +2566,26 @@ import {
           legacy,
           defaults: () => (explicitFormat === EXPORT_FORMATS.ALL ? new Set(allKeys) : new Set(allKeys)),
         });
-        const initial = resolved.values;
+        let initial = resolved.values;
+        // 方案优先于历史记忆（方案是用户显式存的口径），但**输给面板里这次的明确选择**：
+        // 下拉框选了"只导出 Notion CSV"就是当下的意图，不能被上次存的方案盖掉。
+        const activeProfileForFormats = activeProfile();
+        let profileFormatNote = "";
+        if (
+          activeProfileForFormats &&
+          Array.isArray(activeProfileForFormats.formats) &&
+          resolved.source !== "explicit"
+        ) {
+          const allowed = new Set(allKeys);
+          const picked = new Set(activeProfileForFormats.formats.filter((key) => allowed.has(key)));
+          if (picked.size) {
+            initial = picked;
+            profileFormatNote = `\u5DF2\u6309\u65B9\u6848\u300C${activeProfileForFormats.name}\u300D\u9884\u7F6E ${picked.size} \u790D\u683C\u5F0F\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+          }
+        }
         const notice = document.createElement("p");
         notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        notice.textContent =
+        notice.textContent = profileFormatNote || (
           resolved.source === "explicit"
             ? `\u5DF2\u6309\u4F60\u5728\u9762\u677F\u91CC\u7684\u9009\u62E9\uFF1A${labelForFormat(explicitFormat)}\u3002\u8FD9\u91CC\u53EF\u4EE5\u518D\u52A0\u5176\u4ED6\u683C\u5F0F\u3002`
             : resolved.source === "history"
@@ -2383,7 +2594,7 @@ import {
               : "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u683C\u5F0F\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002"
             : resolved.source === "legacy"
             ? "\u5DF2\u4ECE\u65E7\u7248\u8BB0\u5F55\u6062\u590D\u683C\u5F0F\u9009\u62E9\uFF08\u65B0\u7248\u683C\u5F0F\u5217\u8868\u5DF2\u66F4\u65B0\uFF0C\u65E0\u6548\u9879\u5DF2\u5FFD\u7565\uFF09\u3002"
-            : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+            : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002");
         const group = createCheckboxList(document, {
           options: FORMAT_OPTIONS,
           checked: [...initial],
@@ -2398,11 +2609,13 @@ import {
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
+            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
           ],
           backdrop: "close",
           onClose: (reason, action) => {
-            if (!action || action.value !== "ok") {
+            if (!action || (action.value !== "ok" && action.value !== "save-profile")) {
               resolve(null);
               return;
             }
@@ -2417,6 +2630,18 @@ import {
               return;
             }
             memory.save([...selected]);
+            if (action.value === "save-profile") {
+              const base = activeProfile() || {};
+              saveProfileFromRun({
+                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...selected],
+                scope: (options && options.profileScope) || base.scope || null,
+                time: (options && options.profileTime) || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null,
+              });
+            }
             resolve(selected);
           },
         });
@@ -2471,15 +2696,21 @@ import {
         );
         return;
       }
-      const selectedFields = await promptFieldSelection(selectedMedia);
+      const auto = autoSelectionFor(selectedMedia);
+      const selectedFields = auto ? auto.fields : await promptFieldSelection(selectedMedia);
       if (selectedFields === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
-      const selectedFormats = await promptFormatSelection(format);
+      const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
+      }
+      if (auto && auto.notes && auto.notes.length) {
+        // 方案被裁剪过（字段被删、格式不再支持…）必须说，不能默默少几列
+        console.log(`[\u8C46\u74E3\u5907\u4EFD] ${auto.notes.join(' / ')}`);
+        setOverlayStatus(`\u6309\u65B9\u6848\u76F4\u63A5\u5BFC\u51FA\uFF1A${auto.notes.join(' / ')}`);
       }
       let downloads;
       try {
@@ -2488,7 +2719,10 @@ import {
           selectedMedia,
           mode,
           selectedFields,
-          selectedFormats
+          selectedFormats,
+          // 方案的自定义列名对"直接导出"和"逐项确认"两条路都生效：列名属于方案，
+          // 用户没勾那个复选框不该改变它。
+          { columnLabels: autoRunColumnLabels(auto) }
         );
       } catch (error) {
         setOverlayStatus(
@@ -2842,19 +3076,26 @@ import {
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
+        // 方案的 scope / enrich 作为初始勾选：显式存过的口径优先于"全选"的通用默认，
+        // 但对话框照旧出现——用户当场想改就能改，改动不回写方案。
+        const profile = activeProfile();
+        const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
         const group = createCheckboxList(document, {
           options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: Object.keys(defaultBackupInclude()),
+          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude()),
         });
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
-        enrich.innerHTML = '<input type="checkbox" checked style="margin-top:3px;">';
+        const enrichChecked = !profile || profile.enrich !== false;
+        enrich.innerHTML = `<input type="checkbox"${enrichChecked ? " checked" : ""} style="margin-top:3px;">`;
         const enrichText = document.createElement("span");
         enrichText.textContent = "补全书影音详情页（作者/出版社/ISBN/IMDb/简介等）。每个条目多一次请求，几百条要等十几到几十分钟；不勾则只备份列表页能看到的信息。";
         enrich.appendChild(enrichText);
         const note = document.createElement("p");
         note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。`;
+        note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。${
+          scoped ? `\n\uff08\u5df2\u6309\u65b9\u6848\u300c${profile.name}\u300d\u9884\u7f6e ${scoped.size} \u4e2a\u7c7b\u522b\uff0c\u6539\u52a8\u53ea\u5f71\u54cd\u672c\u6b21\uff09` : ''
+        }`;
         openDialog(document, {
           title: "一键全量备份：选择范围",
           description: "勾选要备份的类别。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
@@ -3039,7 +3280,22 @@ import {
           repackOnly = true;
         }
       }
-      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : await promptBackupScope(people);
+      // 开了「按方案直接导出」时连范围对话框也跳过：这就是"懒人路径"——
+      // 存好方案，之后每次一键备份只有点一下、等一个 zip。
+      const autoPlan = profileAutoPlan();
+      const scope = repackOnly
+        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false }
+        : autoPlan
+        ? {
+            include: Object.fromEntries(
+              tasks.map((t) => [
+                t.key,
+                autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false,
+              ]),
+            ),
+            enrichDetails: autoPlan.enrich !== false,
+          }
+        : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("已取消。既有存档保持不变，下次仍可继续。");
         return;
@@ -3050,7 +3306,10 @@ import {
         if (!scope.include[task.key]) task.status = "skipped";
       }
       tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
-      const spec = readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
+      // 直接导出时时间范围也来自方案（否则"按方案跑"会漏掉这一维，产出比预期多一倍东西）
+      const spec =
+        (autoPlan && autoPlan.time) ||
+        readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
       const filter = createDateFilter(spec, { now: new Date() });
       if (!filter.ok) {
         setOverlayStatus(`时间范围无效：${filter.error}`);
@@ -3199,15 +3458,23 @@ import {
         setOverlayStatus(`没有抓到任何条目${abortAll ? `（${abortAll}）` : ""}。可以稍后重试；若页面提示需要登录，请先在浏览器里登录豆瓣，再点一次「一键全量备份」从断点继续。`);
         return;
       }
-      const selectedFields = await promptFieldSelection("backup");
+      const auto = autoSelectionFor("backup");
+      const plan = profileRunPlan() || {};
+      const selectedFields = auto ? auto.fields : await promptFieldSelection("backup");
       if (!selectedFields) {
         setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
         return;
       }
-      const selectedFormats = await promptFormatSelection(EXPORT_FORMATS.ALL, { scopeNotice: "\u5168\u91CF\u5907\u4EFD\uff1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uff0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002" });
+      const selectedFormats = auto ? auto.formats : await promptFormatSelection(EXPORT_FORMATS.ALL, {
+        profileScope: tasks.map((task) => task.key),
+        scopeNotice: "\u5168\u91CF\u5907\u4EFD\uff1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uff0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002",
+      });
       if (!selectedFormats) {
         setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
         return;
+      }
+      if (auto && auto.notes && auto.notes.length) {
+        console.log(`[\u8C46\u74E3\u5907\u4EFD] ${auto.notes.join(' / ')}`);
       }
       setOverlayStatus("正在打包备份文件...");
       const warnings = [];
@@ -3231,7 +3498,15 @@ import {
           if (!groupItems.length) continue;
           let groupPure;
           try {
-            groupPure = createDownloadsPure(groupItems, group === "misc" ? "mixed" : group, "full", selectedFields, selectedFormats);
+            groupPure = createDownloadsPure(
+              groupItems,
+              group === "misc" ? "mixed" : group,
+              "full",
+              selectedFields,
+              selectedFormats,
+              // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
+              { columnLabels: (auto && auto.columnLabels) || plan.columnLabels || null }
+            );
           } catch (error) {
             // 单个类别构造失败不能带走整包（例如该类别对某格式不适用）
             warnings.push(`${dirName} 导出失败：${String(error?.message || error)}`);
@@ -3254,6 +3529,7 @@ import {
           throw new Error("所选格式没有生成任何文件");
         }
         const manifest = buildBackupManifest({
+          profile: profileStamp(),
           tasks,
           items,
           version: SCRIPT_VERSION,

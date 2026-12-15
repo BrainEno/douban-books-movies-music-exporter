@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.2.0
+// @version      2.3.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -219,22 +219,52 @@ var doubanExporter = (() => {
   var REQUIRED_FIELD_IDS = new Set(
     FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id)
   );
+  var COLUMN_LABEL_MAX = 60;
+  function applyColumnLabels(headers, columnLabels) {
+    const map = columnLabels && typeof columnLabels === "object" ? columnLabels : null;
+    const used = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const header of headers || []) {
+      let label = String(header.label == null ? "" : header.label);
+      const custom = map ? map[header.id] : void 0;
+      if (typeof custom === "string" && custom.trim()) {
+        label = Array.from(custom.trim()).slice(0, COLUMN_LABEL_MAX).join("");
+      }
+      let final = label;
+      if (used.has(final)) {
+        let n = 2;
+        while (used.has(`${label} (${n})`)) n += 1;
+        final = `${label} (${n})`;
+      }
+      used.add(final);
+      out.push({ key: header.key, label: final, id: header.id == null ? null : header.id });
+    }
+    return out;
+  }
   function getSpreadsheetHeaders(selectedFields, options) {
-    return effectiveSchema(options).filter(
-      (f) => !selectedFields || selectedFields.has(f.id)
-    ).map((f) => ({
-      key: f.spreadsheetKey,
-      label: f.label
-    }));
+    return applyColumnLabels(
+      effectiveSchema(options).filter(
+        (f) => !selectedFields || selectedFields.has(f.id)
+      ).map((f) => ({
+        key: f.spreadsheetKey,
+        label: f.label,
+        id: f.id
+      })),
+      options && options.columnLabels
+    );
   }
   function getNotionHeaders(selectedFields, options) {
     const schema = effectiveSchema(options);
     const effectiveFields = selectedFields ? new Set(selectedFields) : new Set(schema.map((f) => f.id));
     REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-    return schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
-      key: f.notionKey,
-      label: f.label
-    }));
+    return applyColumnLabels(
+      schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
+        key: f.notionKey,
+        label: f.label,
+        id: f.id
+      })),
+      options && options.columnLabels
+    );
   }
   function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
@@ -2053,6 +2083,9 @@ var doubanExporter = (() => {
       kind: "douban-personal-export",
       manifestVersion: 1,
       scriptVersion: input.version || "",
+      // 用的是哪套导出方案（第 7 轮）。回溯时用：半年后看见一份只有 4 列的备份，
+      // 第一反应应该是"当时用了轻量方案"，而不是"脚本把我数据弄丢了"。
+      profile: input.profile || null,
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       startedAt: input.startedAt || null,
       durationMs: Number(input.durationMs) || 0,
@@ -2153,6 +2186,10 @@ var doubanExporter = (() => {
     lines.push(`\u751F\u6210\u65F6\u95F4\uFF1A${manifest.createdAt}`);
     lines.push(`\u811A\u672C\u7248\u672C\uFF1A${manifest.scriptVersion || "(\u672A\u77E5)"}`);
     lines.push(`\u65F6\u95F4\u8303\u56F4\uFF1A${manifest.timeRange}`);
+    if (manifest.profile && manifest.profile.name) {
+      const tail = manifest.profile.builtin ? "\uFF08\u5185\u7F6E\u9ED8\u8BA4\uFF0C\u672A\u505A\u5B9A\u5236\uFF09" : manifest.profile.customised === false ? "\uFF08\u672A\u505A\u5B9A\u5236\uFF09" : "";
+      lines.push(`\u5BFC\u51FA\u65B9\u6848\uFF1A${manifest.profile.name}${tail}`);
+    }
     lines.push("");
     lines.push("\u76EE\u5F55\u7ED3\u6784");
     const dirs = /* @__PURE__ */ new Set();
@@ -2591,6 +2628,1457 @@ var doubanExporter = (() => {
     }
     zipBytes.set(eocd, pos);
     return zipBytes;
+  }
+
+  // src/export-profile.mjs
+  var PROFILE_SCHEMA_VERSION = 1;
+  var DEFAULT_PROFILE_ID = "default";
+  var PROFILE_KIND = "douban-personal-export-profile";
+  var MAX_PROFILES = 20;
+  var MAX_PROFILE_NAME_LENGTH = 24;
+  var MAX_COLUMN_LABEL_ENTRIES = 400;
+  var TIME_MODE_VALUES = new Set(Object.values(TIME_FILTER_MODES));
+  var ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+  function clipText(value, max) {
+    const chars = Array.from(String(value == null ? "" : value).trim());
+    return chars.slice(0, max).join("");
+  }
+  function sanitizeName(value, fallback) {
+    const name = clipText(value, MAX_PROFILE_NAME_LENGTH);
+    return name || String(fallback || "\u672A\u547D\u540D\u65B9\u6848");
+  }
+  function newProfileId(nowMs, seed) {
+    const rnd = String(Math.floor(seed % 1 * 1e6)).padStart(6, "0");
+    return `p${Math.floor(nowMs / 1e3).toString(36)}${rnd}`;
+  }
+  function parseBoolFlag(value, fallback = true) {
+    if (value === void 0 || value === null || value === "") return fallback;
+    if (value === false || value === 0 || value === "false" || value === "0") return false;
+    return true;
+  }
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+  function sanitizeIdList(input, allowed) {
+    if (input == null) return { values: null, dropped: [], emptied: false };
+    const list = Array.isArray(input) ? input : [input];
+    const seen = /* @__PURE__ */ new Set();
+    const kept = [];
+    const dropped = [];
+    for (const raw of list) {
+      const id = String(raw == null ? "" : raw).trim();
+      if (!id) continue;
+      if (seen.has(id)) continue;
+      if (allowed && allowed.length && !allowed.includes(id)) {
+        dropped.push(id);
+        continue;
+      }
+      seen.add(id);
+      kept.push(id);
+    }
+    if (!kept.length) return { values: null, dropped, emptied: true };
+    return { values: kept, dropped, emptied: false };
+  }
+  function sanitizeTimeSpec(input) {
+    if (input == null) return { time: null, issue: null };
+    if (!isPlainObject(input)) return { time: null, issue: "time-not-object" };
+    const mode = String(input.mode || TIME_FILTER_MODES.ALL);
+    if (!TIME_MODE_VALUES.has(mode)) return { time: null, issue: "time-mode-unknown" };
+    if (mode === TIME_FILTER_MODES.ALL) return { time: null, issue: null };
+    const filter = createDateFilter({
+      mode,
+      year: input.year,
+      from: input.from,
+      to: input.to
+    });
+    if (filter.error) return { time: null, issue: `time-invalid:${filter.error}` };
+    const spec = { mode };
+    if (mode === TIME_FILTER_MODES.YEAR) spec.year = Number(input.year);
+    if (mode === TIME_FILTER_MODES.CUSTOM) {
+      if (input.from) spec.from = clipText(input.from, 10);
+      if (input.to) spec.to = clipText(input.to, 10);
+    }
+    if (input.includeUndated === true) spec.includeUndated = true;
+    return { time: spec, issue: null };
+  }
+  function sanitizeColumnLabels(input) {
+    if (input == null) return { labels: null, dropped: 0, truncated: 0 };
+    if (!isPlainObject(input)) return { labels: null, dropped: 0, truncated: 0 };
+    const out = {};
+    let dropped = 0;
+    const entries = Object.entries(input);
+    const truncated = Math.max(0, entries.length - MAX_COLUMN_LABEL_ENTRIES);
+    for (const [id, value] of entries.slice(0, MAX_COLUMN_LABEL_ENTRIES)) {
+      const label = typeof value === "string" ? clipText(value, COLUMN_LABEL_MAX) : "";
+      if (!label || !ID_PATTERN.test(String(id))) {
+        dropped += 1;
+        continue;
+      }
+      out[String(id)] = label;
+    }
+    return { labels: Object.keys(out).length ? out : null, dropped, truncated };
+  }
+  function createDefaultProfile(overrides = {}) {
+    return {
+      profileVersion: PROFILE_SCHEMA_VERSION,
+      id: DEFAULT_PROFILE_ID,
+      name: "\u9ED8\u8BA4\u65B9\u6848",
+      builtin: true,
+      fields: null,
+      formats: null,
+      scope: null,
+      time: null,
+      enrich: true,
+      columnLabels: null,
+      createdAt: null,
+      updatedAt: null,
+      ...overrides
+    };
+  }
+  function normalizeProfile(input, ctx = {}) {
+    const issues = [];
+    const dropped = { fields: [], formats: [], scope: [] };
+    if (!isPlainObject(input)) {
+      return { ok: false, profile: null, issues: ["not-object"], dropped };
+    }
+    const nowMs = ctx.now instanceof Date ? ctx.now.getTime() : Date.now();
+    const stamp = new Date(nowMs).toISOString();
+    if (input.profileVersion != null && Number(input.profileVersion) !== PROFILE_SCHEMA_VERSION) {
+      issues.push("schema-version");
+      input = {
+        profileVersion: PROFILE_SCHEMA_VERSION,
+        id: input.id,
+        name: input.name,
+        enrich: input.enrich,
+        columnLabels: input.columnLabels
+      };
+    }
+    let id = String(input.id == null ? "" : input.id).trim();
+    if (id === DEFAULT_PROFILE_ID) {
+      issues.push("default-reset");
+      return { ok: true, profile: createDefaultProfile(), issues, dropped };
+    }
+    if (id && !ID_PATTERN.test(id)) {
+      issues.push("id-invalid");
+      id = "";
+    }
+    if (!id) {
+      id = ctx.id && ID_PATTERN.test(ctx.id) ? ctx.id : newProfileId(nowMs, Math.random());
+    }
+    const fields = sanitizeIdList(input.fields, ctx.allowedFieldIds);
+    dropped.fields = fields.dropped;
+    if (fields.dropped.length) issues.push(`fields-unknown:${fields.dropped.length}`);
+    if (fields.emptied) issues.push("fields-empty");
+    const formats = sanitizeIdList(input.formats, ctx.allowedFormats);
+    dropped.formats = formats.dropped;
+    if (formats.dropped.length) issues.push(`formats-unknown:${formats.dropped.length}`);
+    if (formats.emptied) issues.push("formats-empty");
+    const scope = sanitizeIdList(input.scope, ctx.allowedTasks);
+    dropped.scope = scope.dropped;
+    if (scope.dropped.length) issues.push(`scope-unknown:${scope.dropped.length}`);
+    if (scope.emptied) issues.push("scope-empty");
+    const time = sanitizeTimeSpec(input.time);
+    if (time.issue) issues.push(time.issue);
+    const labels = sanitizeColumnLabels(input.columnLabels);
+    if (labels.dropped) issues.push(`labels-invalid:${labels.dropped}`);
+    if (labels.truncated) issues.push(`labels-truncated:${labels.truncated}`);
+    if (input.builtin === true) {
+      issues.push("builtin-demoted");
+    }
+    return {
+      ok: true,
+      issues,
+      dropped,
+      profile: {
+        profileVersion: PROFILE_SCHEMA_VERSION,
+        id,
+        name: sanitizeName(input.name, "\u672A\u547D\u540D\u65B9\u6848"),
+        builtin: false,
+        fields: fields.values,
+        formats: formats.values,
+        scope: scope.values,
+        time: time.time,
+        enrich: parseBoolFlag(input.enrich, true),
+        columnLabels: labels.labels,
+        createdAt: typeof input.createdAt === "string" ? input.createdAt : stamp,
+        updatedAt: stamp
+      }
+    };
+  }
+  function resolveRunPlan(profile, ctx = {}) {
+    const allFieldIds = ctx.allFieldIds || [];
+    const allFormats = ctx.allFormats || [];
+    const requiredIds = ctx.requiredIds || [];
+    const notes = [];
+    const source = isPlainObject(profile) ? profile : null;
+    if (!source) {
+      notes.push("\u672A\u4F7F\u7528\u65B9\u6848\uFF08\u6309\u811A\u672C\u9ED8\u8BA4\u53E3\u5F84\uFF09");
+    }
+    let fields = null;
+    if (source && Array.isArray(source.fields)) {
+      const allowed = new Set(allFieldIds);
+      const kept = [];
+      const unknown = [];
+      for (const id of source.fields) {
+        if (allowed.has(id)) kept.push(id);
+        else unknown.push(id);
+      }
+      if (unknown.length) notes.push(`\u65B9\u6848\u91CC ${unknown.length} \u4E2A\u5B57\u6BB5\u5DF2\u4E0D\u5B58\u5728\uFF0C\u672C\u6B21\u5FFD\u7565\uFF1A${unknown.slice(0, 3).join(", ")}`);
+      fields = kept.length ? new Set(kept) : null;
+      if (!kept.length) notes.push("\u65B9\u6848\u7684\u5B57\u6BB5\u96C6\u5408\u5168\u90E8\u5931\u6548\uFF0C\u672C\u6B21\u6539\u4E3A\u5168\u90E8\u5B57\u6BB5");
+    }
+    if (!fields) fields = new Set(allFieldIds);
+    for (const id of requiredIds) {
+      if (allFieldIds.includes(id) && !fields.has(id)) {
+        fields.add(id);
+        notes.push("\u5DF2\u8865\u56DE\u5FC5\u9700\u5B57\u6BB5\uFF08\u7F3A\u4E86 Notion \u4F1A\u5BFC\u5165\u5931\u8D25\uFF09");
+      }
+    }
+    let formats = null;
+    if (source && Array.isArray(source.formats)) {
+      const allowed = new Set(allFormats);
+      const kept = source.formats.filter((f) => allowed.has(f));
+      const unknown = source.formats.filter((f) => !allowed.has(f));
+      if (unknown.length) notes.push(`\u65B9\u6848\u91CC ${unknown.length} \u4E2A\u683C\u5F0F\u672C\u7248\u672C\u4E0D\u652F\u6301\uFF0C\u672C\u6B21\u5FFD\u7565\uFF1A${unknown.slice(0, 3).join(", ")}`);
+      formats = kept.length ? new Set(kept) : null;
+      if (!kept.length) notes.push("\u65B9\u6848\u7684\u683C\u5F0F\u96C6\u5408\u5168\u90E8\u5931\u6548\uFF0C\u672C\u6B21\u6539\u4E3A\u5168\u90E8\u683C\u5F0F");
+    }
+    if (!formats) formats = new Set(allFormats);
+    let tasks = null;
+    if (source && Array.isArray(source.scope)) {
+      const allowed = ctx.allowedTasks || [];
+      const kept = source.scope.filter((t) => allowed.includes(t));
+      const unknown = source.scope.filter((t) => !allowed.includes(t));
+      if (unknown.length) notes.push(`\u65B9\u6848\u91CC ${unknown.length} \u4E2A\u7C7B\u522B\u4E0D\u5B58\u5728\uFF0C\u672C\u6B21\u5FFD\u7565\uFF1A${unknown.slice(0, 3).join(", ")}`);
+      tasks = kept.length ? kept : null;
+      if (!kept.length) notes.push("\u65B9\u6848\u7684\u7C7B\u522B\u96C6\u5408\u5168\u90E8\u5931\u6548\uFF0C\u672C\u6B21\u6539\u4E3A\u5168\u90E8\u7C7B\u522B");
+    }
+    let columnLabels = null;
+    if (source && isPlainObject(source.columnLabels)) {
+      const known = new Set(allFieldIds);
+      const out = {};
+      let ignored = 0;
+      for (const [id, label] of Object.entries(source.columnLabels)) {
+        if (!known.has(id) || typeof label !== "string" || !label.trim()) {
+          ignored += 1;
+          continue;
+        }
+        out[id] = clipText(label, COLUMN_LABEL_MAX);
+      }
+      if (ignored) notes.push(`\u65B9\u6848\u91CC ${ignored} \u6761\u5217\u540D\u6539\u5199\u6307\u5411\u4E0D\u5B58\u5728\u7684\u5B57\u6BB5\uFF0C\u672C\u6B21\u5FFD\u7565`);
+      columnLabels = Object.keys(out).length ? out : null;
+    }
+    return {
+      fields,
+      formats,
+      tasks,
+      time: source && source.time ? source.time : null,
+      enrich: source ? source.enrich !== false : true,
+      columnLabels,
+      notes,
+      defaulted: !source
+    };
+  }
+  function describeTimeSpec(time) {
+    if (!time) return "\u5168\u90E8\u65F6\u95F4";
+    const label = TIME_FILTER_OPTIONS_LABEL[time.mode];
+    if (!label) return "\u5168\u90E8\u65F6\u95F4";
+    if (time.mode === TIME_FILTER_MODES.YEAR) return `${time.year} \u5E74`;
+    if (time.mode === TIME_FILTER_MODES.CUSTOM) {
+      if (time.from && time.to) return `${time.from} ~ ${time.to}`;
+      if (time.from) return `${time.from} \u8D77`;
+      if (time.to) return `${time.to} \u6B62`;
+      return "\u5168\u90E8\u65F6\u95F4";
+    }
+    return label;
+  }
+  var TIME_FILTER_OPTIONS_LABEL = {
+    [TIME_FILTER_MODES.ALL]: "\u5168\u90E8\u65F6\u95F4",
+    [TIME_FILTER_MODES.LAST_YEAR]: "\u6700\u8FD1\u4E00\u5E74",
+    [TIME_FILTER_MODES.LAST_3YEARS]: "\u6700\u8FD1\u4E09\u5E74",
+    [TIME_FILTER_MODES.YEAR]: "\u6307\u5B9A\u5E74\u4EFD",
+    [TIME_FILTER_MODES.CUSTOM]: "\u81EA\u5B9A\u4E49\u65E5\u671F\u8303\u56F4"
+  };
+  function describeProfile(profile, ctx = {}) {
+    const allFields = ctx.allFieldIds || [];
+    const allFormats = ctx.allFormats || [];
+    const bits = [];
+    const fields = profile && Array.isArray(profile.fields) ? profile.fields : null;
+    bits.push(fields ? `${fields.length}/${allFields.length || "?"} \u5B57\u6BB5` : "\u5168\u90E8\u5B57\u6BB5");
+    const formats = profile && Array.isArray(profile.formats) ? profile.formats : null;
+    if (formats) {
+      const labelFor = ctx.formatLabels || {};
+      bits.push(formats.map((f) => labelFor[f] || f).join("\u3001"));
+    } else {
+      bits.push("\u5168\u90E8\u683C\u5F0F");
+    }
+    bits.push(describeTimeSpec(profile && profile.time));
+    const scope = profile && Array.isArray(profile.scope) ? profile.scope : null;
+    if (scope) bits.push(`${scope.length} \u4E2A\u7C7B\u522B`);
+    bits.push(profile && profile.enrich === false ? "\u4E0D\u8865\u6293\u8BE6\u60C5\u9875" : "\u8865\u6293\u8BE6\u60C5\u9875");
+    const labels = profile && isPlainObject(profile.columnLabels) ? Object.keys(profile.columnLabels).length : 0;
+    if (labels) bits.push(`\u6539\u4E86 ${labels} \u4E2A\u5217\u540D`);
+    return bits.join(" \xB7 ");
+  }
+  function isDefaultLike(profile, ctx = {}) {
+    if (!isPlainObject(profile)) return true;
+    if (profile.fields || profile.formats || profile.scope || profile.time || profile.columnLabels) return false;
+    return profile.enrich !== false;
+  }
+  var PROFILES_PREFERENCE_KEY = "douban_media_export_pref:profiles";
+  function dedupeName(name, profiles, exceptId) {
+    const base = name;
+    const taken = new Set((profiles || []).filter((p) => p.id !== exceptId).map((p) => p.name));
+    if (!taken.has(base)) return base;
+    let n = 2;
+    while (taken.has(`${base} (${n})`)) n += 1;
+    return `${base} (${n})`;
+  }
+  function createProfileStore(storage, config = {}) {
+    const key = config.key || PROFILES_PREFERENCE_KEY;
+    const max = Number.isInteger(config.max) && config.max > 0 ? config.max : MAX_PROFILES;
+    const now = () => config.now instanceof Date ? config.now : /* @__PURE__ */ new Date();
+    const log = (kind, detail) => {
+      if (typeof config.logger === "function") {
+        try {
+          config.logger(kind, detail);
+        } catch (_) {
+        }
+      }
+    };
+    const fallback = () => ({ profiles: [createDefaultProfile()], activeId: DEFAULT_PROFILE_ID, issues: [] });
+    let cache = null;
+    function readRaw() {
+      let raw;
+      try {
+        if (!storage || typeof storage.getItem !== "function") return { ok: false, reason: "no-storage" };
+        raw = storage.getItem(key);
+      } catch (error) {
+        return { ok: false, reason: "read-error", error: String(error && error.message || error) };
+      }
+      if (!raw) return { ok: false, reason: "empty" };
+      try {
+        return { ok: true, value: JSON.parse(raw) };
+      } catch (error) {
+        return { ok: false, reason: "malformed", error: String(error && error.message || error) };
+      }
+    }
+    function load() {
+      if (cache) return cache;
+      const state = fallback();
+      const read = readRaw();
+      if (!read.ok) {
+        if (read.reason !== "empty") state.issues.push(read.reason);
+        cache = state;
+        return state;
+      }
+      const data = read.value;
+      if (!isPlainObject(data) || !Array.isArray(data.profiles)) {
+        state.issues.push("malformed");
+        cache = state;
+        return state;
+      }
+      const seen = /* @__PURE__ */ new Set([DEFAULT_PROFILE_ID]);
+      for (const item of data.profiles) {
+        const res = normalizeProfile(item, { now: now() });
+        if (!res.ok) {
+          state.issues.push(`invalid:${res.reason || "unknown"}`);
+          continue;
+        }
+        const p = res.profile;
+        if (p.id === DEFAULT_PROFILE_ID) continue;
+        if (seen.has(p.id)) {
+          state.issues.push(`duplicate-id:${p.id}`);
+          continue;
+        }
+        seen.add(p.id);
+        state.profiles.push(p);
+      }
+      if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) state.issues.push("schema-version");
+      const activeId = typeof data.activeId === "string" && seen.has(data.activeId) ? data.activeId : DEFAULT_PROFILE_ID;
+      if (typeof data.activeId === "string" && data.activeId !== activeId) state.issues.push("active-missing");
+      state.activeId = activeId;
+      cache = state;
+      return state;
+    }
+    function persist(state) {
+      const payload = JSON.stringify({
+        schemaVersion: PROFILE_SCHEMA_VERSION,
+        savedAt: now().toISOString(),
+        activeId: state.activeId,
+        profiles: state.profiles
+      });
+      try {
+        if (!storage || typeof storage.setItem !== "function") return { ok: false, reason: "no-storage" };
+        storage.setItem(key, payload);
+      } catch (error) {
+        log("write-error", String(error && error.message || error));
+        return { ok: false, reason: "write-error", error: String(error && error.message || error) };
+      }
+      cache = { profiles: state.profiles.slice(), activeId: state.activeId, issues: [] };
+      return { ok: true, bytes: payload.length };
+    }
+    return {
+      key,
+      /** 读取失败的原因列表（空数组 = 干净）；调用方决定怎么显示 */
+      read() {
+        const state = load();
+        return {
+          profiles: state.profiles.slice(),
+          activeId: state.activeId,
+          issues: state.issues.slice()
+        };
+      },
+      list() {
+        return load().profiles.map((p) => ({ ...p }));
+      },
+      get(id) {
+        const hit = load().profiles.find((p) => p.id === id);
+        return hit ? { ...hit } : null;
+      },
+      active() {
+        const state = load();
+        return { ...state.profiles.find((p) => p.id === state.activeId) || createDefaultProfile() };
+      },
+      setActive(id) {
+        const state = load();
+        if (!state.profiles.some((p) => p.id === id)) return { ok: false, reason: "not-found" };
+        if (state.activeId === id) return { ok: true, id, unchanged: true };
+        return persist({ ...state, activeId: id });
+      },
+      /**
+       * 新建或覆盖保存。重名自动加 " (2)"，不静默覆盖别人的方案。
+       * @returns {{ok:boolean, id?:string, created?:boolean, reason?:string}}
+       */
+      save(input, opts = {}) {
+        const state = load();
+        const res = normalizeProfile(
+          { ...isPlainObject(input) ? input : {}, name: opts.name != null ? opts.name : input && input.name },
+          { now: now(), id: opts.replaceId || input && input.id, allowedFieldIds: opts.allowedFieldIds, allowedFormats: opts.allowedFormats, allowedTasks: opts.allowedTasks }
+        );
+        if (!res.ok) return { ok: false, reason: res.issues[0] || "invalid" };
+        const profile = res.profile;
+        if (profile.id === DEFAULT_PROFILE_ID && !opts.overwriteDefault) {
+          return { ok: false, reason: "builtin" };
+        }
+        if (profile.builtin === true) return { ok: false, reason: "builtin" };
+        const index = state.profiles.findIndex((p) => p.id === profile.id);
+        const created = index < 0;
+        if (created && state.profiles.filter((p) => p.id !== DEFAULT_PROFILE_ID).length >= max) {
+          return { ok: false, reason: "quota-count", max };
+        }
+        const others = state.profiles.filter((p) => p.id !== profile.id);
+        const withName = { ...profile, name: dedupeName(profile.name, others, profile.id) };
+        const profiles = created ? [...others, withName] : state.profiles.map((p, i) => i === index ? withName : p);
+        const written = persist({ profiles, activeId: state.activeId });
+        if (!written.ok) return written;
+        return { ok: true, id: withName.id, created, name: withName.name, renamed: withName.name !== profile.name, bytes: written.bytes };
+      },
+      rename(id, name) {
+        const state = load();
+        const hit = state.profiles.find((p) => p.id === id);
+        if (!hit) return { ok: false, reason: "not-found" };
+        if (hit.id === DEFAULT_PROFILE_ID) return { ok: false, reason: "builtin" };
+        const cleaned = sanitizeName(name, hit.name);
+        const others = state.profiles.filter((p) => p.id !== id);
+        const next = dedupeName(cleaned, others, id);
+        const written = persist({
+          profiles: state.profiles.map((p) => p.id === id ? { ...p, name: next, updatedAt: now().toISOString() } : p),
+          activeId: state.activeId
+        });
+        if (!written.ok) return written;
+        return { ok: true, name: next };
+      },
+      /** 内置默认不可删（删掉它等于把"懒人路径"删了） */
+      remove(id) {
+        const state = load();
+        if (id === DEFAULT_PROFILE_ID) return { ok: false, reason: "builtin" };
+        if (!state.profiles.some((p) => p.id === id)) return { ok: false, reason: "not-found" };
+        const profiles = state.profiles.filter((p) => p.id !== id);
+        const activeId = state.activeId === id ? DEFAULT_PROFILE_ID : state.activeId;
+        const written = persist({ profiles, activeId });
+        if (!written.ok) return written;
+        return { ok: true, activeId, removed: id };
+      },
+      duplicate(id, name) {
+        const hit = this.get(id);
+        if (!hit) return { ok: false, reason: "not-found" };
+        return this.save({ ...hit, id: void 0, builtin: false, name: name || `${hit.name} \u526F\u672C` });
+      },
+      /** 回到只有内置默认的状态（会写盘） */
+      reset() {
+        const written = persist({ profiles: [createDefaultProfile()], activeId: DEFAULT_PROFILE_ID });
+        if (!written.ok) return written;
+        return { ok: true };
+      },
+      /** 导出成可分享的 JSON 文本；ids 省略 = 全部自定义方案（不含内置默认） */
+      exportText(ids) {
+        const state = load();
+        const picked = Array.isArray(ids) && ids.length ? state.profiles.filter((p) => ids.includes(p.id)) : state.profiles.filter((p) => p.id !== DEFAULT_PROFILE_ID);
+        return JSON.stringify(
+          {
+            kind: PROFILE_KIND,
+            profileVersion: PROFILE_SCHEMA_VERSION,
+            exportedAt: now().toISOString(),
+            profiles: picked
+          },
+          null,
+          2
+        );
+      },
+      /**
+       * 导入外部方案。
+       * 允许三种输入：JSON 文本、`{kind, profiles}` 对象、裸的单个方案对象/数组。
+       * 无效项**逐条丢弃**并计数，不整批拒绝——用户粘了 5 个方案里坏 1 个时，
+       * 拒绝整批比接受 4 个更让人困惑。
+       */
+      importProfiles(input, opts = {}) {
+        const parsed = typeof input === "string" ? safeParse(input) : { ok: true, value: input };
+        if (!parsed.ok) return { ok: false, reason: "malformed" };
+        const data = parsed.value;
+        let list = null;
+        if (Array.isArray(data)) list = data;
+        else if (isPlainObject(data) && Array.isArray(data.profiles)) list = data.profiles;
+        else if (isPlainObject(data) && (data.fields || data.formats || data.name || data.time || data.columnLabels)) list = [data];
+        if (!list) return { ok: false, reason: "not-profiles" };
+        if (!list.length) return { ok: false, reason: "nothing", issues: ["empty-list"] };
+        const state = load();
+        const imported = [];
+        const issues = [];
+        const takenIds = new Set(state.profiles.map((p) => p.id));
+        for (const item of list) {
+          if (!isPlainObject(item)) {
+            issues.push("not-object");
+            continue;
+          }
+          const res = normalizeProfile(item, {
+            now: now(),
+            allowedFieldIds: opts.allowedFieldIds,
+            allowedFormats: opts.allowedFormats,
+            allowedTasks: opts.allowedTasks
+          });
+          if (!res.ok) {
+            issues.push(res.issues[0] || "invalid");
+            continue;
+          }
+          const profile = res.profile;
+          if (profile.id === DEFAULT_PROFILE_ID) {
+            issues.push("default-demoted");
+            profile.id = newProfileId(now().getTime() + imported.length + 1, Math.random());
+            profile.builtin = false;
+          } else if (takenIds.has(profile.id)) {
+            issues.push(`id-clash:${profile.id}`);
+            profile.id = newProfileId(now().getTime() + imported.length + 1, Math.random());
+          }
+          takenIds.add(profile.id);
+          profile.name = dedupeName(profile.name, [...state.profiles, ...imported], profile.id);
+          imported.push(profile);
+        }
+        if (!imported.length) {
+          return { ok: false, reason: "nothing", issues };
+        }
+        const room = max - state.profiles.filter((p) => p.id !== DEFAULT_PROFILE_ID).length;
+        const accepted = imported.slice(0, Math.max(0, room));
+        if (accepted.length < imported.length) issues.push(`quota-count:${imported.length - accepted.length}`);
+        if (!accepted.length) return { ok: false, reason: "quota-full", issues };
+        const written = persist({ profiles: [...state.profiles, ...accepted], activeId: state.activeId });
+        if (!written.ok) return written;
+        return { ok: true, imported: accepted.map((p) => p.id), names: accepted.map((p) => p.name), issues };
+      }
+    };
+  }
+  function safeParse(text) {
+    try {
+      return { ok: true, value: JSON.parse(text) };
+    } catch (error) {
+      return { ok: false, reason: "malformed", error: String(error && error.message || error) };
+    }
+  }
+
+  // src/dialog.mjs
+  var DIALOG_Z_INDEX = 2147483647;
+  var CLOSE_REASON = Object.freeze({
+    ESCAPE: "escape",
+    BACKDROP: "backdrop",
+    ACTION: "action",
+    API: "api"
+  });
+  var OVERLAY_STYLE = [
+    "position:fixed",
+    "top:0",
+    "left:0",
+    "width:100vw",
+    "height:100vh",
+    "background:rgba(0,0,0,0.6)",
+    "display:flex",
+    "align-items:center",
+    "justify-content:center",
+    `z-index:${DIALOG_Z_INDEX}`
+  ].join(";");
+  var PANEL_STYLE = [
+    "background:#fff",
+    "border-radius:8px",
+    "padding:20px",
+    "max-width:600px",
+    "width:calc(100vw - 40px)",
+    "max-height:82vh",
+    "overflow:auto",
+    "box-shadow:0 4px 20px rgba(0,0,0,0.3)",
+    "font-family:sans-serif",
+    "box-sizing:border-box",
+    "color:#333",
+    "font-size:13px",
+    "line-height:1.6"
+  ].join(";");
+  var BUTTON_STYLE = {
+    primary: "padding:8px 16px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;",
+    secondary: "padding:8px 16px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;color:#333;cursor:pointer;",
+    ghost: "padding:4px 10px;font-size:12px;border:1px solid #d9d9d9;border-radius:4px;background:#f7f7f7;color:#555;cursor:pointer;"
+  };
+  var uidCounter = 0;
+  function nextUid(prefix) {
+    uidCounter += 1;
+    return `${prefix || "dbx"}-${uidCounter}`;
+  }
+  function getFocusableElements(root) {
+    const selector = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+    const list = [];
+    const nodes = typeof root.querySelectorAll === "function" ? root.querySelectorAll(selector) : [];
+    for (const el of nodes) {
+      if (el.hasAttribute && el.hasAttribute("data-dbx-skip-focus")) continue;
+      if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+      list.push(el);
+    }
+    return list;
+  }
+  function openDialog(doc, config = {}) {
+    const {
+      title = "",
+      description = "",
+      contentNodes = [],
+      actions = [],
+      backdrop = "close",
+      escapable = true,
+      onClose = null,
+      initialFocusFirst = true,
+      mountPoint = null
+    } = config;
+    const uid = nextUid("dbx-dialog");
+    const titleId = `${uid}-title`;
+    const descId = `${uid}-desc`;
+    const overlay = doc.createElement("div");
+    overlay.setAttribute("data-dbx-dialog-backdrop", "1");
+    overlay.style.cssText = OVERLAY_STYLE;
+    const panel = doc.createElement("div");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", titleId);
+    if (description) panel.setAttribute("aria-describedby", descId);
+    panel.setAttribute("tabindex", "-1");
+    panel.setAttribute("data-dbx-dialog", "1");
+    panel.style.cssText = PANEL_STYLE;
+    const titleEl = doc.createElement("h3");
+    titleEl.id = titleId;
+    titleEl.textContent = title;
+    titleEl.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
+    panel.appendChild(titleEl);
+    let descEl = null;
+    if (description) {
+      descEl = doc.createElement("p");
+      descEl.id = descId;
+      descEl.textContent = description;
+      descEl.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;white-space:pre-line;";
+      panel.appendChild(descEl);
+    }
+    const body = doc.createElement("div");
+    body.setAttribute("data-dbx-dialog-body", "1");
+    for (const node of contentNodes) {
+      if (node && typeof node === "object" && node.nodeType) body.appendChild(node);
+    }
+    panel.appendChild(body);
+    const footer = doc.createElement("div");
+    footer.setAttribute("data-dbx-dialog-actions", "1");
+    footer.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
+    const buttons = [];
+    for (const action of actions) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.textContent = action.label;
+      btn.style.cssText = BUTTON_STYLE[action.kind || "secondary"] || BUTTON_STYLE.secondary;
+      if (action.value !== void 0) btn.setAttribute("data-dbx-action", String(action.value));
+      if (action.title) btn.title = action.title;
+      if ((action.kind || "secondary") === "primary") btn.setAttribute("data-dbx-primary", "1");
+      btn.addEventListener("click", () => {
+        close(CLOSE_REASON.ACTION, action);
+      });
+      footer.appendChild(btn);
+      buttons.push(btn);
+    }
+    panel.appendChild(footer);
+    overlay.appendChild(panel);
+    (mountPoint || doc.body).appendChild(overlay);
+    const opener = doc.activeElement;
+    let isClosed = false;
+    let onKeyDown = null;
+    let onOverlayClick = null;
+    const focusables = () => getFocusableElements(panel);
+    function trapFocus(event) {
+      if (event.key !== "Tab") return;
+      const items2 = focusables();
+      if (items2.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const activeEl = doc.activeElement;
+      const first = items2[0];
+      const last = items2[items2.length - 1];
+      if (event.shiftKey) {
+        if (activeEl === panel || activeEl === first || !panel.contains(activeEl)) {
+          event.preventDefault();
+          last.focus();
+        }
+        return;
+      }
+      if (!panel.contains(activeEl)) {
+        event.preventDefault();
+        first.focus();
+        return;
+      }
+      if (activeEl === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    function close(reason = CLOSE_REASON.API, action) {
+      if (isClosed) return;
+      isClosed = true;
+      if (onKeyDown) panel.removeEventListener("keydown", onKeyDown);
+      if (onOverlayClick) overlay.removeEventListener("click", onOverlayClick);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      try {
+        if (opener && typeof opener.focus === "function" && doc.contains(opener)) opener.focus();
+        else if (doc.body) doc.body.focus();
+      } catch (_) {
+      }
+      if (typeof onClose === "function") {
+        try {
+          onClose(reason, action);
+        } catch (_) {
+        }
+      }
+    }
+    onKeyDown = (event) => {
+      if (event.key === "Escape" && escapable) {
+        event.preventDefault();
+        close(CLOSE_REASON.ESCAPE);
+        return;
+      }
+      trapFocus(event);
+    };
+    panel.addEventListener("keydown", onKeyDown);
+    if (backdrop === "close") {
+      onOverlayClick = (event) => {
+        if (event.target === overlay) close(CLOSE_REASON.BACKDROP);
+      };
+      overlay.addEventListener("click", onOverlayClick);
+    }
+    const items = focusables();
+    if (initialFocusFirst && items.length > 0) items[0].focus();
+    else if (typeof panel.focus === "function") panel.focus();
+    return {
+      overlay,
+      panel,
+      titleId,
+      body,
+      footer,
+      titleEl,
+      descEl,
+      buttons,
+      focusables,
+      close,
+      closed: () => isClosed,
+      /** 抓取进行中：禁用按钮并在 aria-busy 上标注，避免重复提交 */
+      setBusy: (busy) => {
+        panel.setAttribute("aria-busy", busy ? "true" : "false");
+        for (const btn of buttons) {
+          if (busy) {
+            btn.setAttribute("data-dbx-was-disabled", btn.disabled ? "1" : "0");
+            btn.disabled = true;
+          } else if (btn.getAttribute("data-dbx-was-disabled") !== "1") {
+            btn.disabled = false;
+          }
+        }
+      }
+    };
+  }
+  function createCheckboxList(doc, config = {}) {
+    const { options = [], checked = null, showToolbar = true, idPrefix = nextUid("dbx-cbl"), maxVisiblePx = 40 * 16 } = config;
+    const checkedSet = checked === null || checked === void 0 ? null : new Set(checked);
+    const container = doc.createElement("div");
+    container.id = idPrefix;
+    container.setAttribute("data-dbx-checkbox-list", "1");
+    const list = doc.createElement("div");
+    list.style.cssText = `display:flex;flex-direction:column;gap:6px;max-height:${maxVisiblePx}px;overflow:auto;`;
+    const inputs = [];
+    const labels = /* @__PURE__ */ new Map();
+    for (const opt of options) {
+      const row = doc.createElement("label");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;";
+      const cb = doc.createElement("input");
+      cb.type = "checkbox";
+      cb.value = opt.key;
+      cb.dataset.fieldKey = opt.key;
+      cb.checked = checkedSet ? checkedSet.has(opt.key) || !!opt.required : true;
+      cb.style.cssText = "margin:0;";
+      if (opt.required) {
+        cb.disabled = true;
+        cb.checked = true;
+        cb.title = "\u5FC5\u9700\u5B57\u6BB5\uFF0C\u4E0D\u53EF\u53D6\u6D88";
+        cb.setAttribute("data-dbx-required", "1");
+      }
+      const span = doc.createElement("span");
+      span.textContent = opt.required ? `${opt.label} (\u5FC5\u9700)` : opt.label;
+      span.title = opt.key;
+      if (opt.required) span.style.cssText = "color:#d97706;font-weight:600;";
+      row.appendChild(cb);
+      row.appendChild(span);
+      list.appendChild(row);
+      inputs.push(cb);
+      labels.set(opt.key, row);
+    }
+    container.appendChild(list);
+    const isRequired = (input) => input.getAttribute("data-dbx-required") === "1";
+    const selectedValues = () => inputs.filter((i) => i.checked).map((i) => i.value);
+    if (showToolbar) {
+      const toolbar = doc.createElement("div");
+      toolbar.setAttribute("data-dbx-toolbar", "1");
+      toolbar.style.cssText = "display:flex;gap:8px;align-items:center;margin-bottom:8px;font-size:12px;color:#666;";
+      const counter = doc.createElement("span");
+      counter.setAttribute("data-dbx-count", "1");
+      const mkBtn = (label, onClick, value) => {
+        const b = doc.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.style.cssText = BUTTON_STYLE.ghost;
+        if (value !== void 0) b.setAttribute("data-dbx-action", value);
+        b.addEventListener("click", () => {
+          onClick();
+          updateCounter();
+        });
+        toolbar.appendChild(b);
+        return b;
+      };
+      mkBtn("\u5168\u9009", () => setAll(true), "select-all");
+      mkBtn("\u5168\u4E0D\u9009", () => setAll(false), "select-none");
+      mkBtn("\u53CD\u9009", () => invert(), "invert");
+      const updateCounter = () => {
+        const c = count();
+        counter.textContent = `\u5DF2\u9009 ${c.selected}/${c.total}\uFF08\u542B\u5FC5\u9700 ${c.required} \u9879\uFF09`;
+      };
+      for (const input of inputs) input.addEventListener("change", updateCounter);
+      updateCounter();
+      toolbar.appendChild(counter);
+      container.insertBefore(toolbar, list);
+    }
+    function setAll(value) {
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = !!value;
+      }
+    }
+    function invert() {
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = !input.checked;
+      }
+    }
+    function apply(values) {
+      const set = new Set(values);
+      for (const input of inputs) {
+        if (isRequired(input)) {
+          input.checked = true;
+          continue;
+        }
+        input.checked = set.has(input.value);
+      }
+    }
+    function count() {
+      let required = 0;
+      for (const input of inputs) if (isRequired(input)) required += 1;
+      const selected = selectedValues().length;
+      return { selected, total: inputs.length, required };
+    }
+    return { container, inputs, labels, list, selectedValues, isChecked: (k) => inputs.some((i) => i.value === k && i.checked), setAll, invert, apply, count };
+  }
+  function resolveFormatSelection(input = {}) {
+    const allKeys = Array.isArray(input.allKeys) ? input.allKeys : [];
+    const all = new Set(allKeys);
+    const toSet = (list) => {
+      const out = /* @__PURE__ */ new Set();
+      for (const k of list || []) if (all.has(k)) out.add(k);
+      return out;
+    };
+    const fallbackDefault = () => toSet(typeof input.defaults === "function" ? input.defaults(allKeys) : allKeys);
+    const explicit = input.explicit ? String(input.explicit) : "";
+    if (explicit && all.has(explicit)) return { values: /* @__PURE__ */ new Set([explicit]), source: "explicit" };
+    const remembered = input.remembered instanceof Set ? toSet([...input.remembered]) : toSet(input.remembered);
+    if (remembered.size) return { values: remembered, source: "history" };
+    const legacy = toSet(input.legacy);
+    if (legacy.size) return { values: legacy, source: "legacy" };
+    return { values: fallbackDefault(), source: "default" };
+  }
+  function normalizeLegacyFormatSelection(raw, allKeys = [], aliases = {}) {
+    const all = new Set(allKeys);
+    const push = (out, value) => {
+      const mapped = aliases[value] !== void 0 ? aliases[value] : value;
+      if (all.has(mapped) && !out.includes(mapped)) out.push(mapped);
+    };
+    if (raw == null) return [];
+    if (Array.isArray(raw)) {
+      const out = [];
+      for (const v of raw) if (typeof v === "string") push(out, v);
+      return out;
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("[")) {
+        try {
+          return normalizeLegacyFormatSelection(JSON.parse(trimmed), allKeys, aliases);
+        } catch (_) {
+          return [];
+        }
+      }
+      const out = [];
+      for (const part of trimmed.split(",")) {
+        const v = part.trim();
+        if (v) push(out, v);
+      }
+      return out;
+    }
+    if (typeof raw === "object") {
+      if (Array.isArray(raw.values)) return normalizeLegacyFormatSelection(raw.values, allKeys, aliases);
+    }
+    return [];
+  }
+  function createSelectionMemory(storage, config = {}) {
+    const { key, schemaVersion = 1, requiredIds = [], onNotice = null } = config;
+    const notice = (message) => {
+      if (typeof onNotice === "function") {
+        try {
+          onNotice(message);
+        } catch (_) {
+        }
+      }
+    };
+    const readRaw = () => {
+      let raw;
+      try {
+        if (!storage || typeof storage.getItem !== "function") return { ok: false, reason: "no-storage" };
+        raw = storage.getItem(key);
+      } catch (error) {
+        return { ok: false, reason: "read-error", error: String(error && error.message || error) };
+      }
+      if (!raw) return { ok: false, reason: "empty" };
+      try {
+        return { ok: true, value: JSON.parse(raw) };
+      } catch (error) {
+        return { ok: false, reason: "malformed", error: String(error && error.message || error) };
+      }
+    };
+    return {
+      key,
+      /**
+       * @param {string[]} availableIds 当前 schema 的全部字段 id
+       * @returns {{ok:boolean, values:Set<string>|null, dropped:string[], reason?:string}}
+       */
+      load(availableIds = []) {
+        const available = new Set(availableIds);
+        const read = readRaw();
+        if (!read.ok) return { ok: false, values: null, dropped: [], reason: read.reason, error: read.error };
+        const data = read.value;
+        if (!data || typeof data !== "object" || !Array.isArray(data.values)) {
+          return { ok: false, values: null, dropped: [], reason: "malformed" };
+        }
+        if (data.schemaVersion !== schemaVersion) {
+          notice("\u5B57\u6BB5\u5B9A\u4E49\u5DF2\u66F4\u65B0\uFF0C\u672C\u6B21\u6062\u590D\u9ED8\u8BA4\u9009\u62E9");
+          return { ok: false, values: null, dropped: [], reason: "schema-version" };
+        }
+        const dropped = [];
+        const kept = [];
+        for (const id of data.values) {
+          if (available.has(id)) kept.push(id);
+          else dropped.push(id);
+        }
+        const set = new Set(kept);
+        for (const id of requiredIds) {
+          if (available.has(id)) set.add(id);
+        }
+        if (dropped.length) notice(`\u5DF2\u5FFD\u7565 ${dropped.length} \u4E2A\u4E0D\u518D\u5B58\u5728\u7684\u5B57\u6BB5\u9009\u62E9`);
+        if (set.size === 0) return { ok: false, values: null, dropped, reason: "empty-after-filter" };
+        return { ok: true, values: set, dropped, reason: null };
+      },
+      save(values) {
+        const list = Array.from(values || []);
+        const payload = JSON.stringify({ schemaVersion, savedAt: (/* @__PURE__ */ new Date()).toISOString(), values: list });
+        try {
+          if (!storage || typeof storage.setItem !== "function") return { ok: false, reason: "no-storage" };
+          storage.setItem(key, payload);
+          return { ok: true, bytes: payload.length };
+        } catch (error) {
+          notice("\u504F\u597D\u672A\u80FD\u4FDD\u5B58\uFF08\u5B58\u6863\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u4E0B\u6B21\u5BFC\u51FA\u4F1A\u56DE\u5230\u9ED8\u8BA4\u52FE\u9009");
+          return { ok: false, reason: "write-error", error: String(error && error.message || error) };
+        }
+      },
+      clear() {
+        try {
+          if (storage && typeof storage.removeItem === "function") storage.removeItem(key);
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, reason: "remove-error", error: String(error && error.message || error) };
+        }
+      }
+    };
+  }
+
+  // src/profile-ui.mjs
+  var PROFILE_UI_IDS = Object.freeze({
+    bar: "douban-media-export-profile-bar",
+    select: "douban-media-export-profile",
+    summary: "douban-media-export-profile-summary",
+    auto: "douban-media-export-profile-auto"
+  });
+  var ISSUE_TEXT = {
+    malformed: "\u504F\u597D\u91CC\u7684\u65B9\u6848\u6570\u636E\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u88AB\u522B\u7684\u6269\u5C55\u6539\u8FC7\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
+    "read-error": "\u6D4F\u89C8\u5668\u5B58\u50A8\u8BFB\u4E0D\u4E86\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
+    "no-storage": "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
+    "schema-version": "\u65B9\u6848\u6570\u636E\u7ED3\u6784\u5DF2\u5347\u7EA7\uFF0C\u65E7\u5185\u5BB9\u6309\u9ED8\u8BA4\u5904\u7406\u3002",
+    "active-missing": "\u4E0A\u6B21\u9009\u4E2D\u7684\u65B9\u6848\u5DF2\u4E0D\u5B58\u5728\uFF0C\u5DF2\u5207\u56DE\u9ED8\u8BA4\u65B9\u6848\u3002",
+    "write-error": "\u65B9\u6848\u6CA1\u80FD\u4FDD\u5B58\uFF08\u6D4F\u89C8\u5668\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002"
+  };
+  function issueText(issues) {
+    const seen = [];
+    for (const issue of issues || []) {
+      const base = String(issue).split(":")[0];
+      if (ISSUE_TEXT[base]) seen.push(ISSUE_TEXT[base]);
+    }
+    return [...new Set(seen)];
+  }
+  function createProfileUi(deps) {
+    const doc = deps.document;
+    const store = deps.store;
+    const notice = (message) => {
+      try {
+        if (typeof deps.onNotice === "function") deps.onNotice(message);
+      } catch (_) {
+      }
+    };
+    const changed = () => {
+      try {
+        if (typeof deps.onChanged === "function") deps.onChanged();
+      } catch (_) {
+      }
+    };
+    const safeList = (fn) => {
+      try {
+        const value = typeof fn === "function" ? fn() : null;
+        return Array.isArray(value) ? value : [];
+      } catch (_) {
+        return [];
+      }
+    };
+    function fields() {
+      return safeList(deps.fieldOptions);
+    }
+    function fieldIds() {
+      return fields().map((o) => o.key);
+    }
+    function requiredFieldIds() {
+      return fields().filter((o) => o.required).map((o) => o.key);
+    }
+    function formatKeys() {
+      return safeList(deps.formatOptions).map((o) => o.key);
+    }
+    function formatLabels() {
+      const map = {};
+      for (const o of safeList(deps.formatOptions)) map[o.key] = o.label;
+      return map;
+    }
+    function taskKeys() {
+      return safeList(deps.taskKeys);
+    }
+    function ctx() {
+      return {
+        allFieldIds: fieldIds(),
+        allFormats: formatKeys(),
+        allowedTasks: taskKeys(),
+        requiredIds: requiredFieldIds(),
+        formatLabels: formatLabels()
+      };
+    }
+    function activePlan() {
+      const context = ctx();
+      return { context, plan: resolveRunPlan(store.active(), context) };
+    }
+    function makeButton(label, onClick, opts = {}) {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.style.cssText = `border:1px solid #ddd;background:#fff;color:${opts.color || "#555"};border-radius:4px;padding:2px 7px;cursor:pointer;font-size:12px;`;
+      b.addEventListener("click", (event) => {
+        try {
+          onClick(event);
+        } catch (error) {
+          notice(`\u64CD\u4F5C\u5931\u8D25\uFF1A${String(error && error.message || error)}`);
+        }
+      });
+      return b;
+    }
+    function summaryText(profile) {
+      const context = ctx();
+      const detail = describeProfile(profile, context);
+      const head = profile && profile.id === DEFAULT_PROFILE_ID ? `\u5185\u7F6E\u9ED8\u8BA4 \xB7 ${detail}` : detail;
+      const issues = issueText(store.read().issues);
+      return issues.length ? `${head}\uFF5C${issues[0]}` : head;
+    }
+    function renderBar(container) {
+      const context = ctx();
+      const wrap = doc.createElement("div");
+      wrap.id = PROFILE_UI_IDS.bar;
+      wrap.style.cssText = "border-bottom:1px solid #eee;padding-bottom:8px;margin-bottom:10px;";
+      const label = doc.createElement("div");
+      label.style.cssText = "font-size:12px;color:#999;margin-bottom:4px;";
+      label.textContent = "\u5BFC\u51FA\u65B9\u6848";
+      wrap.appendChild(label);
+      const row = doc.createElement("div");
+      row.style.cssText = "display:flex;gap:6px;align-items:center;";
+      const select = doc.createElement("select");
+      select.id = PROFILE_UI_IDS.select;
+      select.style.cssText = "flex:1;min-width:0;padding:4px 6px;border:1px solid #ddd;border-radius:4px;font-size:13px;";
+      for (const profile of store.list()) {
+        const option = doc.createElement("option");
+        option.value = profile.id;
+        option.textContent = profile.id === DEFAULT_PROFILE_ID ? `${profile.name}\uFF08\u63A8\u8350\uFF09` : profile.name;
+        select.appendChild(option);
+      }
+      select.value = store.active().id;
+      select.addEventListener("change", () => {
+        const res = store.setActive(select.value);
+        if (!res || res.ok === false) {
+          notice("\u5207\u6362\u65B9\u6848\u5931\u8D25\uFF0C\u4ECD\u662F\u5F53\u524D\u65B9\u6848\u3002");
+          select.value = store.active().id;
+          return;
+        }
+        refresh();
+        changed();
+      });
+      row.appendChild(select);
+      const manage = makeButton("\u7BA1\u7406\u65B9\u6848", () => openManager());
+      row.appendChild(manage);
+      const labels = makeButton("\u6539\u5217\u540D", () => openLabels());
+      row.appendChild(labels);
+      wrap.appendChild(row);
+      const summary = doc.createElement("div");
+      summary.id = PROFILE_UI_IDS.summary;
+      summary.style.cssText = "font-size:12px;color:#888;margin-top:5px;line-height:1.5;";
+      wrap.appendChild(summary);
+      const autoRow = doc.createElement("label");
+      autoRow.style.cssText = "display:flex;gap:6px;align-items:center;font-size:12px;color:#666;margin-top:5px;cursor:pointer;";
+      const auto = doc.createElement("input");
+      auto.type = "checkbox";
+      auto.id = PROFILE_UI_IDS.auto;
+      auto.checked = Boolean(deps.isAutoRun && deps.isAutoRun());
+      auto.addEventListener("change", () => {
+        if (deps.setAutoRun) deps.setAutoRun(auto.checked);
+        refresh();
+        changed();
+      });
+      const autoText = doc.createElement("span");
+      autoText.textContent = "\u6309\u65B9\u6848\u76F4\u63A5\u5BFC\u51FA\uFF08\u4E0D\u518D\u9010\u9879\u786E\u8BA4\uFF09";
+      autoRow.appendChild(auto);
+      autoRow.appendChild(autoText);
+      wrap.appendChild(autoRow);
+      function refresh() {
+        const active = store.active();
+        const text = summaryText(active);
+        summary.textContent = auto.checked ? `${text}\uFF5C\u5DF2\u5F00\u542F"\u76F4\u63A5\u5BFC\u51FA"\uFF0C\u70B9\u5BFC\u51FA\u6309\u94AE\u4E0D\u4F1A\u518D\u5F39\u5B57\u6BB5\u4E0E\u683C\u5F0F\u786E\u8BA4\u3002` : `${text}\uFF5C\u70B9\u5BFC\u51FA\u540E\u4ECD\u4F1A\u5F39\u786E\u8BA4\uFF0C\u4F60\u53EF\u4EE5\u4E34\u65F6\u6539\u3002`;
+        summary.style.color = isDefaultLike(active, context) ? "#888" : "#1d7f4f";
+        for (const option of select.options) {
+          if (option.value === active.id) option.selected = true;
+        }
+      }
+      refresh();
+      container.appendChild(wrap);
+      return { refresh, wrap };
+    }
+    function promptSaveAs(run2, onDone) {
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.maxLength = 40;
+      input.placeholder = "\u4F8B\u5982\uFF1A\u8F7B\u91CF\u5F52\u6863\uFF08\u53EA\u8981\u6807\u9898+\u8BC4\u5206\uFF0C\u51FA CSV\uFF09";
+      input.style.cssText = "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;";
+      const hint = doc.createElement("p");
+      hint.style.cssText = "margin:0 0 8px 0;font-size:12px;color:#888;";
+      hint.textContent = "\u65B9\u6848\u4F1A\u8BB0\u4F4F\uFF1A\u5B57\u6BB5\u3001\u683C\u5F0F\u3001\u7C7B\u522B\u3001\u65F6\u95F4\u8303\u56F4\u3001\u662F\u5426\u8865\u6293\u8BE6\u60C5\u9875\u3001\u5217\u540D\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002";
+      openDialog(doc, {
+        title: "\u628A\u8FD9\u6B21\u7684\u52FE\u9009\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848",
+        description: "\u53D6\u6D88\u9632\u4EC0\u4E48\u90FD\u4E0D\u6539\u3002",
+        contentNodes: [hint, input],
+        backdrop: "none",
+        actions: [
+          { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+          { value: "ok", label: "\u4FDD\u5B58\u65B9\u6848", kind: "primary" }
+        ],
+        onClose: (reason, action) => {
+          if (!action || action.value !== "ok") {
+            if (onDone) onDone(null);
+            return;
+          }
+          const res = store.save({ ...run2, name: input.value || "\u672A\u547D\u540D\u65B9\u6848" }, {
+            allowedFieldIds: fieldIds(),
+            allowedFormats: formatKeys(),
+            allowedTasks: taskKeys()
+          });
+          if (!res || res.ok === false) {
+            notice(res && res.reason === "quota-count" ? `\u65B9\u6848\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08${res.max}\uFF09` : "\u65B9\u6848\u4FDD\u5B58\u5931\u8D25\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002");
+            if (onDone) onDone(null);
+            return;
+          }
+          notice(`\u5DF2\u4FDD\u5B58\u65B9\u6848\u300C${res.name}\u300D`);
+          changed();
+          if (onDone) onDone(res);
+        }
+      });
+    }
+    function openManager() {
+      const list = doc.createElement("div");
+      list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto;";
+      const state = store.read();
+      const render = () => {
+        list.textContent = "";
+        for (const profile of store.list()) {
+          const row = doc.createElement("div");
+          row.style.cssText = "display:flex;gap:6px;align-items:center;border:1px solid #eee;border-radius:5px;padding:6px 8px;";
+          const radio = doc.createElement("input");
+          radio.type = "radio";
+          radio.name = "douban-media-export-profile-pick";
+          radio.checked = profile.id === state.activeId;
+          radio.addEventListener("change", () => {
+            store.setActive(profile.id);
+            state.activeId = profile.id;
+            changed();
+            notice(`\u5DF2\u5207\u6362\u5230\u65B9\u6848\u300C${profile.name}\u300D`);
+          });
+          const text = doc.createElement("div");
+          text.style.cssText = "flex:1;min-width:0;";
+          const name = doc.createElement("div");
+          name.style.cssText = "font-weight:600;font-size:13px;";
+          name.textContent = profile.id === DEFAULT_PROFILE_ID ? `${profile.name}\uFF08\u5185\u7F6E\uFF09` : profile.name;
+          const desc = doc.createElement("div");
+          desc.style.cssText = "font-size:12px;color:#888;";
+          desc.textContent = describeProfile(profile, ctx());
+          text.appendChild(name);
+          text.appendChild(desc);
+          row.appendChild(radio);
+          row.appendChild(text);
+          if (profile.id !== DEFAULT_PROFILE_ID) {
+            row.appendChild(makeButton("\u6539\u540D", () => {
+              promptText("\u65B9\u6848\u6539\u540D", profile.name, (value) => store.rename(profile.id, value)).then((res) => {
+                if (res && res.ok && res.name) notice(`\u5DF2\u6539\u540D\u4E3A\u300C${res.name}\u300D`);
+                changed();
+              });
+            }));
+            row.appendChild(makeButton("\u590D\u5236", () => {
+              store.duplicate(profile.id);
+              changed();
+              notice("\u5DF2\u590D\u5236\u4E00\u4EFD\u65B9\u6848");
+            }));
+            row.appendChild(makeButton("\u5220\u9664", () => {
+              openDialog(doc, {
+                title: `\u5220\u9664\u65B9\u6848\u300C${profile.name}\u300D\uFF1F`,
+                description: "\u53EA\u5220\u8FD9\u5957\u914D\u7F6E\uFF0C\u4E0D\u5F71\u54CD\u5DF2\u5BFC\u51FA\u7684\u6587\u4EF6\u3002\u82E5\u5B83\u6B63\u5728\u88AB\u4F7F\u7528\uFF0C\u4F1A\u81EA\u52A8\u5207\u56DE\u9ED8\u8BA4\u65B9\u6848\u3002",
+                contentNodes: [],
+                backdrop: "none",
+                actions: [
+                  { value: "cancel", label: "\u4FDD\u7559", kind: "secondary" },
+                  { value: "ok", label: "\u5220\u9664", kind: "primary" }
+                ],
+                onClose: (reason, action) => {
+                  if (!action || action.value !== "ok") return;
+                  const res = store.remove(profile.id);
+                  if (!res || res.ok === false) {
+                    notice(res && res.reason === "builtin" ? "\u5185\u7F6E\u9ED8\u8BA4\u65B9\u6848\u4E0D\u53EF\u5220\u9664\u3002" : "\u5220\u9664\u5931\u8D25\u3002");
+                    return;
+                  }
+                  changed();
+                  notice(`\u5DF2\u5220\u9664\u65B9\u6848\u300C${profile.name}\u300D`);
+                }
+              });
+            }, { color: "#c0392b" }));
+          }
+          list.appendChild(row);
+        }
+        const issues = issueText(state.issues);
+        if (issues.length) {
+          const warn = doc.createElement("div");
+          warn.style.cssText = "color:#c0392b;font-size:12px;margin-top:6px;";
+          warn.textContent = issues.join(" ");
+          list.appendChild(warn);
+        }
+      };
+      render();
+      const buttons = doc.createElement("div");
+      buttons.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;";
+      buttons.appendChild(makeButton("\u5BFC\u51FA\u4E3A JSON \u6587\u4EF6", () => {
+        if (!deps.downloadText) {
+          notice("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u4E0B\u8F7D\uFF0C\u8BF7\u76F4\u63A5\u590D\u5236\u4E0B\u9762\u7684\u6587\u672C\u3002");
+          return;
+        }
+        deps.downloadText("douban-export-profiles.json", store.exportText(), "application/json;charset=utf-8;");
+        notice("\u5DF2\u5BFC\u51FA\u65B9\u6848\u6587\u4EF6\uFF08\u4E0D\u542B\u5185\u7F6E\u9ED8\u8BA4\uFF09");
+      }));
+      buttons.appendChild(makeButton("\u4ECE JSON \u5BFC\u5165", () => {
+        promptText("\u7C98\u8D34\u65B9\u6848 JSON", "", (value) => store.importProfiles(value, {
+          allowedFieldIds: fieldIds(),
+          allowedFormats: formatKeys(),
+          allowedTasks: taskKeys()
+        }), { multiline: true, okLabel: "\u5BFC\u5165" }).then((res) => {
+          if (res && res.ok) {
+            changed();
+            notice(`\u5DF2\u5BFC\u5165 ${res.imported.length} \u5957\u65B9\u6848${res.issues && res.issues.length ? `\uFF08${res.issues.length} \u6761\u95EE\u9898\u5DF2\u5FFD\u7565\uFF09` : ""}`);
+          } else {
+            notice("\u8FD9\u4E9B\u5185\u5BB9\u91CC\u6CA1\u6709\u627E\u5230\u53EF\u7528\u7684\u65B9\u6848\u3002");
+          }
+        });
+      }));
+      buttons.appendChild(makeButton("\u6062\u590D\u4E3A\u53EA\u6709\u9ED8\u8BA4\u65B9\u6848", () => {
+        openDialog(doc, {
+          title: "\u6E05\u6389\u6240\u6709\u81EA\u5B9A\u4E49\u65B9\u6848\uFF1F",
+          description: "\u5185\u7F6E\u9ED8\u8BA4\u65B9\u6848\u4F1A\u4FDD\u7559\u3002\u5DF2\u5BFC\u51FA\u7684\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\u3002",
+          contentNodes: [],
+          backdrop: "none",
+          actions: [
+            { value: "cancel", label: "\u4FDD\u7559", kind: "secondary" },
+            { value: "ok", label: "\u6E05\u6389", kind: "primary" }
+          ],
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") return;
+            store.reset();
+            changed();
+            notice("\u5DF2\u6062\u590D\u5230\u53EA\u6709\u5185\u7F6E\u9ED8\u8BA4\u65B9\u6848");
+          }
+        });
+      }, { color: "#c0392b" }));
+      openDialog(doc, {
+        title: "\u5BFC\u51FA\u65B9\u6848\u7BA1\u7406",
+        description: "\u70B9\u5355\u9009\u6309\u94AE\u5207\u6362\u6B63\u5728\u4F7F\u7528\u7684\u65B9\u6848\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u53EF\u5220\u9664\uFF0C\u968F\u65F6\u53EF\u4EE5\u5207\u56DE\u53BB\u3002",
+        contentNodes: [list, buttons],
+        backdrop: "close",
+        actions: [{ value: "close", label: "\u5B8C\u6210", kind: "primary" }],
+        onClose: () => changed()
+      });
+    }
+    function openLabels() {
+      const active = store.active();
+      const current = active.columnLabels || {};
+      const rows = [];
+      const wrap = doc.createElement("div");
+      wrap.style.cssText = "display:flex;flex-direction:column;gap:4px;max-height:280px;overflow:auto;";
+      const hint = doc.createElement("p");
+      hint.style.cssText = "margin:0 0 8px 0;font-size:12px;color:#888;";
+      hint.textContent = "\u7559\u7A7A = \u7528\u539F\u540D\u3002\u6539\u7684\u53EA\u662F\u8868\u5934\u6587\u5B57\uFF0C\u6570\u636E\u672C\u8EAB\u4E0D\u53D8\uFF1B\u4E24\u4E2A\u5B57\u6BB5\u6539\u6210\u540C\u4E00\u4E2A\u540D\u5B57\u65F6\u4F1A\u81EA\u52A8\u52A0\u5E8F\u53F7\u3002";
+      for (const option of fields()) {
+        const row = doc.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;align-items:center;font-size:12px;";
+        const name = doc.createElement("span");
+        name.style.cssText = "flex:1;min-width:0;color:#666;";
+        name.textContent = option.label;
+        const input = doc.createElement("input");
+        input.type = "text";
+        input.maxLength = 60;
+        input.value = current[option.key] || "";
+        input.style.cssText = "width:140px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;font-size:12px;";
+        row.appendChild(name);
+        row.appendChild(input);
+        wrap.appendChild(row);
+        rows.push({ key: option.key, input });
+      }
+      openDialog(doc, {
+        title: `\u81EA\u5B9A\u4E49\u5217\u540D\uFF08\u5F53\u524D\u65B9\u6848\uFF1A${active.name}\uFF09`,
+        description: "\u9ED8\u8BA4\u65B9\u6848\u7684\u5217\u540D\u4F1A\u88AB\u4FDD\u7559\uFF1B\u6539\u52A8\u53EA\u5B58\u8FDB\u4F60\u9009\u4E2D\u7684\u8FD9\u5957\u65B9\u6848\u3002",
+        contentNodes: [hint, wrap],
+        backdrop: "none",
+        actions: [
+          { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+          { value: "clear", label: "\u5168\u90E8\u6E05\u7A7A", kind: "secondary" },
+          { value: "ok", label: "\u4FDD\u5B58", kind: "primary" }
+        ],
+        onClose: (reason, action) => {
+          if (!action) return;
+          if (action.value === "clear") {
+            store.save({ ...active, id: active.id, columnLabels: null }, { allowedFieldIds: fieldIds() });
+            notice("\u5DF2\u6E05\u7A7A\u8BE5\u65B9\u6848\u7684\u81EA\u5B9A\u4E49\u5217\u540D");
+            changed();
+            return;
+          }
+          if (action.value !== "ok") return;
+          const labels = {};
+          for (const row of rows) {
+            const value = String(row.input.value || "").trim();
+            if (value) labels[row.key] = value;
+          }
+          const res = store.save({ ...active, id: active.id, columnLabels: labels }, { allowedFieldIds: fieldIds() });
+          if (!res || res.ok === false) {
+            notice(res && res.reason === "builtin" ? "\u5185\u7F6E\u9ED8\u8BA4\u65B9\u6848\u4E0D\u53EF\u4FEE\u6539\uFF0C\u8BF7\u5148\u300C\u5B58\u4E3A\u65B9\u6848\u300D\u505A\u4E00\u4E2A\u81EA\u5DF1\u7684\u3002" : "\u5217\u540D\u4FDD\u5B58\u5931\u8D25\u3002");
+            return;
+          }
+          notice("\u5217\u540D\u5DF2\u4FDD\u5B58");
+          changed();
+        }
+      });
+    }
+    function promptText(title, initial, onSubmit, opts = {}) {
+      return new Promise((resolve) => {
+        const input = doc.createElement(opts.multiline ? "textarea" : "input");
+        if (!opts.multiline) input.type = "text";
+        input.maxLength = opts.multiline ? 2e5 : 60;
+        input.value = initial || "";
+        input.style.cssText = "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;" + (opts.multiline ? "min-height:120px;font-family:monospace;" : "");
+        openDialog(doc, {
+          title,
+          description: opts.description || "",
+          contentNodes: [input],
+          backdrop: "none",
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: opts.okLabel || "\u786E\u5B9A", kind: "primary" }
+          ],
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const result = onSubmit(String(input.value || ""));
+            resolve(result && result.ok !== void 0 ? result : { ok: true, name: result && result.name });
+          }
+        });
+      });
+    }
+    return {
+      renderBar,
+      openManager,
+      openLabels,
+      promptSaveAs,
+      activePlan,
+      summaryText,
+      /** 导出层用：把方案变成 {fields, formats, tasks, time, enrich, columnLabels, notes} */
+      planForRun: () => activePlan().plan
+    };
   }
 
   // src/xlsx-builder.mjs
@@ -3507,7 +4995,7 @@ var doubanExporter = (() => {
     });
     return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: "application/zip" };
   }
-  function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats) {
+  function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options = {}) {
     const validation = validateSelectedFields(selectedFields);
     if (!validation.valid) {
       throw new Error(validation.error);
@@ -3521,7 +5009,11 @@ var doubanExporter = (() => {
     const base = `douban-${selectedMedia}-${mode}-${datePart}`;
     const includeNoteFields = sortedItems.some(isNoteItem);
     const includeBroadcastFields = sortedItems.some(isBroadcastItem);
-    const headerOptions = { includeNoteFields, includeBroadcastFields };
+    const headerOptions = {
+      includeNoteFields,
+      includeBroadcastFields,
+      columnLabels: options && options.columnLabels ? options.columnLabels : null
+    };
     const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
     const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
     const downloads = {};
@@ -4300,457 +5792,6 @@ var doubanExporter = (() => {
     });
   }
 
-  // src/dialog.mjs
-  var DIALOG_Z_INDEX = 2147483647;
-  var CLOSE_REASON = Object.freeze({
-    ESCAPE: "escape",
-    BACKDROP: "backdrop",
-    ACTION: "action",
-    API: "api"
-  });
-  var OVERLAY_STYLE = [
-    "position:fixed",
-    "top:0",
-    "left:0",
-    "width:100vw",
-    "height:100vh",
-    "background:rgba(0,0,0,0.6)",
-    "display:flex",
-    "align-items:center",
-    "justify-content:center",
-    `z-index:${DIALOG_Z_INDEX}`
-  ].join(";");
-  var PANEL_STYLE = [
-    "background:#fff",
-    "border-radius:8px",
-    "padding:20px",
-    "max-width:600px",
-    "width:calc(100vw - 40px)",
-    "max-height:82vh",
-    "overflow:auto",
-    "box-shadow:0 4px 20px rgba(0,0,0,0.3)",
-    "font-family:sans-serif",
-    "box-sizing:border-box",
-    "color:#333",
-    "font-size:13px",
-    "line-height:1.6"
-  ].join(";");
-  var BUTTON_STYLE = {
-    primary: "padding:8px 16px;font-size:13px;border:none;border-radius:4px;background:#111;color:#fff;cursor:pointer;",
-    secondary: "padding:8px 16px;font-size:13px;border:1px solid #ccc;border-radius:4px;background:#fff;color:#333;cursor:pointer;",
-    ghost: "padding:4px 10px;font-size:12px;border:1px solid #d9d9d9;border-radius:4px;background:#f7f7f7;color:#555;cursor:pointer;"
-  };
-  var uidCounter = 0;
-  function nextUid(prefix) {
-    uidCounter += 1;
-    return `${prefix || "dbx"}-${uidCounter}`;
-  }
-  function getFocusableElements(root) {
-    const selector = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-    const list = [];
-    const nodes = typeof root.querySelectorAll === "function" ? root.querySelectorAll(selector) : [];
-    for (const el of nodes) {
-      if (el.hasAttribute && el.hasAttribute("data-dbx-skip-focus")) continue;
-      if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
-      list.push(el);
-    }
-    return list;
-  }
-  function openDialog(doc, config = {}) {
-    const {
-      title = "",
-      description = "",
-      contentNodes = [],
-      actions = [],
-      backdrop = "close",
-      escapable = true,
-      onClose = null,
-      initialFocusFirst = true,
-      mountPoint = null
-    } = config;
-    const uid = nextUid("dbx-dialog");
-    const titleId = `${uid}-title`;
-    const descId = `${uid}-desc`;
-    const overlay = doc.createElement("div");
-    overlay.setAttribute("data-dbx-dialog-backdrop", "1");
-    overlay.style.cssText = OVERLAY_STYLE;
-    const panel = doc.createElement("div");
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-modal", "true");
-    panel.setAttribute("aria-labelledby", titleId);
-    if (description) panel.setAttribute("aria-describedby", descId);
-    panel.setAttribute("tabindex", "-1");
-    panel.setAttribute("data-dbx-dialog", "1");
-    panel.style.cssText = PANEL_STYLE;
-    const titleEl = doc.createElement("h3");
-    titleEl.id = titleId;
-    titleEl.textContent = title;
-    titleEl.style.cssText = "margin:0 0 12px 0;font-size:16px;color:#333;";
-    panel.appendChild(titleEl);
-    let descEl = null;
-    if (description) {
-      descEl = doc.createElement("p");
-      descEl.id = descId;
-      descEl.textContent = description;
-      descEl.style.cssText = "margin:0 0 16px 0;font-size:12px;color:#666;line-height:1.5;white-space:pre-line;";
-      panel.appendChild(descEl);
-    }
-    const body = doc.createElement("div");
-    body.setAttribute("data-dbx-dialog-body", "1");
-    for (const node of contentNodes) {
-      if (node && typeof node === "object" && node.nodeType) body.appendChild(node);
-    }
-    panel.appendChild(body);
-    const footer = doc.createElement("div");
-    footer.setAttribute("data-dbx-dialog-actions", "1");
-    footer.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
-    const buttons = [];
-    for (const action of actions) {
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.textContent = action.label;
-      btn.style.cssText = BUTTON_STYLE[action.kind || "secondary"] || BUTTON_STYLE.secondary;
-      if (action.value !== void 0) btn.setAttribute("data-dbx-action", String(action.value));
-      if (action.title) btn.title = action.title;
-      if ((action.kind || "secondary") === "primary") btn.setAttribute("data-dbx-primary", "1");
-      btn.addEventListener("click", () => {
-        close(CLOSE_REASON.ACTION, action);
-      });
-      footer.appendChild(btn);
-      buttons.push(btn);
-    }
-    panel.appendChild(footer);
-    overlay.appendChild(panel);
-    (mountPoint || doc.body).appendChild(overlay);
-    const opener = doc.activeElement;
-    let isClosed = false;
-    let onKeyDown = null;
-    let onOverlayClick = null;
-    const focusables = () => getFocusableElements(panel);
-    function trapFocus(event) {
-      if (event.key !== "Tab") return;
-      const items2 = focusables();
-      if (items2.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const activeEl = doc.activeElement;
-      const first = items2[0];
-      const last = items2[items2.length - 1];
-      if (event.shiftKey) {
-        if (activeEl === panel || activeEl === first || !panel.contains(activeEl)) {
-          event.preventDefault();
-          last.focus();
-        }
-        return;
-      }
-      if (!panel.contains(activeEl)) {
-        event.preventDefault();
-        first.focus();
-        return;
-      }
-      if (activeEl === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-    function close(reason = CLOSE_REASON.API, action) {
-      if (isClosed) return;
-      isClosed = true;
-      if (onKeyDown) panel.removeEventListener("keydown", onKeyDown);
-      if (onOverlayClick) overlay.removeEventListener("click", onOverlayClick);
-      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-      try {
-        if (opener && typeof opener.focus === "function" && doc.contains(opener)) opener.focus();
-        else if (doc.body) doc.body.focus();
-      } catch (_) {
-      }
-      if (typeof onClose === "function") {
-        try {
-          onClose(reason, action);
-        } catch (_) {
-        }
-      }
-    }
-    onKeyDown = (event) => {
-      if (event.key === "Escape" && escapable) {
-        event.preventDefault();
-        close(CLOSE_REASON.ESCAPE);
-        return;
-      }
-      trapFocus(event);
-    };
-    panel.addEventListener("keydown", onKeyDown);
-    if (backdrop === "close") {
-      onOverlayClick = (event) => {
-        if (event.target === overlay) close(CLOSE_REASON.BACKDROP);
-      };
-      overlay.addEventListener("click", onOverlayClick);
-    }
-    const items = focusables();
-    if (initialFocusFirst && items.length > 0) items[0].focus();
-    else if (typeof panel.focus === "function") panel.focus();
-    return {
-      overlay,
-      panel,
-      titleId,
-      body,
-      footer,
-      titleEl,
-      descEl,
-      buttons,
-      focusables,
-      close,
-      closed: () => isClosed,
-      /** 抓取进行中：禁用按钮并在 aria-busy 上标注，避免重复提交 */
-      setBusy: (busy) => {
-        panel.setAttribute("aria-busy", busy ? "true" : "false");
-        for (const btn of buttons) {
-          if (busy) {
-            btn.setAttribute("data-dbx-was-disabled", btn.disabled ? "1" : "0");
-            btn.disabled = true;
-          } else if (btn.getAttribute("data-dbx-was-disabled") !== "1") {
-            btn.disabled = false;
-          }
-        }
-      }
-    };
-  }
-  function createCheckboxList(doc, config = {}) {
-    const { options = [], checked = null, showToolbar = true, idPrefix = nextUid("dbx-cbl"), maxVisiblePx = 40 * 16 } = config;
-    const checkedSet = checked === null || checked === void 0 ? null : new Set(checked);
-    const container = doc.createElement("div");
-    container.id = idPrefix;
-    container.setAttribute("data-dbx-checkbox-list", "1");
-    const list = doc.createElement("div");
-    list.style.cssText = `display:flex;flex-direction:column;gap:6px;max-height:${maxVisiblePx}px;overflow:auto;`;
-    const inputs = [];
-    const labels = /* @__PURE__ */ new Map();
-    for (const opt of options) {
-      const row = doc.createElement("label");
-      row.style.cssText = "display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;";
-      const cb = doc.createElement("input");
-      cb.type = "checkbox";
-      cb.value = opt.key;
-      cb.dataset.fieldKey = opt.key;
-      cb.checked = checkedSet ? checkedSet.has(opt.key) || !!opt.required : true;
-      cb.style.cssText = "margin:0;";
-      if (opt.required) {
-        cb.disabled = true;
-        cb.checked = true;
-        cb.title = "\u5FC5\u9700\u5B57\u6BB5\uFF0C\u4E0D\u53EF\u53D6\u6D88";
-        cb.setAttribute("data-dbx-required", "1");
-      }
-      const span = doc.createElement("span");
-      span.textContent = opt.required ? `${opt.label} (\u5FC5\u9700)` : opt.label;
-      span.title = opt.key;
-      if (opt.required) span.style.cssText = "color:#d97706;font-weight:600;";
-      row.appendChild(cb);
-      row.appendChild(span);
-      list.appendChild(row);
-      inputs.push(cb);
-      labels.set(opt.key, row);
-    }
-    container.appendChild(list);
-    const isRequired = (input) => input.getAttribute("data-dbx-required") === "1";
-    const selectedValues = () => inputs.filter((i) => i.checked).map((i) => i.value);
-    if (showToolbar) {
-      const toolbar = doc.createElement("div");
-      toolbar.setAttribute("data-dbx-toolbar", "1");
-      toolbar.style.cssText = "display:flex;gap:8px;align-items:center;margin-bottom:8px;font-size:12px;color:#666;";
-      const counter = doc.createElement("span");
-      counter.setAttribute("data-dbx-count", "1");
-      const mkBtn = (label, onClick, value) => {
-        const b = doc.createElement("button");
-        b.type = "button";
-        b.textContent = label;
-        b.style.cssText = BUTTON_STYLE.ghost;
-        if (value !== void 0) b.setAttribute("data-dbx-action", value);
-        b.addEventListener("click", () => {
-          onClick();
-          updateCounter();
-        });
-        toolbar.appendChild(b);
-        return b;
-      };
-      mkBtn("\u5168\u9009", () => setAll(true), "select-all");
-      mkBtn("\u5168\u4E0D\u9009", () => setAll(false), "select-none");
-      mkBtn("\u53CD\u9009", () => invert(), "invert");
-      const updateCounter = () => {
-        const c = count();
-        counter.textContent = `\u5DF2\u9009 ${c.selected}/${c.total}\uFF08\u542B\u5FC5\u9700 ${c.required} \u9879\uFF09`;
-      };
-      for (const input of inputs) input.addEventListener("change", updateCounter);
-      updateCounter();
-      toolbar.appendChild(counter);
-      container.insertBefore(toolbar, list);
-    }
-    function setAll(value) {
-      for (const input of inputs) {
-        if (isRequired(input)) {
-          input.checked = true;
-          continue;
-        }
-        input.checked = !!value;
-      }
-    }
-    function invert() {
-      for (const input of inputs) {
-        if (isRequired(input)) {
-          input.checked = true;
-          continue;
-        }
-        input.checked = !input.checked;
-      }
-    }
-    function apply(values) {
-      const set = new Set(values);
-      for (const input of inputs) {
-        if (isRequired(input)) {
-          input.checked = true;
-          continue;
-        }
-        input.checked = set.has(input.value);
-      }
-    }
-    function count() {
-      let required = 0;
-      for (const input of inputs) if (isRequired(input)) required += 1;
-      const selected = selectedValues().length;
-      return { selected, total: inputs.length, required };
-    }
-    return { container, inputs, labels, list, selectedValues, isChecked: (k) => inputs.some((i) => i.value === k && i.checked), setAll, invert, apply, count };
-  }
-  function resolveFormatSelection(input = {}) {
-    const allKeys = Array.isArray(input.allKeys) ? input.allKeys : [];
-    const all = new Set(allKeys);
-    const toSet = (list) => {
-      const out = /* @__PURE__ */ new Set();
-      for (const k of list || []) if (all.has(k)) out.add(k);
-      return out;
-    };
-    const fallbackDefault = () => toSet(typeof input.defaults === "function" ? input.defaults(allKeys) : allKeys);
-    const explicit = input.explicit ? String(input.explicit) : "";
-    if (explicit && all.has(explicit)) return { values: /* @__PURE__ */ new Set([explicit]), source: "explicit" };
-    const remembered = input.remembered instanceof Set ? toSet([...input.remembered]) : toSet(input.remembered);
-    if (remembered.size) return { values: remembered, source: "history" };
-    const legacy = toSet(input.legacy);
-    if (legacy.size) return { values: legacy, source: "legacy" };
-    return { values: fallbackDefault(), source: "default" };
-  }
-  function normalizeLegacyFormatSelection(raw, allKeys = [], aliases = {}) {
-    const all = new Set(allKeys);
-    const push = (out, value) => {
-      const mapped = aliases[value] !== void 0 ? aliases[value] : value;
-      if (all.has(mapped) && !out.includes(mapped)) out.push(mapped);
-    };
-    if (raw == null) return [];
-    if (Array.isArray(raw)) {
-      const out = [];
-      for (const v of raw) if (typeof v === "string") push(out, v);
-      return out;
-    }
-    if (typeof raw === "string") {
-      const trimmed = raw.trim();
-      if (trimmed.startsWith("[")) {
-        try {
-          return normalizeLegacyFormatSelection(JSON.parse(trimmed), allKeys, aliases);
-        } catch (_) {
-          return [];
-        }
-      }
-      const out = [];
-      for (const part of trimmed.split(",")) {
-        const v = part.trim();
-        if (v) push(out, v);
-      }
-      return out;
-    }
-    if (typeof raw === "object") {
-      if (Array.isArray(raw.values)) return normalizeLegacyFormatSelection(raw.values, allKeys, aliases);
-    }
-    return [];
-  }
-  function createSelectionMemory(storage, config = {}) {
-    const { key, schemaVersion = 1, requiredIds = [], onNotice = null } = config;
-    const notice = (message) => {
-      if (typeof onNotice === "function") {
-        try {
-          onNotice(message);
-        } catch (_) {
-        }
-      }
-    };
-    const readRaw = () => {
-      let raw;
-      try {
-        if (!storage || typeof storage.getItem !== "function") return { ok: false, reason: "no-storage" };
-        raw = storage.getItem(key);
-      } catch (error) {
-        return { ok: false, reason: "read-error", error: String(error && error.message || error) };
-      }
-      if (!raw) return { ok: false, reason: "empty" };
-      try {
-        return { ok: true, value: JSON.parse(raw) };
-      } catch (error) {
-        return { ok: false, reason: "malformed", error: String(error && error.message || error) };
-      }
-    };
-    return {
-      key,
-      /**
-       * @param {string[]} availableIds 当前 schema 的全部字段 id
-       * @returns {{ok:boolean, values:Set<string>|null, dropped:string[], reason?:string}}
-       */
-      load(availableIds = []) {
-        const available = new Set(availableIds);
-        const read = readRaw();
-        if (!read.ok) return { ok: false, values: null, dropped: [], reason: read.reason, error: read.error };
-        const data = read.value;
-        if (!data || typeof data !== "object" || !Array.isArray(data.values)) {
-          return { ok: false, values: null, dropped: [], reason: "malformed" };
-        }
-        if (data.schemaVersion !== schemaVersion) {
-          notice("\u5B57\u6BB5\u5B9A\u4E49\u5DF2\u66F4\u65B0\uFF0C\u672C\u6B21\u6062\u590D\u9ED8\u8BA4\u9009\u62E9");
-          return { ok: false, values: null, dropped: [], reason: "schema-version" };
-        }
-        const dropped = [];
-        const kept = [];
-        for (const id of data.values) {
-          if (available.has(id)) kept.push(id);
-          else dropped.push(id);
-        }
-        const set = new Set(kept);
-        for (const id of requiredIds) {
-          if (available.has(id)) set.add(id);
-        }
-        if (dropped.length) notice(`\u5DF2\u5FFD\u7565 ${dropped.length} \u4E2A\u4E0D\u518D\u5B58\u5728\u7684\u5B57\u6BB5\u9009\u62E9`);
-        if (set.size === 0) return { ok: false, values: null, dropped, reason: "empty-after-filter" };
-        return { ok: true, values: set, dropped, reason: null };
-      },
-      save(values) {
-        const list = Array.from(values || []);
-        const payload = JSON.stringify({ schemaVersion, savedAt: (/* @__PURE__ */ new Date()).toISOString(), values: list });
-        try {
-          if (!storage || typeof storage.setItem !== "function") return { ok: false, reason: "no-storage" };
-          storage.setItem(key, payload);
-          return { ok: true, bytes: payload.length };
-        } catch (error) {
-          notice("\u504F\u597D\u672A\u80FD\u4FDD\u5B58\uFF08\u5B58\u6863\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u4E0B\u6B21\u5BFC\u51FA\u4F1A\u56DE\u5230\u9ED8\u8BA4\u52FE\u9009");
-          return { ok: false, reason: "write-error", error: String(error && error.message || error) };
-        }
-      },
-      clear() {
-        try {
-          if (storage && typeof storage.removeItem === "function") storage.removeItem(key);
-          return { ok: true };
-        } catch (error) {
-          return { ok: false, reason: "remove-error", error: String(error && error.message || error) };
-        }
-      }
-    };
-  }
-
   // src/.temp_entry.js
   (function() {
     "use strict";
@@ -4760,11 +5801,13 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.2.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.3.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
     const FORMAT_PREF_VERSION = 2;
+    const PROFILES_PREF_KEY = getPreferenceKey("profiles");
+    const PROFILE_AUTO_RUN_KEY = getPreferenceKey("profile-auto-run");
     const FORMAT_VALUE_ALIASES = {
       csv: EXPORT_FORMATS.SPREADSHEET,
       excel: EXPORT_FORMATS.XLSX,
@@ -5382,6 +6425,7 @@ ${storageNotice}` : message;
 
       <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
     `;
+      renderProfileBar(panelBody);
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const backupRange = qs("#douban-backup-time-range", panelBody);
@@ -5514,6 +6558,7 @@ ${storageNotice}` : message;
         \u5BFC\u51FA\u5F53\u524D\u8C46\u5217 / \u4E66\u5355
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const button = qs("#douban-doulist-export-button", panelBody);
       button?.addEventListener("click", () => {
@@ -5545,6 +6590,7 @@ ${storageNotice}` : message;
         \u5BFC\u51FA\u6211\u7684\u65E5\u8BB0
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const button = qs("#douban-note-export-button", panelBody);
       button?.addEventListener("click", () => {
@@ -5607,6 +6653,7 @@ ${storageNotice}` : message;
         \u5BFC\u51FA\u6211\u7684\u5E7F\u64AD
       </button>
     `;
+      renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
       const range = qs("#douban-broadcast-time-range", panelBody);
       const extra = qs("#douban-broadcast-time-extra", panelBody);
@@ -6565,7 +7612,7 @@ ${storageNotice}` : message;
       a.click();
       document.body.removeChild(a);
     }
-    function createDownloads2(items, selectedMedia, mode, selectedFields, selectedFormats) {
+    function createDownloads2(items, selectedMedia, mode, selectedFields, selectedFormats, options) {
       const validation = validateSelectedFields(selectedFields);
       if (!validation.valid) {
         throw new Error(validation.error);
@@ -6578,7 +7625,9 @@ ${storageNotice}` : message;
         selectedMedia,
         mode,
         selectedFields,
-        selectedFormats
+        selectedFormats,
+        // 方案里的自定义列名从这里进产物：只改表头文字，取数键不变
+        options || {}
       );
       const datePart = (/* @__PURE__ */ new Date()).toISOString().split("T")[0].replaceAll("-", "");
       const base = `douban-${selectedMedia}-${mode}-${datePart}`;
@@ -6706,6 +7755,139 @@ ${storageNotice}` : message;
     function prefStorage() {
       return typeof localStorage === "undefined" ? null : localStorage;
     }
+    const profileBars = [];
+    let profileUiHandle = null;
+    function profileFieldUniverse() {
+      return collectFieldOptions("backup");
+    }
+    function profileTaskUniverse() {
+      return backupTaskDefinitions().map((task) => task.key);
+    }
+    function isProfileAutoRun() {
+      try {
+        const storage = prefStorage();
+        return storage ? storage.getItem(PROFILE_AUTO_RUN_KEY) === "1" : false;
+      } catch (error) {
+        return false;
+      }
+    }
+    function setProfileAutoRun(value) {
+      try {
+        const storage = prefStorage();
+        if (!storage) return false;
+        if (value) storage.setItem(PROFILE_AUTO_RUN_KEY, "1");
+        else storage.removeItem(PROFILE_AUTO_RUN_KEY);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+    function activeProfile() {
+      try {
+        return profileUi().storeActive();
+      } catch (error) {
+        return null;
+      }
+    }
+    function profileUi() {
+      if (profileUiHandle) return profileUiHandle;
+      const store = createProfileStore(prefStorage(), {
+        key: PROFILES_PREF_KEY,
+        logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-${kind}: ${detail}`)
+      });
+      profileUiHandle = createProfileUi({
+        document,
+        store,
+        fieldOptions: profileFieldUniverse,
+        formatOptions: () => FORMAT_OPTIONS,
+        taskKeys: profileTaskUniverse,
+        isAutoRun: isProfileAutoRun,
+        setAutoRun: setProfileAutoRun,
+        downloadText: (fileName, text, mimeType) => {
+          const url = createBlobUrl(text, mimeType || "application/json;charset=utf-8;");
+          triggerDownload(url, fileName);
+        },
+        onNotice: (message) => {
+          console.log(`[\u8C46\u74E3\u5907\u4EFD] ${message}`);
+          try {
+            setOverlayStatus(message);
+          } catch (error) {
+          }
+        },
+        onChanged: () => {
+          for (const bar of profileBars) {
+            try {
+              bar.refresh();
+            } catch (error) {
+            }
+          }
+        }
+      });
+      profileUiHandle.storeActive = () => store.active();
+      profileUiHandle.storeRef = store;
+      return profileUiHandle;
+    }
+    function renderProfileBar(panelBody) {
+      if (!panelBody) return;
+      try {
+        const bar = profileUi().renderBar(panelBody);
+        if (bar) profileBars.push(bar);
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-bar-failed: ${String(error && error.message || error)}`);
+      }
+    }
+    function profileRunPlan() {
+      try {
+        return profileUi().planForRun();
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-plan-failed: ${String(error && error.message || error)}`);
+        return null;
+      }
+    }
+    function profileAutoPlan() {
+      if (!isProfileAutoRun()) return null;
+      return profileRunPlan();
+    }
+    function saveProfileFromRun(run2) {
+      try {
+        profileUi().promptSaveAs(run2, () => {
+        });
+      } catch (error) {
+        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String(error && error.message || error)}`);
+      }
+    }
+    function autoSelectionFor(selectedMedia) {
+      const plan = profileAutoPlan();
+      if (!plan) return null;
+      const options = collectFieldOptions(selectedMedia);
+      const allowed = new Set(options.map((o) => o.key));
+      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      for (const o of options) {
+        if (o.required) fields.add(o.key);
+      }
+      if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      return {
+        fields,
+        formats: plan.formats,
+        notes: plan.notes,
+        columnLabels: plan.columnLabels
+      };
+    }
+    function autoRunColumnLabels(auto) {
+      if (auto && auto.columnLabels) return auto.columnLabels;
+      return (profileRunPlan() || {}).columnLabels || null;
+    }
+    function profileStamp() {
+      const profile = activeProfile();
+      if (!profile) return null;
+      return {
+        id: profile.id,
+        name: profile.name,
+        builtin: profile.id === DEFAULT_PROFILE_ID,
+        customised: !isDefaultLike(profile),
+        schemaVersion: PROFILE_SCHEMA_VERSION
+      };
+    }
     function promptFieldSelection(selectedMedia) {
       return new Promise((resolve) => {
         const options = collectFieldOptions(selectedMedia);
@@ -6717,14 +7899,27 @@ ${storageNotice}` : message;
           requiredIds
         });
         const remembered = memory.load(allIds);
+        const profile = activeProfile();
+        const plan = profileRunPlan();
+        let initialChecked = remembered.ok ? remembered.values : null;
+        let noticeText = remembered.ok ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
+          const allowed = new Set(allIds);
+          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          for (const id of requiredIds) picked.add(id);
+          if (picked.size) {
+            initialChecked = picked;
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+          }
+        }
         const group = createCheckboxList(document, {
           options,
-          // 无记忆时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
-          checked: remembered.ok ? remembered.values : null
+          // 无记忆也无方案时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
+          checked: initialChecked
         });
         const notice = document.createElement("p");
         notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        notice.textContent = remembered.ok ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        notice.textContent = noticeText;
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
           description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
@@ -6745,11 +7940,13 @@ ${storageNotice}` : message;
               return;
             }
             memory.save([...selected]);
+            lastFieldSelection = [...selected];
             resolve(selected);
           }
         });
       });
     }
+    let lastFieldSelection = null;
     function promptFormatSelection(explicitFormat, options = {}) {
       return new Promise((resolve) => {
         const allKeys = FORMAT_OPTIONS.map((o) => o.key);
@@ -6776,10 +7973,20 @@ ${storageNotice}` : message;
           legacy,
           defaults: () => explicitFormat === EXPORT_FORMATS.ALL ? new Set(allKeys) : new Set(allKeys)
         });
-        const initial = resolved.values;
+        let initial = resolved.values;
+        const activeProfileForFormats = activeProfile();
+        let profileFormatNote = "";
+        if (activeProfileForFormats && Array.isArray(activeProfileForFormats.formats) && resolved.source !== "explicit") {
+          const allowed = new Set(allKeys);
+          const picked = new Set(activeProfileForFormats.formats.filter((key) => allowed.has(key)));
+          if (picked.size) {
+            initial = picked;
+            profileFormatNote = `\u5DF2\u6309\u65B9\u6848\u300C${activeProfileForFormats.name}\u300D\u9884\u7F6E ${picked.size} \u790D\u683C\u5F0F\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+          }
+        }
         const notice = document.createElement("p");
         notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        notice.textContent = resolved.source === "explicit" ? `\u5DF2\u6309\u4F60\u5728\u9762\u677F\u91CC\u7684\u9009\u62E9\uFF1A${labelForFormat(explicitFormat)}\u3002\u8FD9\u91CC\u53EF\u4EE5\u518D\u52A0\u5176\u4ED6\u683C\u5F0F\u3002` : resolved.source === "history" ? explicitFormat === EXPORT_FORMATS.ALL ? `\u9762\u677F\u9009\u4E86\u300C\u5168\u90E8\u5BFC\u51FA\u300D\uFF0C\u4F46\u6CBF\u7528\u4E0A\u6B21\u8BB0\u5F55\u7684 ${resolved.values.size} \u9879\uFF1B\u9700\u8981\u5168\u90E8\u8BF7\u70B9\u300C\u5168\u9009\u300D\u3002` : "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u683C\u5F0F\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : resolved.source === "legacy" ? "\u5DF2\u4ECE\u65E7\u7248\u8BB0\u5F55\u6062\u590D\u683C\u5F0F\u9009\u62E9\uFF08\u65B0\u7248\u683C\u5F0F\u5217\u8868\u5DF2\u66F4\u65B0\uFF0C\u65E0\u6548\u9879\u5DF2\u5FFD\u7565\uFF09\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
+        notice.textContent = profileFormatNote || (resolved.source === "explicit" ? `\u5DF2\u6309\u4F60\u5728\u9762\u677F\u91CC\u7684\u9009\u62E9\uFF1A${labelForFormat(explicitFormat)}\u3002\u8FD9\u91CC\u53EF\u4EE5\u518D\u52A0\u5176\u4ED6\u683C\u5F0F\u3002` : resolved.source === "history" ? explicitFormat === EXPORT_FORMATS.ALL ? `\u9762\u677F\u9009\u4E86\u300C\u5168\u90E8\u5BFC\u51FA\u300D\uFF0C\u4F46\u6CBF\u7528\u4E0A\u6B21\u8BB0\u5F55\u7684 ${resolved.values.size} \u9879\uFF1B\u9700\u8981\u5168\u90E8\u8BF7\u70B9\u300C\u5168\u9009\u300D\u3002` : "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u683C\u5F0F\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : resolved.source === "legacy" ? "\u5DF2\u4ECE\u65E7\u7248\u8BB0\u5F55\u6062\u590D\u683C\u5F0F\u9009\u62E9\uFF08\u65B0\u7248\u683C\u5F0F\u5217\u8868\u5DF2\u66F4\u65B0\uFF0C\u65E0\u6548\u9879\u5DF2\u5FFD\u7565\uFF09\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002");
         const group = createCheckboxList(document, {
           options: FORMAT_OPTIONS,
           checked: [...initial],
@@ -6793,11 +8000,13 @@ ${storageNotice}` : message;
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
+            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
+            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" }
           ],
           backdrop: "close",
           onClose: (reason, action) => {
-            if (!action || action.value !== "ok") {
+            if (!action || action.value !== "ok" && action.value !== "save-profile") {
               resolve(null);
               return;
             }
@@ -6808,6 +8017,18 @@ ${storageNotice}` : message;
               return;
             }
             memory.save([...selected]);
+            if (action.value === "save-profile") {
+              const base = activeProfile() || {};
+              saveProfileFromRun({
+                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...selected],
+                scope: options && options.profileScope || base.scope || null,
+                time: options && options.profileTime || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null
+              });
+            }
             resolve(selected);
           }
         });
@@ -6859,15 +8080,20 @@ ${storageNotice}` : message;
         );
         return;
       }
-      const selectedFields = await promptFieldSelection(selectedMedia);
+      const auto = autoSelectionFor(selectedMedia);
+      const selectedFields = auto ? auto.fields : await promptFieldSelection(selectedMedia);
       if (selectedFields === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
-      const selectedFormats = await promptFormatSelection(format);
+      const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
+      }
+      if (auto && auto.notes && auto.notes.length) {
+        console.log(`[\u8C46\u74E3\u5907\u4EFD] ${auto.notes.join(" / ")}`);
+        setOverlayStatus(`\u6309\u65B9\u6848\u76F4\u63A5\u5BFC\u51FA\uFF1A${auto.notes.join(" / ")}`);
       }
       let downloads;
       try {
@@ -6876,7 +8102,10 @@ ${storageNotice}` : message;
           selectedMedia,
           mode,
           selectedFields,
-          selectedFormats
+          selectedFormats,
+          // 方案的自定义列名对"直接导出"和"逐项确认"两条路都生效：列名属于方案，
+          // 用户没勾那个复选框不该改变它。
+          { columnLabels: autoRunColumnLabels(auto) }
         );
       } catch (error) {
         setOverlayStatus(
@@ -7173,19 +8402,23 @@ ${rows.join("\n")}`,
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
+        const profile = activeProfile();
+        const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
         const group = createCheckboxList(document, {
           options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: Object.keys(defaultBackupInclude())
+          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude())
         });
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
-        enrich.innerHTML = '<input type="checkbox" checked style="margin-top:3px;">';
+        const enrichChecked = !profile || profile.enrich !== false;
+        enrich.innerHTML = `<input type="checkbox"${enrichChecked ? " checked" : ""} style="margin-top:3px;">`;
         const enrichText = document.createElement("span");
         enrichText.textContent = "\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\uFF08\u4F5C\u8005/\u51FA\u7248\u793E/ISBN/IMDb/\u7B80\u4ECB\u7B49\uFF09\u3002\u6BCF\u4E2A\u6761\u76EE\u591A\u4E00\u6B21\u8BF7\u6C42\uFF0C\u51E0\u767E\u6761\u8981\u7B49\u5341\u51E0\u5230\u51E0\u5341\u5206\u949F\uFF1B\u4E0D\u52FE\u5219\u53EA\u5907\u4EFD\u5217\u8868\u9875\u80FD\u770B\u5230\u7684\u4FE1\u606F\u3002";
         enrich.appendChild(enrichText);
         const note = document.createElement("p");
         note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        note.textContent = `\u5C06\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6 ${people} \u7684\u516C\u5F00\u8D44\u6599\uFF0C\u5168\u90E8\u5728\u4F60\u672C\u5730\u6D4F\u89C8\u5668\u5185\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002`;
+        note.textContent = `\u5C06\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6 ${people} \u7684\u516C\u5F00\u8D44\u6599\uFF0C\u5168\u90E8\u5728\u4F60\u672C\u5730\u6D4F\u89C8\u5668\u5185\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002${scoped ? `
+\uFF08\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${scoped.size} \u4E2A\u7C7B\u522B\uFF0C\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF09` : ""}`;
         openDialog(document, {
           title: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD\uFF1A\u9009\u62E9\u8303\u56F4",
           description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u7C7B\u522B\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
@@ -7365,7 +8598,16 @@ ${rows.join("\n")}`,
           repackOnly = true;
         }
       }
-      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : await promptBackupScope(people);
+      const autoPlan = profileAutoPlan();
+      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : autoPlan ? {
+        include: Object.fromEntries(
+          tasks.map((t) => [
+            t.key,
+            autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false
+          ])
+        ),
+        enrichDetails: autoPlan.enrich !== false
+      } : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
         return;
@@ -7374,7 +8616,7 @@ ${rows.join("\n")}`,
         if (!scope.include[task.key]) task.status = "skipped";
       }
       tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
-      const spec = readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
+      const spec = autoPlan && autoPlan.time || readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
       const filter = createDateFilter(spec, { now: /* @__PURE__ */ new Date() });
       if (!filter.ok) {
         setOverlayStatus(`\u65F6\u95F4\u8303\u56F4\u65E0\u6548\uFF1A${filter.error}`);
@@ -7519,15 +8761,23 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         setOverlayStatus(`\u6CA1\u6709\u6293\u5230\u4EFB\u4F55\u6761\u76EE${abortAll ? `\uFF08${abortAll}\uFF09` : ""}\u3002\u53EF\u4EE5\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u9875\u9762\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u5148\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u8C46\u74E3\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`);
         return;
       }
-      const selectedFields = await promptFieldSelection("backup");
+      const auto = autoSelectionFor("backup");
+      const plan = profileRunPlan() || {};
+      const selectedFields = auto ? auto.fields : await promptFieldSelection("backup");
       if (!selectedFields) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
         return;
       }
-      const selectedFormats = await promptFormatSelection(EXPORT_FORMATS.ALL, { scopeNotice: "\u5168\u91CF\u5907\u4EFD\uFF1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uFF0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002" });
+      const selectedFormats = auto ? auto.formats : await promptFormatSelection(EXPORT_FORMATS.ALL, {
+        profileScope: tasks.map((task) => task.key),
+        scopeNotice: "\u5168\u91CF\u5907\u4EFD\uFF1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uFF0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002"
+      });
       if (!selectedFormats) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
         return;
+      }
+      if (auto && auto.notes && auto.notes.length) {
+        console.log(`[\u8C46\u74E3\u5907\u4EFD] ${auto.notes.join(" / ")}`);
       }
       setOverlayStatus("\u6B63\u5728\u6253\u5305\u5907\u4EFD\u6587\u4EF6...");
       const warnings = [];
@@ -7548,7 +8798,15 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           if (!groupItems.length) continue;
           let groupPure;
           try {
-            groupPure = createDownloads(groupItems, group === "misc" ? "mixed" : group, "full", selectedFields, selectedFormats);
+            groupPure = createDownloads(
+              groupItems,
+              group === "misc" ? "mixed" : group,
+              "full",
+              selectedFields,
+              selectedFormats,
+              // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
+              { columnLabels: auto && auto.columnLabels || plan.columnLabels || null }
+            );
           } catch (error) {
             warnings.push(`${dirName} \u5BFC\u51FA\u5931\u8D25\uFF1A${String(error?.message || error)}`);
             continue;
@@ -7568,6 +8826,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
         }
         const manifest = buildBackupManifest({
+          profile: profileStamp(),
           tasks,
           items,
           version: SCRIPT_VERSION,

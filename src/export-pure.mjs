@@ -287,13 +287,55 @@ export const REQUIRED_FIELD_IDS = new Set(
   FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id),
 );
 
+/** 列名长度上限（一个中文列名用不到 60 字，超了基本是粘贴出错） */
+export const COLUMN_LABEL_MAX = 60;
+
+/**
+ * 应用用户的自定义列名，并保证表头**不会出现同名列**。
+ *
+ * 为什么要在这里兜重名：改列名是用户手动做的，两个字段填同一个名字太常见了
+ * （比如都想叫"评分"）。重复表头进 Notion 会被自动改名成 "评分 (1)"，
+ * 用户以为是数据错乱；Excel 里两列同名也没法用。所以在本层就把冲突消掉，
+ * 让 CSV / Notion CSV / XLSX 三个产物拿到的是同一套已经唯一的表头。
+ *
+ * @param {Array<{key:string,label:string,id?:string}>} headers
+ * @param {Record<string,string>|null} columnLabels  fieldId → 新列名
+ * @returns {Array<{key:string,label:string,id:string|null}>}
+ */
+export function applyColumnLabels(headers, columnLabels) {
+  const map = columnLabels && typeof columnLabels === 'object' ? columnLabels : null;
+  const used = new Set();
+  const out = [];
+  for (const header of headers || []) {
+    let label = String(header.label == null ? '' : header.label);
+    const custom = map ? map[header.id] : undefined;
+    if (typeof custom === 'string' && custom.trim()) {
+      // 代理对安全截断：Array.from 按码点切，避免把 emoji 截成半个
+      label = Array.from(custom.trim()).slice(0, COLUMN_LABEL_MAX).join('');
+    }
+    let final = label;
+    if (used.has(final)) {
+      let n = 2;
+      while (used.has(`${label} (${n})`)) n += 1;
+      final = `${label} (${n})`;
+    }
+    used.add(final);
+    out.push({ key: header.key, label: final, id: header.id == null ? null : header.id });
+  }
+  return out;
+}
+
 export function getSpreadsheetHeaders(selectedFields, options) {
-  return effectiveSchema(options).filter(
-    (f) => !selectedFields || selectedFields.has(f.id),
-  ).map((f) => ({
-    key: f.spreadsheetKey,
-    label: f.label,
-  }));
+  return applyColumnLabels(
+    effectiveSchema(options).filter(
+      (f) => !selectedFields || selectedFields.has(f.id),
+    ).map((f) => ({
+      key: f.spreadsheetKey,
+      label: f.label,
+      id: f.id,
+    })),
+    options && options.columnLabels,
+  );
 }
 
 export function getNotionHeaders(selectedFields, options) {
@@ -303,10 +345,14 @@ export function getNotionHeaders(selectedFields, options) {
   const effectiveFields =
     selectedFields ? new Set(selectedFields) : new Set(schema.map((f) => f.id));
   REQUIRED_FIELD_IDS.forEach((id) => effectiveFields.add(id));
-  return schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
-    key: f.notionKey,
-    label: f.label,
-  }));
+  return applyColumnLabels(
+    schema.filter((f) => effectiveFields.has(f.id)).map((f) => ({
+      key: f.notionKey,
+      label: f.label,
+      id: f.id,
+    })),
+    options && options.columnLabels,
+  );
 }
 
 export function validateSelectedFields(selectedFields) {

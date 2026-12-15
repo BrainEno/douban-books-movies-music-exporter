@@ -251,6 +251,9 @@ export function buildBackupManifest(input = {}) {
     kind: 'douban-personal-export',
     manifestVersion: 1,
     scriptVersion: input.version || '',
+    // 用的是哪套导出方案（第 7 轮）。回溯时用：半年后看见一份只有 4 列的备份，
+    // 第一反应应该是"当时用了轻量方案"，而不是"脚本把我数据弄丢了"。
+    profile: input.profile || null,
     createdAt: new Date().toISOString(),
     startedAt: input.startedAt || null,
     durationMs: Number(input.durationMs) || 0,
@@ -389,6 +392,11 @@ export function buildBackupReadme(manifest) {
   lines.push(`生成时间：${manifest.createdAt}`);
   lines.push(`脚本版本：${manifest.scriptVersion || '(未知)'}`);
   lines.push(`时间范围：${manifest.timeRange}`);
+  // 方案名从清单里读，不在这里重新判断——README 与 MANIFEST 说法不一致最坑人
+  if (manifest.profile && manifest.profile.name) {
+    const tail = manifest.profile.builtin ? '（内置默认，未做定制）' : manifest.profile.customised === false ? '（未做定制）' : '';
+    lines.push(`导出方案：${manifest.profile.name}${tail}`);
+  }
   lines.push('');
   // 目录说明以**实际打包出来的路径**为准（类别目录名来自文件清单）。
   // 写死一份结构说明迟早和代码不一致——不一致的 README 比没有 README 更糟。
