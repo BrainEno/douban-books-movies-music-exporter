@@ -421,8 +421,8 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 | `npm run lint` | exit 0，5 项全过（`node --check` / `lint-src` 21 文件 / `check-test-await` 20 套件 630 处调用 / `check-bundle-esm` / `check-bundle-modules` 16 项接线 + 15 项产物符号） |
 | `node tools/mutation-check.mjs --fast` | 18 条不依赖构建产物的变异全部被预期断言抓住 |
 | `node tools/mutation-check.mjs`（全量） | **24 条变异：24 抓住 / 0 逃逸**（其中 6 条 `needsBuild`，跑真实 bundle：M9、M10、M19、M20、M21、M24） |
-| `git diff --shortstat a72936b HEAD` | **24 files changed, 4782 insertions(+), 51 deletions(-)**（第 6 轮四个提交合计） |
-| 手写行数分布（同一 diff 内 `script.js` 1087 行是构建产物，不计入） | `src/` 1361、`test_*.mjs` 1383、夹具 258、`tools/` 111、文档 561、其它 21 → **手写 ≈3695 行** |
+| `git diff --shortstat a72936b HEAD` | **24 files changed, 4836 insertions(+), 53 deletions(-)**（第 6 轮五个提交合计，`fa25df6` 之后重跑；GitHub 侧 `gh pr view 9` 报同一组数字） |
+| 手写行数分布（同一 diff 内 `script.js` 1087 行是构建产物，不计入） | `src/` 1361、`test_*.mjs` 1383、夹具 258、`tools/` 111、文档 615、其它 21 → **手写 ≈3749 行** |
 | `gh api repos/.../releases` | `{"draft":true,"tag_name":"v2.2.0","name":"v2.2.0 一键全量备份"}` |
 | `gh api repos/.../tags` | `0`（草稿发布不生成标签，公开前不污染标签列表） |
 | `gh release create v0.0.0-verify ... asset.txt` | 释放创建成功、**资产上传失败**：`Post https://uploads.github.com/... EOF` → 该自检草稿已删除 |
