@@ -633,3 +633,117 @@ Markdown、Word、Notion 等不同格式。做法是逐格式实测，而不是�
    这是**预期行为**（v1 存档没有新列，继续沿用会静默丢正文）；重新勾选一次即可。
 
 仍未覆盖：真机 Word 与 Google Docs 的排版差异、Google Drive/Notion API 直传（§9.4）。
+
+---
+
+## 10. 阶段 5：广播（动态）导出 + ZIP 边界 + Blob 生命周期（2026-12-13）
+
+本轮范围：PR #7 的三项收尾，以及"把广播导出真正做完"。
+下面每条结论都对应本轮实际跑过的命令；没跑过的写在 §10.6，不混进"已验证"。
+
+### 10.1 分层与新增模块
+
+| 模块 | 职责 | 为什么单独一层 |
+| --- | --- | --- |
+| `src/broadcast-parser.mjs` | DOM → 可序列化统一条目；页面类型判定（BLOCKED / STRUCTURE_MISMATCH / EMPTY / OK） | 有 DOM 参与的逻辑必须能脱离浏览器测；"改版了"不该靠人肉打开页面发现 |
+| `src/time-filter.mjs` | 时间范围筛选与早停证据判定（按北京时间日历日比较） | 时区/边界这类规则一旦散落到 UI 就会各处不一致 |
+| `src/broadcast-flow.mjs` | 范围参数 URL 往返、页内去重、断点合并、导出集合筛选、进度文案 | 纯计算，E2E 只能间接覆盖，单测才能逐个验证边界 |
+| `src/build-guard.mjs` | 判定 bundle 是否残留 ESM 语句 | 原先 `build.mjs` 与 CI 各有一份 `grep 'import \|from '`，且都误报 |
+
+装配层（`src/userscript-entry.js`）只做接线：广播的翻页沿用既有的"每页一次导航 +
+localStorage 断点存档"模型，复用 `loadState/saveState/visitedStarts/promptResumeOrRestart/
+promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并发或抓取系统**
+（广播列表自带正文，不需要逐条补抓详情页）。
+
+### 10.2 本轮发现并修掉的缺陷（R5-12 由 CI 抓出，其余由测试抓出）
+
+| 编号 | 缺陷 | 怎么被抓到 | 修法 |
+| --- | --- | --- | --- |
+| R5-1 | `dedupeBroadcastPage()` 把 id 字符串传给接收对象的 `broadcastStateKey()`，所有条目同一个键 → 整页塌成 1 条 | E2E.43 期望 9 条实际 1 条 | 传条目对象；`test_broadcast_flow` B.2 专门锁这个契约 |
+| R5-2 | `broadcastItemKey()` 同样的误传 | 新写的 B.2 断言（键与解析层一致） | 同上，两个入口一起收敛 |
+| R5-3 | `toPersistedState()` 是白名单式，`state.broadcast`（筛选范围 + 每页证据）被静默丢掉 → 续抓时范围丢失、早停永远攒不够证据 | E2E.43 读不到 `state.broadcast` | `state.mjs` 放行该字段并按档位裁剪页证据（minimal 仍留 ≥2 页） |
+| R5-4 | lite/minimal 档会剥离 `bodyMarkdown`，而广播正文**只存在于列表页**（无详情页可回补，原帖还可能被删）→ 降级一次就导出空白备份 | 补 `test_state` H.4/H.5/H.6 时暴露 | 广播正文改为截断保留（lite 4000 字 / minimal 300 字）并打 `bodyTruncated` 标记，绝不静默冒充全文 |
+| R5-5 | 早停说明被"范围内没有条目"覆盖，用户分不清"筛没了"还是"漏抓了" | E2E.50 断言状态文案 | 停止原因随 `options.reason` 传入导出层，完成态也追加"说明："一行 |
+| R5-6 | 交付完成态只写"导出完成"，看不出翻页是自然到底还是提前停止 | 同上 | `exportAll` 完成态在有 reason 时补 `说明：…` |
+| R5-7 | **测试基础设施**：12 个套件共 323 处顶层 `test()` 漏 `await`，汇总先打印"全绿"，进程随后因未处理拒绝 exit 1，`&&` 链把之后的套件整批跳过（`test_docx` 长期没进 CI） | `npm run test:unit` 的退出码与输出套件数对不上 | 全部补 `await`；新增 `tools/check-test-await.mjs` 并接进 `npm run lint` 与 CI |
+| R5-8 | `test_zip_builder` 里 `buildXlsx(rows, {sheetName})` 参数形状错误（真实签名是 `(rows, headers)`），因 R5-7 从未真正执行到 | R5-7 修好后立刻变红 | 改为传表头数组 |
+| R5-9 | `build.mjs` / CI 的 ESM 判定用子串匹配，`const from = ...` 就报警 → "永远在叫的警报等于没有警报" | 加广播模块后每次构建都报红 | 判定收敛到 `src/build-guard.mjs`（看语法位置），CI 改跑 `tools/check-bundle-esm.mjs` |
+| R5-10 | 混合导出时广播正文列与日记正文列同 id（`bodyMarkdown`），不去重会出现两个同名表头，Notion 自动改名成 "… (1)" | `test_broadcast_export` A.3 | `effectiveSchema()` 合并 + 按 id 去重 |
+| R5-11 | 上游遗留：`src/note-parser.mjs` 里 `media: 'note'` 写了两遍（esbuild 每次构建告警） | 构建输出 | 删掉重复键 |
+
+| R5-12 | **我自己改 CI 时写错了接线清单**：把 `zip-builder` / `docx-builder`（经 `export-builder` 间接进入）与 `build-guard`（构建期工具，不该进产物）列成"入口必须直接导入"，CI 11 秒报红 | CI 真跑了才暴露（本地当时只跑了 `npm run test:unit`，没模拟 CI 的 shell 步骤） | 新增 `tools/check-bundle-modules.mjs`：分两层检查"某文件必须直接导入哪些模块"+"每个模块的代表符号必须出现在产物里"，并接进 `npm run lint` 与 CI，替换掉原来那条 grep |
+
+另有 PR #7 收尾两项已在前两个提交里落地（ZIP 的 DOS 时间非法、Blob URL 生命周期与格式优先级），
+详见 `d762ac6` / `3012ca2` 与 §9。
+
+### 10.3 时间筛选语义（`src/time-filter.mjs`，25 条单测）
+
+- 比较基准是**北京时间的日历日**（`ms + 8h` 取 `YYYY-MM-DD`，固定偏移、无夏令时），
+  不是对 UTC 字符串切前 10 位。踩点用例：`2025-01-01T00:00`（北京）= `2024-12-31T16:00Z`，
+  切前缀会把它算成 2024 年 → 元旦凌晨的广播凭空掉出年份。
+- 区间两端**闭合**；单边范围（只给起始或只给结束）合法；起止相同=单日也可用。
+- 无效输入（`2023-02-31`、起始晚于结束）→ `ok:false` + 原因，且 `accepts()` **一律返回 true**：
+  坏掉的筛选器不许吃掉数据，装配层则在发起任何请求前就停下来问用户。
+- 无时间的广播默认排除，但计入 `counts.undated` 并在进度/交付提示里报数——
+  "看不见"必须说成"看不见"，不能说成"没有"。
+- 早停 `decideStopPaging()`：必须**连续 2 页**每条都有可解析时间且都严格早于起始日期，
+  且这 2 页里没有无时间条目、没有抓取失败条目、不是空页；否则给出
+  `newer-item-present` / `undated-item-present` / `failed-item-present` / `empty-page` /
+  `not-enough-pages` / `no-lower-bound` 之一。停止时把证据一起打出来。
+
+### 10.4 广播交付矩阵（`test_broadcast_export` 19 条 + E2E.42~54）
+
+| 格式 | 广播内容去向 | 断言位置 |
+| --- | --- | --- |
+| 表格 CSV | 广播内容 / 动态类型 / 转播来源 / 关联条目 / 可见性 各占独立列 | B.1、B.2、E2E.44 |
+| Notion CSV | 双语列名，`repost` 序列化成 `转播自 @某人 — 摘要 — 直链`（不是 JSON） | B.3、C.1、E2E.48 |
+| Excel XLSX | SheetJS 读回来仍能取到正文与转发列 | B.4、E2E.48 |
+| JSON 备份 | 完整结构：`repost`/`images`/`videos`/`embeddedLinks`/`subjectRef`/`stats`/`visibility` | B.5、E2E.48 |
+| Obsidian Markdown | 每条一个 `broadcasts/<日期>-<标题>-<sid>.md`，YAML + 分节，多篇打成一个 zip | B.6~B.8、E2E.48 |
+| Word DOCX | 广播时间线按 +08:00 自然月分组，不给每条插分页；mammoth 读得回正文 | B.9、B.10、E2E.48 |
+| 模式隔离 | 纯书影音导出不出现广播列；广播+日记+书影音混合导出字段不错位 | A.2、B.11、E2E.54 |
+
+### 10.5 变异检验（`node tools/mutation-check.mjs`，13 条，0 逃逸）
+
+| 变异 | 改回去的缺陷 | 抓住它的断言 |
+| --- | --- | --- |
+| M1 | 去重键误传 id 字符串 | `test_broadcast_flow` B.1/B.2 |
+| M2 | 筛选只在 UI 提示、没落到数据层 | B/E.1、E.2 |
+| M3 | 只看一页就宣布到达时间下界 | `test_time_filter` D.2 |
+| M4 | 用 UTC 前缀代替北京日历日 | C.3、C.4、C.9 |
+| M5 | 取消登录墙识别 | `test_broadcast_parser` A.4 |
+| M6 | 单元格塞整段 JSON | B.1、B.4、C.1 |
+| M7 | 字段表不去重 | A.3 |
+| M8 | Word 漏掉广播 | B.9 |
+| M11 | `isBroadcastItem` 失效 | A.1、B.1、B.3 |
+| M12 | lite 档剥掉广播正文 | `test_state` H.4/H.5/H.6 |
+| M13 | 流程元数据不落盘 | `test_state` H.1/H.3 |
+| M9 | 翻页不带时间范围 | `test_e2e` E2E.52 |
+| M10 | 交付前不套筛选（装配层） | `test_e2e` E2E.49 |
+
+工具会把源码改回缺陷版、跑对应套件、要求**预期的那条断言变红**，然后还原并重新构建；
+每条变异目标片段要求在文件里唯一出现，否则拒绝执行（防止误改）。
+
+### 10.6 本轮**没有**做到的验证（必须看这一节再用广播功能）
+
+1. **没有真实豆瓣页面验证**。开发环境访问 `www.douban.com` / `m.douban.com` /
+   `book.douban.com` 全部失败（代理不可达，`fetch_page` 连续 6 次失败后停止重试）。
+   因此：
+   - 桌面端 `/people/<user>/statuses` 的容器与条目选择器（`.stream-items`、
+     `div.new-status.status-wrapper[data-sid]`、`.hd .lnk-people`、`.bd`、`.actions .created_at[title]`、
+     `.subject-card`、`div.status-real-wrapper` 等）**来自多个开源实现的交叉印证**
+     （pieck42/DoubanStatusBackup、harryhare、dontry42 等广播备份脚本，以及 RSSHub issue #12555
+     记录的移动端字段），不是抓包快照。
+   - `tests/fixtures/e2e/broadcast-*.html` 是**手工构造**的夹具，文件头注释已写明这一点。
+   - 结论：解析层的字段语义、时间规则、去重/筛选/交付行为是被自动化证明的；
+     **真实 DOM 是否长这样没有被证明**。首轮真机使用请把"未识别到广播列表结构 / 条数不符"
+     当成需要回报的信号，而不是"账号没广播"。
+2. 没做真实浏览器（Tampermonkey/Violentmonkey + Chrome/Firefox）安装与运行验证；
+   E2E 跑在 jsdom 里，只证明产物在 DOM 环境中的行为。
+3. 没做 Word / Notion / Excel / Obsidian 的导入观感验收（自动化只证明字节合法、
+   独立解析器读得回）。
+4. 广播的"分享自小组/话题"这类活动类型的完整枚举没拿到（`BROADCAST_ACTIVITY` 表覆盖
+   已知的 说句话/发照片/推荐网页/转播/标记图书/电影/音乐/写日记/话题讨论 等，
+   未知值原样保留并在 `activityKind` 里给 `other`，不会崩）。
+5. 未实现"按广播详情 URL 二次抓取补全正文"（当前列表页正文即最终值）；
+   若真机发现列表页正文被截断，需要在 `src/broadcast-parser.mjs` 之外加一层详情补抓。

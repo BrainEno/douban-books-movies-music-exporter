@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<!--
+  正常但为空的广播列表页：容器 .stream-items 存在、条目数为 0。
+  夹具用途：区分"账号确实没有广播"（EMPTY，结构识别成功）与
+  "页面结构变了"（STRUCTURE_MISMATCH）—— 两者的用户提示完全不同（A.5）。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我的广播</title></head>
+<body>
+  <div id="content">
+    <h1>我的广播</h1>
+    <div class="stream-items"></div>
+    <p class="empty-hint">还没有人发过广播</p>
+  </div>
+</body>
+</html>

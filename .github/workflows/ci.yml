@@ -31,32 +31,17 @@ jobs:
       - name: 语法检查 (node --check) - 构建产物
         run: node --check script.js
 
+      # 第 5 轮修正：原来的 `grep -qE 'import |from '` 会命中普通代码
+      # （例如 `const from = params.get('t_from')` 里的 "from "），
+      # 于是合法产物也报红。判定收敛到 src/build-guard.mjs 一处，CI 与 build.mjs 共用同一规则。
       - name: 验证构建产物不包含 ESM import
-        run: |
-          if grep -qE 'import |from ' script.js; then
-            echo "错误：构建产物包含 ESM import 语句"
-            exit 1
-          fi
-          echo "验证通过：构建产物不包含 ESM import 语句"
+        run: node tools/check-bundle-esm.mjs
 
       - name: 构建产物一致性检查
         run: |
-          # 验证入口文件导入所有直接依赖的生产模块（入口自身不导入自身）
-          EXPECTED_IMPORTS="note-parser export-builder xlsx-builder"
-          for mod in $EXPECTED_IMPORTS; do
-            if ! grep -q "$mod" src/userscript-entry.js; then
-              echo "错误：src/userscript-entry.js 未导入生产模块 $mod"
-              exit 1
-            fi
-          done
-          echo "验证通过：src/userscript-entry.js 导入所有直接依赖的生产模块"
-
-          # 验证 export-builder 导入 export-pure（传递依赖链完整性）
-          if ! grep -q "export-pure" src/export-builder.mjs; then
-            echo "错误：src/export-builder.mjs 未导入生产模块 export-pure"
-            exit 1
-          fi
-          echo "验证通过：src/export-builder.mjs 导入 export-pure"
+          # 接线检查（旧版是 grep 模块名，把"经 export-builder 间接进入"当成缺陷，
+          # 又抓不到"符号被 tree-shake 掉"这种真问题）
+          node tools/check-bundle-modules.mjs
 
           # 验证构建入口存在且可被 esbuild 打包
           if [ ! -f src/userscript-entry.js ]; then
@@ -65,12 +50,16 @@ jobs:
           fi
           echo "验证通过：构建入口存在"
 
-          # 验证构建产物与源代码一致（构建产物不应含未打包的 ESM import）
+          # 验证构建产物没有未打包的 ESM 语句（行首语法位置判定，不用子串匹配）
           if grep -qE '^import |^export ' script.js; then
             echo "错误：构建产物包含未打包的 ESM import/export 语句"
             exit 1
           fi
           echo "验证通过：构建产物不包含未打包的 ESM 语句"
+
+          # test() 漏 await 会让"全绿"变成假象（本轮就是这么发现 12 个套件的异步断言
+          # 根本没进汇总，而且崩溃还会把 && 链后面的套件全跳过）
+          node tools/check-test-await.mjs
 
       # 阶段 1 修正：script.js 必须由提交里的 src/ 重新构建后保持一致，
       # 否则"改源码忘 build"会让发布出去的油猴脚本与仓库里的代码不是同一份东西。

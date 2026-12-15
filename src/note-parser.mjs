@@ -503,7 +503,6 @@ export function parseNoteItems(doc, mode) {
       link,
       subjectId: noteId,
       media: 'note',
-      media: 'note',
       mediaType: 'note',
       status: '日记',
       markedAt,

@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!--
+  非正常广播页：未登录/风控时豆瓣会跳到登录表单页（或安全验证页）。
+  夹具用途：证明解析器**不会**把它当成"这个用户没有广播"（A.4）。
+  结构特征：没有 .stream-items、没有任何 [data-sid]，正文出现"请登录"/"安全验证"字样。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>登录豆瓣</title></head>
+<body>
+  <div id="content">
+    <h1>登录豆瓣</h1>
+    <form action="https://www.douban.com/accounts/login" method="post">
+      <input type="text" name="form_email" placeholder="手机号 / 邮箱">
+      <input type="password" name="form_password" placeholder="密码">
+      <button type="submit">登录</button>
+    </form>
+    <p>登录后才可以查看该用户的广播，或请重新登录。</p>
+  </div>
+</body>
+</html>

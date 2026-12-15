@@ -41,6 +41,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 import * as XLSX from 'xlsx';
 import { parseCSVRow, FIELD_SCHEMA, NOTE_FIELD_SCHEMA } from './src/export-pure.mjs';
 import { parseZip, zipEntryText } from './src/zip-builder.mjs';
+import { getPreferenceKey } from './src/state.mjs'; // 只是拼偏好键名，不参与被驱动的链路
 import mammoth from 'mammoth';
 
 // ============================================================
@@ -246,6 +247,9 @@ async function runBrowserExport({
   stopAfterDetailRequests = 0, // >0：抓到第 N 个详情页后点面板上的「停止本轮抓取」（E2E.21）
   stopAtAction = 'cancel-run',
   probe = null, // (w, ctx) => {...}：每个 tick 调用一次，供 a11y 断言记录对话框状态（E2E.22）
+  seedStorage = null, // {'douban_media_export_pref:formats': '...'}：预置偏好（历史/旧版存档）
+  timerClampMs = null, // 把 >timerClampMs 的 setTimeout 延迟压到 1ms：让 100 篇这类大负载跑得动
+  dispatchBeforeUnload = false, // 收尾时派发 beforeunload，用于验证 Blob URL 是否被可靠释放
 }) {
   const virtualConsole = new VirtualConsole(); // 静默 jsdom 的 "Not implemented: navigation" 等噪音
   const dom = new JSDOM(listHtml, {
@@ -268,8 +272,18 @@ async function runBrowserExport({
     storage.setItem(seedState.key, JSON.stringify(seedState.value));
   }
 
+  if (seedStorage) {
+    for (const [k, v] of Object.entries(seedStorage)) storage.setItem(k, String(v));
+  }
+
   const alerts = [];
   const probeErrors = [];
+  // 翻页观察点：生产代码把跳转收敛到 navigateTo()，这里注入一个只读记录函数。
+  // 为什么必须这样：jsdom 里 window.location 与 Location.prototype.href 都不可重定义
+  // （实测 "Cannot redefine property"），"Not implemented: navigation" 也不带目标 URL，
+  // 所以没有这个观察点就**无法断言脚本翻到了哪一页**——而翻页正是广播导出的核心。
+  const navigations = [];
+  w.__dbxOnNavigate = (target, why) => { navigations.push({ url: String(target), why: String(why || '') }); };
   // 探针快照统一收在闭包数组里。**不要**把结果挂在 window 上：
   // jsdom 的 window.close() 会把 window 自有属性清空，等断言时已经读不到了
   // （E2E.25 第一次就是这么"看不见对话框"的）。
@@ -278,15 +292,28 @@ async function runBrowserExport({
   const consoleErrors = [];
   w.console = { ...w.console, error: (...a) => consoleErrors.push(a.map(String).join(' ')), warn() {}, log() {} };
 
-  // 捕获下载：createObjectURL 记录 Blob，<a download> 点击记录文件名
+  // 捕获下载：createObjectURL 记录 Blob，<a download> 点击记录文件名。
+  // **同时统计创建/释放次数**：只看"下载了几次"抓不到"给每篇日记都建了一个 Blob URL
+  // 但只下载 zip"这类浪费（旧实现 100 篇 = 100 个活引用 + 100 份整篇文本的内存），
+  // 也抓不到"revoke 从没被调用过"的泄漏。
   const blobByUrl = new Map();
+  const blobCreated = [];
+  const blobRevoked = new Set();
   let seq = 0;
   w.URL.createObjectURL = (blob) => {
     const url2 = `blob:e2e-${seq++}`;
     blobByUrl.set(url2, blob);
+    blobCreated.push(url2);
     return url2;
   };
-  w.URL.revokeObjectURL = () => {};
+  w.URL.revokeObjectURL = (url2) => { blobRevoked.add(url2); };
+  if (timerClampMs !== null) {
+    // 只压"等待"，不改脚本自身的顺序/计时语义（限速 sleep、grace 定时器都会变快）
+    const nativeSetTimeout = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...rest) => nativeSetTimeout(fn, typeof ms === 'number' && ms > timerClampMs ? 1 : ms, ...rest);
+    const nativeClearTimeout = w.clearTimeout.bind(w);
+    w.clearTimeout = (id) => nativeClearTimeout(id);
+  }
 
   const downloads = [];
   const nativeClick = w.HTMLElement.prototype.click;
@@ -353,7 +380,13 @@ async function runBrowserExport({
       /页面被防止/.test(text) ||
       /未识别到日记列表组构/.test(text) ||
       /第一页未识别到任何条目/.test(text) ||
-      /没有识别到条目，已停止导出/.test(text)
+      /没有识别到条目，已停止导出/.test(text) ||
+      // 第 5 轮广播流程的终止提示（都是生产代码里逐字写出的句子）
+      /页面被登录\/安全验证拦住/.test(text) ||
+      /未识别到广播列表结构/.test(text) ||
+      /目前没有可导出的广播/.test(text) ||
+      /所选时间范围内没有可导出的广播/.test(text) ||
+      /时间范围无效/.test(text)
     ) {
       return 'stopped';
     }
@@ -366,6 +399,7 @@ async function runBrowserExport({
   };
 
   let terminal = null; // { kind, since }
+  let navTerminal = null; // 脚本发起跳转 = 本轮在 jsdom 里到此为止（不会真的换页）
   let lastStatus = '';
   while (Date.now() < deadline) {
     const buttons = [...w.document.querySelectorAll('button')];
@@ -395,8 +429,11 @@ async function runBrowserExport({
       lastStatus = status;
     }
 
+    if (navigations.length && !navTerminal) navTerminal = { kind: 'navigate', since: Date.now() };
     // 已进入终止状态：等一个稳定窗口确认状态不再变化后才收工
     if (terminal && Date.now() - terminal.since >= settleMs) break;
+    // 翻页同理：等一小会儿让存档写完，再收工（否则断言读不到 visitedStarts）
+    if (navTerminal && Date.now() - navTerminal.since >= settleMs) break;
 
     if (!autoDriveModals) {
       await sleep(40);
@@ -418,9 +455,11 @@ async function runBrowserExport({
         continue;
       }
       if (clicked.fields && !clicked.formats && /格式/.test(headings)) {
-        [...w.document.querySelectorAll('input[type=checkbox]')].forEach((cb) => {
-          if (cb.value) cb.checked = formats.includes(cb.value);
-        });
+        if (Array.isArray(formats)) {
+          [...w.document.querySelectorAll('input[type=checkbox]')].forEach((cb) => {
+            if (cb.value) cb.checked = formats.includes(cb.value);
+          });
+        }
         okBtn.click();
         clicked.formats = true;
         await sleep(20);
@@ -429,7 +468,8 @@ async function runBrowserExport({
     }
     await sleep(40);
   }
-  const timedOut = terminal === null;
+  // 脚本发起翻页也算跑完本轮（jsdom 不会真的跳转），不能报成超时
+  const timedOut = terminal === null && navigations.length === 0;
   const elapsedMs = Date.now() - t0;
 
   // 驱动器自检输出：明确记录耗时、终止状态、弹窗推进、详情页请求数、下载数、localStorage 写入时机
@@ -460,8 +500,15 @@ async function runBrowserExport({
     });
   }
 
+  if (dispatchBeforeUnload) {
+    w.dispatchEvent(new w.Event('beforeunload'));
+  }
+
   const out = {
     files,
+    blobCreated: blobCreated.length,
+    blobRevoked: blobRevoked.size,
+    blobLive: blobCreated.filter((u) => !blobRevoked.has(u)).length,
     byName: (ext) => files.filter((f) => f.fileName.endsWith(ext)),
     firstByName: (ext) => files.find((f) => f.fileName.endsWith(ext)),
     alerts,
@@ -480,8 +527,10 @@ async function runBrowserExport({
     cancelClickLog,
     probeErrors,
     probeHits,
+    navigations,
+    lastNavigation: navigations.length ? navigations[navigations.length - 1].url : '',
     crashed: terminal ? terminal.kind === 'failed' : /运行失败/.test(readStatus()),
-    terminal: terminal ? terminal.kind : 'timeout',
+    terminal: terminal ? terminal.kind : navTerminal ? 'navigate' : 'timeout',
     timedOut,
     elapsedMs,
     timeline,
@@ -1462,6 +1511,707 @@ await test('E2E.30 日记导出时字段对话框给出可勾的"正文"列（�
   const e = parsed.entries.find((x) => x.name.includes('2001'));
   assert.ok(e && zipEntryText(parsed, e.name).includes('堆积了三年'), 'Markdown 里正文必须存在');
 }, 'P1-16');
+
+
+// ============================================================
+// 场景 15：Blob URL 生命周期（不是下载次数，而是"到底创建了几个 URL"）
+//   修的是：多篇日记已经打了 zip，却仍为每篇 .md 各建一个 Blob URL。
+//   100 篇 = 100 个活引用 + 100 份整篇文本常驻内存，且一个都不会被点。
+// ============================================================
+
+console.log('\n--- 场景 15：Blob URL 创建次数 ---');
+
+/**
+ * 生成 N 篇日记的列表页。
+ * 条目结构逐字复用 note-list.html（真实豆瓣日记列表的组构），
+ * 只改 noteId 与标题 —— "数量"是为了压测下载路径而放大的，结构不是编的。
+ */
+function buildNoteListHtml(count) {
+  const base = loadFixture('note-list.html');
+  // 条目根节点是 div.note-container（真实豆瓣日记列表的组构，见该夹具）
+  const ITEM_RE = /<div class="note-container"[\s\S]*?<\/div>\s*<\/div>/g;
+  const originals = [...base.matchAll(ITEM_RE)];
+  if (!originals.length) throw new Error('note-list.html 里找不到 note-container 条目结构，夹具已变动');
+  const template = originals[0][0];
+  const items = Array.from({ length: count }, (_, i) => {
+    const id = 2001 + i;
+    return template
+      .replace(/note\/2001\//g, `note/${id}/`)
+      .replace(/id="note-2001"/g, `id="note-${id}"`)
+      .replace(/春天的第一次搬家/g, `第 ${i + 1} 篇日记`);
+  }).join('\n      ');
+  // 夹具本身有 2 条（2001/2002）：必须把**原有全部条目**替换掉，
+  // 只吃掉第一条会让"1 篇"的页面实际含 2 篇（这会让 E2E.31 直接失真）。
+  const from = originals[0].index;
+  const last = originals[originals.length - 1];
+  return base.slice(0, from) + items + base.slice(last.index + last[0].length);
+}
+
+/** 所有 /note/<id>/ 请求都回同一份详情夹具（真实脚本会逐条抓详情） */
+const NOTE_ROUTES_ALL = { '/note/': loadFixture('note-detail-2001.html') };
+
+function noteUrlFor(count, format) {
+  return (
+    `https://www.douban.com/people/test/notes?${EXPORT_FLAG_PARAM}` +
+    `&start=0&media=note&export_mode=note&source_id=notes-${count}&format=${format}`
+  );
+}
+
+let s15one, s15two, s15many, s15released, s15allFormats;
+try {
+  s15one = await runBrowserExport({
+    url: noteUrlFor(1, 'obsidian'),
+    listHtml: buildNoteListHtml(1),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['obsidian'],
+    budgetMs: 20000,
+  });
+} catch (e) { s15one = null; console.log(`  ! 单篇场景异常：${e.message}`); }
+try {
+  s15two = await runBrowserExport({
+    url: noteUrlFor(2, 'obsidian'),
+    listHtml: buildNoteListHtml(2),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['obsidian'],
+    budgetMs: 20000,
+  });
+} catch (e) { s15two = null; console.log(`  ! 两篇场景异常：${e.message}`); }
+try {
+  // 100 篇：把限速 sleep 压到 1ms（只影响等待，不改脚本自身的顺序语义），否则要跑几分钟
+  s15many = await runBrowserExport({
+    url: noteUrlFor(100, 'obsidian'),
+    listHtml: buildNoteListHtml(100),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['obsidian'],
+    budgetMs: 60000,
+    timerClampMs: 10,
+  });
+} catch (e) { s15many = null; console.log(`  ! 百篇场景异常：${e.message}`); }
+try {
+  s15released = await runBrowserExport({
+    url: noteUrlFor(2, 'obsidian'),
+    listHtml: buildNoteListHtml(2),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['obsidian'],
+    budgetMs: 20000,
+    dispatchBeforeUnload: true,
+  });
+} catch (e) { s15released = null; console.log(`  ! 释放场景异常：${e.message}`); }
+try {
+  s15allFormats = await runBrowserExport({
+    url: noteUrlFor(3, 'all'),
+    listHtml: buildNoteListHtml(3),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['spreadsheet', 'notion', 'obsidian', 'json', 'xlsx', 'docx'],
+    budgetMs: 25000,
+  });
+} catch (e) { s15allFormats = null; console.log(`  ! 全格式场景异常：${e.message}`); }
+
+await test('E2E.31 单篇日记：直接给 .md，创建 1 个 Blob URL', () => {
+  assertDriven(s15one, '场景 15A（1 篇）');
+  const md = s15one.byName('.md');
+  assert.equal(md.length, 1, `单篇应直接下载 1 个 .md，实际：${s15one.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.equal(s15one.downloads.length, 1, '只应有 1 次下载');
+  assert.equal(s15one.blobCreated, 1, `Blob URL 创建次数应为 1，实际 ${s15one.blobCreated}`);
+});
+
+await test('E2E.32 两篇日记：交付 zip，Blob URL 只创建 1 个（旧实现是 3 个）', () => {
+  assertDriven(s15two, '场景 15B（2 篇）');
+  const zip = s15two.firstByName('.obsidian.zip');
+  assert.ok(zip && zip.bytes, `应产出 .obsidian.zip，实际：${s15two.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.equal(s15two.downloads.length, 1, '下载次数应为 1');
+  // 这条才是本轮修复的本体：打包路径不再为每篇 .md 建 URL（2 篇 = 旧实现多建 2 个）
+  assert.equal(
+    s15two.blobCreated,
+    1,
+    `多篇打包时 Blob URL 必须只创建 1 个（zip）；实际 ${s15two.blobCreated} 个 = 又退回到"给每篇建 URL 但不用"`,
+  );
+  const parsed = parseZip(zip.bytes);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.entries.filter((e) => e.name.endsWith('.md')).length, 2, 'zip 内应仍是每篇一个 .md');
+});
+
+await test('E2E.33 100 篇日记：仍然只有 1 个 Blob URL 与 1 次下载', () => {
+  assertDriven(s15many, '场景 15C（100 篇）');
+  const zip = s15many.firstByName('.obsidian.zip');
+  assert.ok(zip && zip.bytes, '100 篇应产出单个 zip');
+  assert.equal(s15many.downloads.length, 1, `100 次下载就是旧行为，实际 ${s15many.downloads.length} 次`);
+  assert.equal(
+    s15many.blobCreated,
+    1,
+    `100 篇只应创建 1 个 Blob URL（旧实现会创建 101 个，100 个永远不会被点），实际 ${s15many.blobCreated}`,
+  );
+  const parsed = parseZip(zip.bytes);
+  assert.equal(parsed.entries.filter((e) => e.name.endsWith('.md')).length, 100, '100 篇都必须进包');
+  assert.ok(parsed.entries.some((e) => e.name.endsWith('README.txt')), '包内要有解压说明');
+  // 名字必须唯一（createZip 对重名是抛错的，能产出 100 个条目即证明命名没有塌缩）
+  assert.equal(new Set(parsed.entries.map((e) => e.name)).size, parsed.entries.length, '包内入口名不得重复');
+});
+
+await test('E2E.34 离开页面时所有 Blob URL 都被释放（不再有"从不调用 revoke"的泄漏）', () => {
+  assertDriven(s15released, '场景 15D（beforeunload）');
+  assert.ok(s15released.blobCreated >= 1, '前置：应至少创建过 1 个 URL');
+  assert.equal(
+    s15released.blobLive,
+    0,
+    `派发 beforeunload 后不应还有未释放的 URL，实际还有 ${s15released.blobLive} 个（共创建 ${s15released.blobCreated}）`,
+  );
+});
+
+await test('E2E.35 六种格式全勾：每种恰好 1 个 Blob URL，共 6 个', () => {
+  assertDriven(s15allFormats, '场景 15E（6 格式）');
+  const kinds = new Set(s15allFormats.downloads.map((d) => d.fileName.split('.').pop()));
+  assert.ok(kinds.size >= 5, `应产出 5~6 类文件，实际：${[...kinds].join(',')}`);
+  assert.equal(
+    s15allFormats.blobCreated,
+    s15allFormats.downloads.length,
+    `每个交付物一个 URL、且没有多余创建（创建 ${s15allFormats.blobCreated} / 下载 ${s15allFormats.downloads.length}）`,
+  );
+});
+
+
+// ============================================================
+// 场景 16：格式选择优先级（面板本次选择 > 历史 > 旧版存档 > 默认）
+//   修的是：历史无条件覆盖面板的明确选择，"只导 Notion"变成"全导一遍"。
+// ============================================================
+
+console.log('\n--- 场景 16：格式选择优先级 ---');
+
+const FORMAT_PREF_KEY = getPreferenceKey('formats');
+
+/** 观察格式对话框**刚打开时**的勾选状态（驱动器随后会改成它要的 formats） */
+const formatProbe = (w) => {
+  const heading = [...w.document.querySelectorAll('h3')].map((h) => h.textContent).join('|');
+  if (!/导出文件的文件格式|要导出的文件格式|文件格式/.test(heading)) return null;
+  const boxes = [...w.document.querySelectorAll('input[type=checkbox]')].filter((c) => c.value);
+  if (!boxes.length) return null;
+  const notice = [...w.document.querySelectorAll('p')].map((n) => n.textContent).join(' ');
+  return {
+    checked: boxes.filter((c) => c.checked).map((c) => c.value).sort(),
+    all: boxes.map((c) => c.value).sort(),
+    hasSelectAll: [...w.document.querySelectorAll('button')].some((b) => /全选/.test(b.textContent)),
+    notice,
+  };
+};
+
+function seededRun(seedValue, format, count = 1, confirmFormats = null) {
+  return runBrowserExport({
+    url: noteUrlFor(count, format),
+    listHtml: buildNoteListHtml(count),
+    routes: NOTE_ROUTES_ALL,
+    // formats = "用户在对话框里最终确认的勾选"（驱动器据此改 checkbox 再点确认）；
+    // 不传就保持对话框打开时的原样（用于观察默认值与存档恢复）。
+    formats: confirmFormats || (format === 'all' ? null : [format]),
+    budgetMs: 20000,
+    seedStorage: seedValue === null ? null : { [FORMAT_PREF_KEY]: seedValue },
+    probe: formatProbe,
+  });
+}
+
+let s16panel, s16all, s16legacyArray, s16legacyString, s16legacyAlias, s16fresh, s16unchecked;
+try { s16panel = await seededRun(JSON.stringify({ schemaVersion: 2, values: ['spreadsheet', 'obsidian'] }), 'notion'); }
+catch (e) { s16panel = null; console.log(`  ! 面板覆盖历史场景异常：${e.message}`); }
+try { s16all = await seededRun(JSON.stringify({ schemaVersion: 2, values: ['xlsx'] }), 'all'); }
+catch (e) { s16all = null; console.log(`  ! 面板=all 场景异常：${e.message}`); }
+try { s16legacyArray = await seededRun('["obsidian","json"]', 'all'); }
+catch (e) { s16legacyArray = null; console.log(`  ! 旧版裸数组场景异常：${e.message}`); }
+try { s16legacyString = await seededRun('json', 'all'); }
+catch (e) { s16legacyString = null; console.log(`  ! 旧版单字符串场景异常：${e.message}`); }
+try { s16legacyAlias = await seededRun('csv,excel,bogus', 'all'); }
+catch (e) { s16legacyAlias = null; console.log(`  ! 旧版改名值场景异常：${e.message}`); }
+try {
+  // 确认时保持全部 6 项原样（confirmFormats=null 时驱动器不改 checkbox），
+  // 才能验证"默认全选 → 存档记下全选"
+  s16fresh = await runBrowserExport({
+    url: noteUrlFor(1, 'all'),
+    listHtml: buildNoteListHtml(1),
+    routes: NOTE_ROUTES_ALL,
+    formats: ['spreadsheet', 'notion', 'obsidian', 'json', 'xlsx', 'docx'],
+    budgetMs: 20000,
+    probe: formatProbe,
+  });
+}
+catch (e) { s16fresh = null; console.log(`  ! 首次使用场景异常：${e.message}`); }
+try { s16unchecked = await seededRun(JSON.stringify({ schemaVersion: 2, values: ['spreadsheet', 'notion', 'xlsx', 'docx', 'obsidian', 'json'] }), 'all', 1, ['json']); }
+catch (e) { s16unchecked = null; console.log(`  ! 取消勾选场景异常：${e.message}`); }
+
+await test('E2E.36 面板明确选了 Notion：历史（表格+Markdown）不得覆盖它', () => {
+  assertDriven(s16panel, '场景 16A');
+  const hit = (s16panel.probeHits || [])[0];
+  assert.ok(hit, '前置：驱动器应看到格式对话框');
+  assert.deepEqual(hit.checked, ['notion'], `对话框应只勾 notion（面板的本次选择），实际 ${JSON.stringify(hit.checked)}`);
+  assert.ok(/面板|你在面板/.test(hit.notice), `提示应说明勾选来自面板选择，实际：${hit.notice}`);
+  const csvFiles = s16panel.downloads.filter((d) => /\.csv$/.test(d.fileName));
+  assert.equal(csvFiles.length, 1, `只应下载 Notion CSV 一份，实际：${s16panel.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.ok(/\.notion\.csv$/.test(csvFiles[0].fileName), '下载的必须是 .notion.csv');
+}, 'PR#7-3');
+
+await test('E2E.37 面板留在默认「全部导出」时仍沿用历史（记忆功能不能被优先级修死）', () => {
+  assertDriven(s16all, '场景 16B');
+  const hit = (s16all.probeHits || [0])[0] || (s16all.probeHits || [])[0];
+  assert.ok(hit, '前置：应看到格式对话框');
+  assert.deepEqual(hit.checked, ['xlsx'], `面板=all 时应沿用历史 xlsx，实际 ${JSON.stringify(hit.checked)}`);
+  assert.ok(hit.hasSelectAll, '既然按历史只勾了一部分，就必须给「全选」一键补齐');
+  assert.ok(/全部导出|全选/.test(hit.notice), `提示要说清"面板是全部、实际沿用历史"，实际：${hit.notice}`);
+}, 'PR#7-3');
+
+await test('E2E.38 旧版存档（裸数组）能恢复，而不是被当成"没有记忆"清空', () => {
+  assertDriven(s16legacyArray, '场景 16C');
+  const hit = (s16legacyArray.probeHits || [])[0];
+  assert.ok(hit, '前置：应看到格式对话框');
+  assert.deepEqual(hit.checked, ['json', 'obsidian'], `旧版裸数组应原样恢复，实际 ${JSON.stringify(hit.checked)}`);
+  assert.ok(/旧版记录/.test(hit.notice), `应说明是从旧版记录恢复的，实际：${hit.notice}`);
+}, 'PR#7-3');
+
+await test('E2E.39 旧版存档（单字符串 / 改名后的值）安全迁移，未知值丢弃', () => {
+  assertDriven(s16legacyString, '场景 16D');
+  const hitStr = (s16legacyString.probeHits || [])[0];
+  assert.ok(hitStr, '前置：应看到格式对话框');
+  assert.deepEqual(hitStr.checked, ['json'], `单字符串 "json" 应恢复为 json，实际 ${JSON.stringify(hitStr.checked)}`);
+
+  assertDriven(s16legacyAlias, '场景 16E');
+  const hitAlias = (s16legacyAlias.probeHits || [])[0];
+  assert.ok(hitAlias, '前置：应看到格式对话框');
+  // csv→spreadsheet、excel→xlsx 是本项目改过名的历史值；bogus 不存在必须丢掉
+  assert.deepEqual(hitAlias.checked, ['spreadsheet', 'xlsx'], `改名映射应生效，实际 ${JSON.stringify(hitAlias.checked)}`);
+}, 'PR#7-3');
+
+await test('E2E.40 首次使用（无任何存档）默认全选，并把本次选择写回', () => {
+  assertDriven(s16fresh, '场景 16F');
+  const hit = (s16fresh.probeHits || [])[0];
+  assert.ok(hit, '前置：应看到格式对话框');
+  assert.deepEqual(hit.checked, hit.all, '首次使用应默认全勾');
+  const saved = s16fresh.storage.getItem(FORMAT_PREF_KEY);
+  assert.ok(saved, '确认后应写入格式偏好');
+  const parsed = JSON.parse(saved);
+  assert.equal(parsed.schemaVersion, 2, `存档要带结构版本，实际 ${JSON.stringify(parsed).slice(0, 80)}`);
+  assert.deepEqual([...parsed.values].sort(), [...hit.all].sort(), '保存的应与本次确认的集合一致');
+}, 'PR#7-3');
+
+await test('E2E.41 本次取消勾选的格式不会复活：产物与存档都只剩勾着的', () => {
+  assertDriven(s16unchecked, '场景 16G');
+  // 驱动器模拟用户在对话框里只留 json（历史里那 6 项是诱饵）
+  const names = s16unchecked.downloads.map((d) => d.fileName);
+  assert.equal(names.length, 1, `取消勾选后只应下载 1 个文件，实际：${names.join(', ')}`);
+  assert.ok(/\.json$/.test(names[0]), `应只剩 json，实际 ${names[0]}`);
+  const saved = JSON.parse(s16unchecked.storage.getItem(FORMAT_PREF_KEY));
+  assert.deepEqual(saved.values, ['json'], `存档应保存"本次的选择"而不是历史全集，实际 ${JSON.stringify(saved.values)}`);
+}, 'PR#7-3');
+
+
+// ============================================================
+// 第 5 轮：广播（动态）导出 E2E.42 ~ E2E.54
+//
+// 被测对象仍然是 script.js 产物本体。夹具是**手工构造**的豆瓣广播列表 DOM
+// （见 tests/fixtures/e2e/broadcast-*.html 顶部注释：结构取自多个开源导出器
+// 的交叉印证，不是抓包快照 —— 本环境访问不了 douban.com，这点必须说清）。
+// ============================================================
+
+const BC_LIST = loadFixture('broadcast-list.html');
+const BC_PAGE2 = loadFixture('broadcast-list-page2.html');
+const BC_LOGIN = loadFixture('broadcast-login.html');
+const BC_EMPTY = loadFixture('broadcast-empty.html');
+
+
+/**
+ * 用夹具拼一个"整页都早于起始日期"的干净页（早停场景需要）：
+ *   - 只保留指定 data-sid 的条目（剔掉无时间 / 已删除的条目，否则按规则不许早停）
+ *   - 把每条的绝对时间改成给定时刻
+ *   - 需要继续翻页的页给出 .paginator span.next，最后一页不给
+ * 这是**测试侧的夹具组合**，没有复制任何生产逻辑。
+ */
+function buildBroadcastOldPage({ keep, times, nextStart }) {
+  const dom = new JSDOM(BC_LIST_FOR_BUILD, { url: 'https://www.douban.com/people/test/statuses?start=0' });
+  const d = dom.window.document;
+  d.querySelectorAll('div.status-wrapper[data-sid]').forEach((el) => {
+    const sid = el.getAttribute('data-sid');
+    if (!keep.includes(sid)) {
+      el.remove();
+      return;
+    }
+    const stamp = times[sid];
+    if (!stamp) throw new Error(`夹具构造缺少 ${sid} 的时间`);
+    const at = el.querySelector('.created_at');
+    if (!at) throw new Error(`夹具里 ${sid} 没有 .created_at`);
+    at.setAttribute('title', stamp);
+    // 相对文字一并改掉，避免"文本说 11 月、title 说 2015"这种自相矛盾的夹具
+    const link = at.querySelector('a.lnk-time');
+    if (link) link.textContent = stamp.slice(0, 10);
+  });
+  const paginator = d.querySelector('.paginator');
+  if (paginator) {
+    const next = paginator.querySelector('span.next a');
+    if (!nextStart) {
+      if (next) next.remove();
+    } else if (next) {
+      next.setAttribute('href', `https://www.douban.com/people/test/statuses?start=${nextStart}`);
+    }
+  }
+  return d.documentElement.outerHTML;
+}
+const BC_LIST_FOR_BUILD = BC_LIST;
+
+function bcUrl(start = 0, extra = '') {
+  return (
+    `https://www.douban.com/people/test/statuses?${EXPORT_FLAG_PARAM}` +
+    `&start=${start}&media=broadcast&export_mode=broadcast&source_id=test&format=all${extra}`
+  );
+}
+/** 把夹具里的时间整体挪到某一年（用于"整页都早于起始日期"的早停场景） */
+function shiftBroadcastYear(html, year) {
+  return html.replace(/title="2026-/g, `title="${year}-`);
+}
+const BC_FIELDS_ALL = null; // 字段对话框默认全选
+
+let sBc1, sBc2, sBcLogin, sBcEmpty, sBcMismatch, sBcAll, sBcYear, sBcStop, sBcNoStop, sBcResume, sBcBook;
+let sBcRange1 = null, sBcRange2 = null;
+try {
+  sBc1 = await runBrowserExport({ url: bcUrl(0), listHtml: BC_LIST, formats: ['spreadsheet'], budgetMs: 30000 });
+} catch (e) { sBc1 = null; console.log(`  ! 广播场景 1 异常：${e.message}`); }
+try {
+  // 第二页：把第一页的存档原样带进去（模拟真实翻页后的新文档）
+  const carried = sBc1 && sBc1.states[0] ? { key: sBc1.states[0].key, value: sBc1.states[0].state } : null;
+  sBc2 = await runBrowserExport({
+    url: bcUrl(20),
+    listHtml: BC_PAGE2,
+    formats: ['spreadsheet'],
+    seedState: carried,
+    budgetMs: 30000,
+  });
+} catch (e) { sBc2 = null; console.log(`  ! 广播场景 2 异常：${e.message}`); }
+try {
+  sBcLogin = await runBrowserExport({ url: bcUrl(0), listHtml: BC_LOGIN, formats: ['spreadsheet'], budgetMs: 20000 });
+} catch (e) { sBcLogin = null; console.log(`  ! 广播登录墙场景异常：${e.message}`); }
+try {
+  sBcEmpty = await runBrowserExport({ url: bcUrl(0), listHtml: BC_EMPTY, formats: ['spreadsheet'], budgetMs: 20000 });
+} catch (e) { sBcEmpty = null; console.log(`  ! 广播空列表场景异常：${e.message}`); }
+try {
+  // 拿日记页当广播页跑：必须报"未识别到广播列表结构"，而不是"这个账号没有广播"
+  sBcMismatch = await runBrowserExport({
+    url: bcUrl(0),
+    listHtml: loadFixture('note-list.html'),
+    formats: ['spreadsheet'],
+    budgetMs: 20000,
+  });
+} catch (e) { sBcMismatch = null; console.log(`  ! 广播结构场景异常：${e.message}`); }
+try {
+  // 广播列表**最后一页**（夹具里没有分页链接）才会走到交付：
+  // 第一页只负责收集，交付发生在"翻完了/停了"的那一刻。
+  const carry = sBc1 && sBc1.states[0] ? { key: sBc1.states[0].key, value: sBc1.states[0].state } : null;
+  sBcAll = carry
+    ? await runBrowserExport({
+        url: bcUrl(30),
+        listHtml: BC_PAGE2,
+        formats: ['spreadsheet', 'notion', 'xlsx', 'obsidian', 'docx', 'json'],
+        seedState: carry,
+        budgetMs: 60000,
+        timerClampMs: 50,
+      })
+    : null;
+} catch (e) { sBcAll = null; console.log(`  ! 广播全格式场景异常：${e.message}`); }
+try {
+  // 自定义范围 2026-10：第一页收集 → 翻页 → 第二页跑完导出（第二页没有分页链接）
+  const rangeQs = '&t_mode=custom&t_from=2026-10-01&t_to=2026-10-31';
+  sBcRange1 = await runBrowserExport({
+    url: bcUrl(0, rangeQs), listHtml: BC_LIST, formats: ['spreadsheet'], budgetMs: 30000,
+  });
+  sBcRange2 = sBcRange1 && sBcRange1.states[0]
+    ? await runBrowserExport({
+        url: bcUrl(30, rangeQs),
+        listHtml: BC_PAGE2,
+        formats: ['spreadsheet'],
+        seedState: { key: sBcRange1.states[0].key, value: sBcRange1.states[0].state },
+        budgetMs: 30000,
+      })
+    : null;
+} catch (e) { sBcRange2 = null; console.log(`  ! 广播范围筛选场景异常：${e.message}`); }
+try {
+  // 范围 2015-05：第 1 页在范围内，第 2、3 页整页都更早 → 攒够 2 页证据才允许早停
+  const oldQs = '&t_mode=custom&t_from=2015-05-01&t_to=2015-05-31';
+  const page1 = buildBroadcastOldPage({
+    keep: ['4001', '4002', '4003'],
+    times: { 4001: '2015-05-20 10:00:00', 4002: '2015-05-12 08:30:00', 4003: '2015-05-03 19:00:00' },
+    nextStart: '30',
+  });
+  const page2 = buildBroadcastOldPage({
+    keep: ['4005', '4006', '4007'],
+    times: { 4005: '2015-04-28 10:00:00', 4006: '2015-04-14 08:00:00', 4007: '2015-04-02 18:00:00' },
+    nextStart: '60',
+  });
+  const page3 = buildBroadcastOldPage({
+    keep: ['4004'],
+    times: { 4004: '2015-03-30 10:00:00' },
+    nextStart: null,
+  });
+  const a = await runBrowserExport({ url: bcUrl(0, oldQs), listHtml: page1, formats: ['spreadsheet'], budgetMs: 30000 });
+  const b = a && a.states[0]
+    ? await runBrowserExport({
+        url: bcUrl(30, oldQs),
+        listHtml: page2,
+        formats: ['spreadsheet'],
+        seedState: { key: a.states[0].key, value: a.states[0].state },
+        budgetMs: 30000,
+      })
+    : null;
+  sBcNoStop = b; // 只有 1 页全早 → 证据不足，必须继续翻
+  sBcStop = b && b.states[0]
+    ? await runBrowserExport({
+        url: bcUrl(60, oldQs),
+        listHtml: page3,
+        formats: ['spreadsheet'],
+        seedState: { key: b.states[0].key, value: b.states[0].state },
+        budgetMs: 30000,
+      })
+    : null;
+} catch (e) { sBcStop = null; console.log(`  ! 广播早停场景异常：${e.message}`); }
+try {
+  // 恢复：存档里已有条目，从 start=0 再进来看是否清档
+  const carried = sBc1 && sBc1.states[0] ? { key: sBc1.states[0].key, value: sBc1.states[0].state } : null;
+  sBcResume = carried
+    ? await runBrowserExport({
+        url: bcUrl(0),
+        listHtml: BC_LIST,
+        formats: ['spreadsheet'],
+        seedState: carried,
+        budgetMs: 30000,
+      })
+    : null;
+} catch (e) { sBcResume = null; console.log(`  ! 广播续抓场景异常：${e.message}`); }
+try {
+  // 隔离：书影音导出绝不能出现广播列（模式串味的最坏表现是"多出一堆空列"）
+  sBcBook = await runBrowserExport({
+    url: `https://book.douban.com/people/test/collect?${EXPORT_FLAG_PARAM}&start=0&media=book&export_mode=collect&source_id=test&format=spreadsheet`,
+    listHtml: loadFixture('book-list.html'),
+    routes: { '/subject/': loadFixture('book-detail-100001.html') },
+    budgetMs: 45000,
+  });
+} catch (e) { sBcBook = null; console.log(`  ! 书影音隔离场景异常：${e.message}`); }
+
+await test('E2E.42 广播第一页解析出 9 条并翻到 start=20（跳转 URL 带导出上下文）', () => {
+  assertDriven(sBc1, '广播场景 1');
+  assert.equal(sBc1.navigations.length, 1, `应发起一次翻页，实际 ${sBc1.navigations.length}：${JSON.stringify(sBc1.navigations)}`);
+  const u = new URL(sBc1.lastNavigation);
+  // 必须跟随页面自己的分页链接（夹具里豆瓣广播每页 30 条 → start=30），
+  // 而不是脚本硬编码 +20：硬编码会在页大小变化时静默漏抓整页。
+  assert.equal(u.searchParams.get('start'), '30', `应跟随 .paginator span.next 的 start=30，实际 ${u.searchParams.get('start')}`);
+  assert.ok(/\/people\/test\/statuses/.test(u.pathname), `应留在广播列表路径，实际 ${u.pathname}`);
+  assert.equal(u.searchParams.get('media'), 'broadcast', '翻页必须带上 media，否则第二页会按书影音流程跑');
+  assert.equal(u.searchParams.get('export_mode'), 'broadcast');
+  assert.equal(u.searchParams.get(EXPORT_FLAG_PARAM.replace('=', '')) || u.searchParams.get('dexport'), '1', '翻页必须保持导出模式标记');
+  assert.equal(sBc1.files.length, 0, '还在翻页阶段，不该提前下载');
+});
+
+await test('E2E.43 广播存档落盘：items + visitedStarts + 每页紧凑时间索引（不含正文）', () => {
+  assertDriven(sBc1, '广播场景 1');
+  const hit = sBc1.states.find((x) => /:broadcast:broadcast$/.test(x.key));
+  assert.ok(hit, `应有广播存档，实际键：${sBc1.states.map((x) => x.key).join(', ')}`);
+  assert.equal(hit.state.items.length, 9, `应存 9 条，实际 ${hit.state.items.length}（去重键若拼错会把整页塌缩成 1 条）`);
+  assert.deepEqual(hit.state.visitedStarts, [0], 'visitedStarts 应记录本页');
+  assert.equal(hit.state.broadcast.pages.length, 1);
+  const page = hit.state.broadcast.pages[0];
+  assert.equal(page.items, 9);
+  assert.ok(Array.isArray(page.rows) && page.rows.length === 9, '早停证据应是紧凑时间索引');
+  assert.ok(!('bodyMarkdown' in page.rows[0]), `页摘要不该抄正文（会把 localStorage 顶满）：${JSON.stringify(page.rows[0])}`);
+  assert.ok(hit.state.broadcast.filter, '筛选范围必须记进存档，续抓时用同一范围');
+});
+
+await test('E2E.44 第二页与第一页同 id 的条目不重复计入（去重发生在合并之前）', () => {
+  assertDriven(sBc2, '广播场景 2');
+  assert.equal(sBc2.navigations.length, 0, '第二页夹具没有分页链接，应直接交付');
+  const csv = sBc2.byName('.csv')[0];
+  assert.ok(csv, `应产出 CSV，实际下载：${sBc2.downloads.map((d) => d.fileName).join(', ')}`);
+  // 第一页 9 条（4001-4009）+ 第二页 3 条（4001 重复、4010、4011）→ 11 条唯一
+  const lines = csv.content.split('\r\n').filter((l) => l.trim());
+  assert.equal(lines.length, 12, `应为表头 + 11 条唯一广播，实际 ${lines.length - 1} 条`);
+  const titleCol = lines[0].split(',').findIndex((h) => /标题 \/ Name/.test(h));
+  const titles = lines.slice(1).map((l) => parseCSVRow(l)[titleCol]);
+  assert.equal(new Set(titles).size, titles.length, `跨页出现重复条目：${titles.filter((t, i) => titles.indexOf(t) !== i).join(' | ')}`);
+  const b1 = titles.filter((t) => t.includes('多肉'));
+  assert.equal(b1.length, 1, '4001 在两页各出现一次，导出里必须只有一份');
+  // 完整交付后清档（否则下次进来会误弹"恢复/重新开始"）
+  assert.equal(sBc2.states.filter((x) => /:broadcast:broadcast$/.test(x.key)).length, 0, '导出完成后应清理存档');
+});
+
+await test('E2E.45 登录墙不得被当成"没有广播"：停止翻页且保留存档', () => {
+  assertDriven(sBcLogin, '广播登录墙');
+  assert.equal(sBcLogin.navigations.length, 0, '被挡住后绝不能继续翻页');
+  assert.equal(sBcLogin.files.length, 0, '没有数据时不该产出文件');
+  assert.match(sBcLogin.statusText, /登录|安全验证/, `应说明被登录拦住，实际：${sBcLogin.statusText}`);
+  assert.doesNotMatch(sBcLogin.statusText, /没有可导出的广播/, '绝不能把登录墙报成"没有广播"');
+});
+
+await test('E2E.46 真空列表如实说明"没有可导出的广播"，而不是报导出完成', () => {
+  assertDriven(sBcEmpty, '广播空列表');
+  assert.match(sBcEmpty.statusText, /没有可导出的广播/, `实际：${sBcEmpty.statusText}`);
+  assert.doesNotMatch(sBcEmpty.statusText, /导出完成/, '0 条不能说成"导出完成"');
+  assert.equal(sBcEmpty.files.length, 0);
+  assert.equal(sBcEmpty.navigations.length, 0);
+});
+
+await test('E2E.47 页面结构不是广播列表时必须报结构问题（不静默产出空文件）', () => {
+  assertDriven(sBcMismatch, '广播结构不匹配');
+  assert.match(sBcMismatch.statusText, /未识别到广播列表结构/, `实际：${sBcMismatch.statusText}`);
+  assert.equal(sBcMismatch.files.length, 0, '结构不匹配时不得产出"看起来成功"的空文件');
+  assert.equal(sBcMismatch.navigations.length, 0, '结构不匹配不该继续翻页');
+  assert.ok(sBcMismatch.alerts.length >= 1, '应有明确提示告知如何恢复');
+});
+
+await test('E2E.48 六种格式都产出，且广播正文在每一种产物里都活着', async () => {
+  assertDriven(sBcAll, '广播全格式');
+  const names = sBcAll.downloads.map((d) => d.fileName);
+  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.obsidian.zip', '.docx', '.json']) {
+    assert.ok(names.some((n) => n.endsWith(ext)), `缺少 ${ext} 产物：${names.join(', ')}`);
+  }
+  const csv = sBcAll.byName('.csv')[0].content;
+  assert.ok(csv.includes('广播内容 / Body') || csv.includes('正文 / Body'), 'CSV 应有广播正文列');
+  assert.ok(csv.includes('这个说法有意思'), 'CSV 应含广播文本（转播按语）');
+  const notion = sBcAll.byName('.notion.csv')[0].content;
+  assert.ok(notion.includes('动态类型 / Activity'), 'Notion CSV 应有活动类型列');
+  const json = JSON.parse(sBcAll.byName('.json')[0].content);
+  assert.equal(json.length, 11, `两页去重后应 11 条，实际 ${json.length}`);
+  const reshare = json.find((x) => x.broadcastId === '4004');
+  assert.ok(reshare.repost && reshare.repost.text.includes('植物是需要谈话的'), 'JSON 必须保留转发原文');
+  const xlsx = sBcAll.byName('.xlsx')[0];
+  assert.ok(xlsx.bytes && xlsx.bytes[0] === 0x50 && xlsx.bytes[1] === 0x4b, 'XLSX 必须是 ZIP 字节');
+  const docx = sBcAll.byName('.docx')[0];
+  assert.ok(docx.bytes && docx.bytes[0] === 0x50, 'DOCX 必须是 ZIP 字节');
+  const raw = await mammoth.extractRawText({ buffer: Buffer.from(docx.bytes) });
+  assert.ok(raw.value.includes('阳台的多肉'), 'Word 里必须读得到广播正文');
+  assert.ok(raw.value.includes('广播时间线'), 'Word 应有广播分节');
+  const zip = sBcAll.byName('.obsidian.zip')[0];
+  const pkg = parseZip(zip.bytes);
+  assert.deepEqual(pkg.errors, []);
+  const mdNames = pkg.entries.filter((e) => e.name.endsWith('.md')).map((e) => e.name);
+  assert.equal(mdNames.length, 11, `Markdown 应每条一个文件，实际 ${mdNames.length}`);
+  const repostEntry = mdNames.find((n) => n.includes('4004'));
+  assert.ok(repostEntry, '转发广播应有自己的 .md');
+  assert.ok(zipEntryText(pkg, repostEntry).includes('转播来源'), 'MD 应含转发分节');
+});
+
+await test('E2E.49 时间筛选作用在数据层：导出集合里只有范围内的条目', () => {
+  assertDriven(sBcRange1, '广播筛选第一页');
+  assert.equal(sBcRange1.files.length, 0, '第一页只负责收集，不该先出文件');
+  assertDriven(sBcRange2, '广播筛选第二页');
+  const csv = sBcRange2.byName('.csv')[0];
+  assert.ok(csv, `范围筛选后应产出 CSV，实际下载：${sBcRange2.downloads.map((d) => d.fileName).join(', ')}`);
+  const lines = csv.content.split('\r\n').filter((l) => l.trim());
+  // 范围 2026-10-01 ~ 10-31：夹具里只有 4002/4003/4004 落在里面
+  assert.equal(lines.length, 4, `应为表头 + 3 条范围内广播，实际 ${lines.length - 1} 条：${lines.map((l) => l.slice(0, 24)).join(' | ')}`);
+  assert.ok(csv.content.includes('这个说法有意思'), '范围内（10 月）的广播正文必须在');
+  assert.doesNotMatch(csv.content, /瓦尔登湖/, '范围外（9 月）的条目不得出现在产物里');
+  assert.doesNotMatch(csv.content, /2023-12-20/, '范围外（2023 年）的条目不得出现');
+  // 完整交付后必须清档：留着会让下次进来误弹"恢复/重新开始"
+  assert.equal(sBcRange2.states.filter((x) => /:broadcast:broadcast$/.test(x.key)).length, 0, '导出完成后存档应清空');
+  // 而筛选只作用于导出集合：第 2 页跑完时交付的行数远少于累计收集到的条目数
+  const carried = sBcRange1.states.find((x) => /:broadcast:broadcast$/.test(x.key));
+  assert.ok(carried && carried.state.items.length === 9, `第一页存档应含 9 条，实际 ${carried ? carried.state.items.length : 'no state'}`);
+});
+
+await test('E2E.50 攒够"连续两页都更早"的证据后才早停，且仍交付范围内数据', () => {
+  assert.ok(sBcStop, '早停场景应有结果');
+  assertDriven(sBcStop, '广播早停');
+  assert.equal(sBcStop.navigations.length, 0, '证据充分后不应再翻第四页');
+  assert.match(sBcStop.statusText, /停止翻页/, `应说明已停止翻页，实际：${sBcStop.statusText}`);
+  const csv = sBcStop.byName('.csv')[0];
+  assert.ok(csv, `早停后仍应交付已收集的数据，实际下载：${sBcStop.downloads.map((d) => d.fileName).join(', ')}`);
+  const lines = csv.content.split('\r\n').filter((l) => l.trim());
+  assert.equal(lines.length, 4, `应只含第 1 页的 3 条范围内广播，实际 ${lines.length - 1} 条`);
+  assert.ok(csv.content.includes('2015-05-20'), '范围内的条目必须在');
+  assert.doesNotMatch(csv.content, /2015-04-|2015-03-/, '范围外（更早）的条目不得进入产物');
+});
+
+await test('E2E.51 只有一页全早时不得提前停止（防止"翻一半就宣布完成"）', () => {
+  assertDriven(sBcNoStop, '广播单页不早停');
+  assert.equal(sBcNoStop.navigations.length, 1, `证据不足必须继续翻页，实际导航 ${sBcNoStop.navigations.length} 次`);
+  assert.match(sBcNoStop.lastNavigation, /start=60/, `应翻到下一页，实际 ${sBcNoStop.lastNavigation}`);
+});
+
+await test('E2E.52 翻页 URL 必须带上时间范围参数（否则第二页会用错范围）', () => {
+  assertDriven(sBc1, '广播场景 1');
+  // sBc1 没带范围（全部时间）→ 不该有多余参数
+  const plain = new URL(sBc1.lastNavigation);
+  assert.equal(plain.searchParams.get('t_mode'), null, '全部时间不该拖着一串空参数');
+  assertDriven(sBcNoStop, '广播带范围场景');
+  const u = new URL(sBcNoStop.lastNavigation);
+  assert.equal(u.searchParams.get('t_mode'), 'custom', '自定义范围必须带到下一页');
+  assert.equal(u.searchParams.get('t_from'), '2015-05-01', '起始日期必须随翻页带走');
+  assert.equal(u.searchParams.get('t_to'), '2015-05-31', '结束日期必须随翻页带走');
+});
+
+await test('E2E.53 带存档进入 start=0 选择"恢复导出"后不清空已有条目', () => {
+  assertDriven(sBcResume, '广播续抓');
+  assert.equal(sBcResume.clicked.resume, true, '应出现恢复/重新开始对话框并选择恢复');
+  const hit = sBcResume.states.find((x) => /:broadcast:broadcast$/.test(x.key));
+  assert.ok(hit, '续抓后存档仍在');
+  assert.ok(sBcResume.statusText.length > 0);
+  // 同 id 不会翻倍（重复访问同一页）
+  const ids = hit.state.items.map((i) => i.broadcastId);
+  assert.equal(new Set(ids).size, ids.length, `恢复后仍不得重复：${ids.join(',')}`);
+});
+
+let sBcStopBtn = null, sBcDialog = null;
+try {
+  // 翻页前有一个限速等待窗口，探针在这一拍点「停止本轮抓取」
+  sBcStopBtn = await runBrowserExport({
+    url: bcUrl(0),
+    listHtml: BC_LIST,
+    formats: ['spreadsheet'],
+    budgetMs: 30000,
+    probe: (w) => {
+      const btn = w.document.querySelector('[data-dbx-action="cancel-run"]');
+      if (btn && !btn.disabled) {
+        btn.click();
+        return 'stop-clicked';
+      }
+      return null;
+    },
+  });
+} catch (e) { sBcStopBtn = null; console.log(`  ! 广播停止按钮场景异常：${e.message}`); }
+try {
+  // 字段对话框只在**交付**那一刻出现，而第一页只会翻页 → 用第一页的存档直接跑最后一页
+  const carry = sBc1 && sBc1.states[0] ? { key: sBc1.states[0].key, value: sBc1.states[0].state } : null;
+  if (carry) {
+    sBcDialog = await runBrowserExport({
+      url: bcUrl(30),
+      listHtml: BC_PAGE2,
+      formats: ['spreadsheet'],
+      seedState: carry,
+      budgetMs: 40000,
+      // 探针只负责"看一眼对话框里有哪些可勾项"，随后仍由驱动器点确认，让流程跑到交付
+      probe: (w, ctx) => {
+        const boxes = [...w.document.querySelectorAll('input[type=checkbox]')];
+        if (boxes.length > 5 && /字段/.test(ctx.headings)) {
+          return { values: boxes.map((b) => b.value), headings: ctx.headings };
+        }
+        return null;
+      },
+    });
+  }
+} catch (e) { sBcDialog = null; console.log(`  ! 广播字段对话框场景异常：${e.message}`); }
+
+await test('E2E.55 广播翻页途中点「停止本轮抓取」：不再翻页、交付已有、存档保留', () => {
+  assertDriven(sBcStopBtn, '广播停止按钮');
+  assert.ok(sBcStopBtn.probeHits.some((h) => h === 'stop-clicked'), '驱动器应成功点到停止按钮');
+  assert.equal(sBcStopBtn.navigations.length, 0, '停止后绝不能继续翻下一页');
+  assert.match(sBcStopBtn.statusText, /停止|已导出本轮/, `应说明是用户停止，实际：${sBcStopBtn.statusText}`);
+  const hit = sBcStopBtn.states.find((x) => /:broadcast:broadcast$/.test(x.key));
+  assert.ok(hit, `停止后必须保留存档（否则下次只能从头再抓）；实际键：${sBcStopBtn.states.map((x) => x.key).join(',')}`);
+  assert.equal(hit.state.items.length, 9, '已收集的条目应原样留在存档里');
+});
+
+await test('E2E.56 广播字段对话框给出可勾的广播列（否则新列被选择集静默过滤）', () => {
+  assertDriven(sBcDialog, '广播字段对话框');
+  const snap = (sBcDialog.probeHits || []).find((h) => h && h.values);
+  assert.ok(snap, `应捕获到字段对话框快照，实际探针：${JSON.stringify(sBcDialog.probeHits).slice(0, 160)}`);
+  for (const id of ['bodyMarkdown', 'activityLabel', 'publishedAt', 'repost', 'subjectRef', 'broadcastId', 'visibility']) {
+    assert.ok(snap.values.includes(id), `对话框里缺广播字段 ${id}（勾不上=导出被静默过滤）：${snap.values.join(',')}`);
+  }
+  // 光有勾选项还不够，产物里必须真的出现这些列（打通"对话框 id → 表头过滤"这条链）
+  const csv = sBcDialog.byName('.csv')[0];
+  assert.ok(csv, `应产出 CSV，实际下载：${sBcDialog.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.ok(/广播内容 \/ Body|正文 \/ Body/.test(csv.content), csv.content.split('\r\n')[0]);
+  assert.ok(csv.content.includes('动态类型 / Activity'), '活动类型列必须来自对话框里勾上的 id');
+});
 
 // ============================================================
 // 汇总

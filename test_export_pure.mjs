@@ -90,7 +90,7 @@ const NOTE_ITEM = {
 
 console.log('\n--- A. 媒体类型统一 ---');
 
-test('A.1 resolveItemMediaType 以 media 为真源、mediaType 为别名', () => {
+await test('A.1 resolveItemMediaType 以 media 为真源、mediaType 为别名', () => {
   assert.equal(resolveItemMediaType({ media: 'book' }), 'book');
   assert.equal(resolveItemMediaType({ mediaType: 'note' }), 'note');
   assert.equal(resolveItemMediaType({ media: 'movie', mediaType: 'note' }), 'movie', 'media 优先');
@@ -100,13 +100,13 @@ test('A.1 resolveItemMediaType 以 media 为真源、mediaType 为别名', () =>
   assert.equal(resolveItemMediaType('book'), '');
 });
 
-test('A.2 isNoteItem 对两种写法都成立（旧代码只认 item.media === "note"）', () => {
+await test('A.2 isNoteItem 对两种写法都成立（旧代码只认 item.media === "note"）', () => {
   assert.equal(isNoteItem(NOTE_ITEM), true, '只有 mediaType 的日记条目必须被认出来');
   assert.equal(isNoteItem({ media: 'note' }), true);
   assert.equal(isNoteItem(BOOK_ITEM), false);
 });
 
-test('A.3 withMediaTypeAliases 补齐两个字段且不改动原对象', () => {
+await test('A.3 withMediaTypeAliases 补齐两个字段且不改动原对象', () => {
   const out = withMediaTypeAliases(BOOK_ITEM);
   assert.equal(out.media, 'book');
   assert.equal(out.mediaType, 'book', '导出别名应由 media 派生，P0-3 的根因就在这');
@@ -116,7 +116,7 @@ test('A.3 withMediaTypeAliases 补齐两个字段且不改动原对象', () => {
   assert.equal(withMediaTypeAliases({}).media, undefined, '类型未知时不乱加字段');
 });
 
-test('A.4 getFieldValue("mediaType") 对书影音条目不再返回空串', () => {
+await test('A.4 getFieldValue("mediaType") 对书影音条目不再返回空串', () => {
   assert.equal(getFieldValue(BOOK_ITEM, 'mediaType'), 'book');
   assert.equal(getFieldValue(NOTE_ITEM, 'mediaType'), 'note');
   assert.equal(getFieldValue({ mediaType: 'movie', media: 'movie' }, 'mediaType'), 'movie');
@@ -129,7 +129,7 @@ test('A.4 getFieldValue("mediaType") 对书影音条目不再返回空串', () =
 
 console.log('\n--- B. 单元格序列化 ---');
 
-test('B.1 toCellText 把对象/数组序列化成 JSON 而不是 [object Object]', () => {
+await test('B.1 toCellText 把对象/数组序列化成 JSON 而不是 [object Object]', () => {
   assert.equal(toCellText({ a: 1 }), '{"a":1}');
   assert.equal(toCellText(['x', 'y']), '["x","y"]');
   assert.equal(toCellText(null), '');
@@ -140,7 +140,7 @@ test('B.1 toCellText 把对象/数组序列化成 JSON 而不是 [object Object]
   assert.equal(toCellText('9.0'), '9.0', '字符串原样');
 });
 
-test('B.2 toCellText 对循环引用降级而不是抛错中断整次导出', () => {
+await test('B.2 toCellText 对循环引用降级而不是抛错中断整次导出', () => {
   const circular = { title: '坏数据' };
   circular.self = circular;
   const out = toCellText(circular);
@@ -148,14 +148,14 @@ test('B.2 toCellText 对循环引用降级而不是抛错中断整次导出', ()
   assert.ok(!/\[object Object\]/.test(out), `不应出现 [object Object]，实际：${out}`);
 });
 
-test('B.3 原始信息列在通用 CSV 里是合法 JSON（E2E.5 的单元级等价断言）', () => {
+await test('B.3 原始信息列在通用 CSV 里是合法 JSON（E2E.5 的单元级等价断言）', () => {
   const csv = createCsvText(buildSpreadsheetRows([BOOK_ITEM]), getSpreadsheetHeaders(null));
   const raw = cellOf(csv, '原始信息 / Raw Info')[0];
   assert.ok(raw.startsWith('{'), `实际：${JSON.stringify(raw.slice(0, 30))}`);
   assert.deepEqual(JSON.parse(raw), BOOK_ITEM.rawInfo, 'JSON 还原后应与源对象一致');
 });
 
-test('B.4 标签数组等对象字段也不会漏成 [object Object]', () => {
+await test('B.4 标签数组等对象字段也不会漏成 [object Object]', () => {
   const csv = createCsvText(buildNotionRows([NOTE_ITEM]), getNotionHeaders(null));
   assert.ok(!csv.includes('[object Object]'), 'Notion CSV 不应出现 [object Object]');
 });
@@ -166,7 +166,7 @@ test('B.4 标签数组等对象字段也不会漏成 [object Object]', () => {
 
 console.log('\n--- C. schema 与表头 ---');
 
-test('C.1 FIELD_SCHEMA 含 mediaType 与 encodingStatus 两列', () => {
+await test('C.1 FIELD_SCHEMA 含 mediaType 与 encodingStatus 两列', () => {
   assert.ok(fieldLabel('类型 / Media Type'), '缺 Media Type 列');
   assert.ok(fieldLabel('编码状态 / Encoding Status'), 'P1-10：README 声称 encodingStatus 在 CSV 中');
   const encoding = fieldLabel('编码状态 / Encoding Status');
@@ -174,14 +174,14 @@ test('C.1 FIELD_SCHEMA 含 mediaType 与 encodingStatus 两列', () => {
   assert.equal(encoding.notionKey, 'Encoding Status');
 });
 
-test('C.2 getNotionHeaders 不再就地修改调用方传入的 Set（P1-3）', () => {
+await test('C.2 getNotionHeaders 不再就地修改调用方传入的 Set（P1-3）', () => {
   const selected = new Set(['comment', 'summary']);
   const before = [...selected];
   getNotionHeaders(selected);
   assert.deepEqual([...selected], before, '入参 Set 必须保持原样，否则"只勾评论"也会导出标题');
 });
 
-test('C.3 getNotionHeaders 仍会补上必填字段（不能因为不污染入参而丢掉 Name 列）', () => {
+await test('C.3 getNotionHeaders 仍会补上必填字段（不能因为不污染入参而丢掉 Name 列）', () => {
   const headers = getNotionHeaders(new Set(['comment']));
   assert.ok(headers.some((h) => h.key === 'Name'), 'Notion 导入需要主键列 Name');
   REQUIRED_FIELD_IDS.forEach((id) => {
@@ -190,18 +190,18 @@ test('C.3 getNotionHeaders 仍会补上必填字段（不能因为不污染入�
   });
 });
 
-test('C.4 getSpreadsheetHeaders 按勾选字段过滤', () => {
+await test('C.4 getSpreadsheetHeaders 按勾选字段过滤', () => {
   const headers = getSpreadsheetHeaders(new Set(['title']));
   assert.deepEqual(headers.map((h) => h.key), ['title']);
   assert.equal(headers.length, getSpreadsheetHeaders(null).length - (FIELD_SCHEMA.length - 1));
 });
 
-test('C.5 类型列不再恒为空，且值来自 media（E2E.4 的单元级等价断言）', () => {
+await test('C.5 类型列不再恒为空，且值来自 media（E2E.4 的单元级等价断言）', () => {
   const csv = createCsvText(buildSpreadsheetRows([BOOK_ITEM]), getSpreadsheetHeaders(null));
   assert.equal(cellOf(csv, '类型 / Media Type')[0], 'book');
 });
 
-test('C.6 混合导出可逐行区分类型（豆列场景，E2E.15 的单元级等价断言）', () => {
+await test('C.6 混合导出可逐行区分类型（豆列场景，E2E.15 的单元级等价断言）', () => {
   const rows = buildSpreadsheetRows([
     { media: 'book', subjectId: '1', title: '书 A' },
     { media: 'movie', subjectId: '2', title: '电影 B' },
@@ -215,19 +215,19 @@ test('C.6 混合导出可逐行区分类型（豆列场景，E2E.15 的单元级
 
 console.log('\n--- D. 状态合并 ---');
 
-test('D.1 itemStateKey 对只有 mediaType 的旧条目也稳定（不再产生 undefined:xxx）', () => {
+await test('D.1 itemStateKey 对只有 mediaType 的旧条目也稳定（不再产生 undefined:xxx）', () => {
   assert.equal(itemStateKey(BOOK_ITEM), 'book:100001');
   assert.equal(itemStateKey(NOTE_ITEM), 'note:2001');
   assert.equal(itemStateKey({ subjectId: '9', link: 'https://www.douban.com/note/9/' }), ':9');
 });
 
-test('D.2 fetchStatusRank：completed > failed > pending > 未知', () => {
+await test('D.2 fetchStatusRank：completed > failed > pending > 未知', () => {
   assert.ok(fetchStatusRank({ fetchStatus: 'completed' }) > fetchStatusRank({ fetchStatus: 'failed' }));
   assert.ok(fetchStatusRank({ fetchStatus: 'failed' }) > fetchStatusRank({ fetchStatus: 'pending' }));
   assert.ok(fetchStatusRank({ fetchStatus: 'pending' }) > fetchStatusRank({}));
 });
 
-test('D.3 重试成功的条目必须覆盖旧的 failed 记录（P0-5 的核心）', () => {
+await test('D.3 重试成功的条目必须覆盖旧的 failed 记录（P0-5 的核心）', () => {
   const old = { media: 'book', subjectId: '1', title: '旧标题', fetchStatus: 'failed', fetchError: 'HTTP 500' };
   const fresh = { media: 'book', subjectId: '1', title: '三体', fetchStatus: 'completed', fetchError: '' };
   assert.equal(shouldReplaceStateItem(old, fresh), true);
@@ -240,7 +240,7 @@ test('D.3 重试成功的条目必须覆盖旧的 failed 记录（P0-5 的核心
   assert.deepEqual(stats, { added: 0, replaced: 1, skipped: 0 });
 });
 
-test('D.4 反向：不能用 pending/failed 覆盖已完成的详情数据', () => {
+await test('D.4 反向：不能用 pending/failed 覆盖已完成的详情数据', () => {
   const done = { media: 'book', subjectId: '1', title: '三体', fetchStatus: 'completed' };
   const stale = { media: 'book', subjectId: '1', title: '', fetchStatus: 'pending' };
   assert.equal(shouldReplaceStateItem(done, stale), false);
@@ -249,7 +249,7 @@ test('D.4 反向：不能用 pending/failed 覆盖已完成的详情数据', () 
   assert.equal(state.items[0].title, '三体');
 });
 
-test('D.5 空壳条目（无标题无链接）永远覆盖不了有详情的条目', () => {
+await test('D.5 空壳条目（无标题无链接）永远覆盖不了有详情的条目', () => {
   const full = { media: 'book', subjectId: '1', title: '活着', fetchStatus: 'completed' };
   const shell = { media: 'book', subjectId: '1', fetchStatus: 'completed' };
   assert.equal(shouldReplaceStateItem(full, shell), false);
@@ -260,20 +260,20 @@ test('D.5 空壳条目（无标题无链接）永远覆盖不了有详情的条�
   assert.equal(reverse, true, '反过来（旧的是空壳）应当升级');
 });
 
-test('D.6 同状态并列时保留先到的（分页去重语义，test_export #10 依赖）', () => {
+await test('D.6 同状态并列时保留先到的（分页去重语义，test_export #10 依赖）', () => {
   const state = { items: [{ media: 'book', subjectId: '1', title: 'A', fetchStatus: 'completed' }] };
   mergeItemsIntoState(state, [{ media: 'book', subjectId: '1', title: 'B', fetchStatus: 'completed' }]);
   assert.equal(state.items[0].title, 'A');
 });
 
-test('D.7 带 updatedAt 时较新者胜出', () => {
+await test('D.7 带 updatedAt 时较新者胜出', () => {
   const older = { media: 'book', subjectId: '1', title: '旧', fetchStatus: 'completed', updatedAt: '2026-01-01T00:00:00Z' };
   const newer = { media: 'book', subjectId: '1', title: '新', fetchStatus: 'completed', updatedAt: '2026-06-01T00:00:00Z' };
   assert.equal(shouldReplaceStateItem(older, newer), true);
   assert.equal(shouldReplaceStateItem(newer, older), false);
 });
 
-test('D.8 合并返回统计，并给日记条目补齐 media 真源', () => {
+await test('D.8 合并返回统计，并给日记条目补齐 media 真源', () => {
   const state = { items: [] };
   const stats = mergeItemsIntoState(state, [NOTE_ITEM, { media: 'movie', subjectId: '2', title: 'X' }]);
   assert.deepEqual(stats, { added: 2, replaced: 0, skipped: 0 });
@@ -281,7 +281,7 @@ test('D.8 合并返回统计，并给日记条目补齐 media 真源', () => {
   assert.equal(itemStateKey(state.items[0]), 'note:2001');
 });
 
-test('D.9 同一批里重复出现的条目只保留一份', () => {
+await test('D.9 同一批里重复出现的条目只保留一份', () => {
   const state = { items: [] };
   const item = { media: 'book', subjectId: '7', title: '重复', fetchStatus: 'completed' };
   mergeItemsIntoState(state, [item, { ...item }, { ...item }]);
@@ -294,7 +294,7 @@ test('D.9 同一批里重复出现的条目只保留一份', () => {
 
 console.log('\n--- E. 错误分类 ---');
 
-test('E.1 isBlockedError 认出登录/验证/限流与 403/418/429', () => {
+await test('E.1 isBlockedError 认出登录/验证/限流与 403/418/429', () => {
   [
     '豆瓣要求登录/验证/限流，已停止自动访问；请稍后手动恢复',
     'HTTP 403 Forbidden',
@@ -307,19 +307,19 @@ test('E.1 isBlockedError 认出登录/验证/限流与 403/418/429', () => {
   });
 });
 
-test('E.2 isBlockedError 不把普通网络抖动当作风控', () => {
+await test('E.2 isBlockedError 不把普通网络抖动当作风控', () => {
   ['GM_xmlhttpRequest timeout', 'HTTP 500 Internal Server Error', 'fetch failed', ''].forEach((message) => {
     assert.equal(isBlockedError(new Error(message)), false, `不应误判为风控：${message || '(空)'} `);
   });
 });
 
-test('E.3 isBlockedError 与 isRetryableError 对 429 都为真（先重试、重试耗尽才熔断）', () => {
+await test('E.3 isBlockedError 与 isRetryableError 对 429 都为真（先重试、重试耗尽才熔断）', () => {
   const err = new Error('HTTP 429 Too Many Requests');
   assert.equal(isRetryableError(err), true);
   assert.equal(isBlockedError(err), true);
 });
 
-test('E.4 isBlockedError 容忍非 Error 入参', () => {
+await test('E.4 isBlockedError 容忍非 Error 入参', () => {
   assert.equal(isBlockedError(undefined), false);
   assert.equal(isBlockedError('豆瓣登录'), true);
 });
@@ -330,7 +330,7 @@ test('E.4 isBlockedError 容忍非 Error 入参', () => {
 
 console.log('\n--- F. CSV 结构不变量 ---');
 
-test('F.1 每行列数与表头一致（新增列后最容易破的不变量）', () => {
+await test('F.1 每行列数与表头一致（新增列后最容易破的不变量）', () => {
   const headers = getSpreadsheetHeaders(null);
   const csv = createCsvText(buildSpreadsheetRows([BOOK_ITEM, NOTE_ITEM]), headers);
   const rows = csv.replace(/^\uFEFF/, '').split('\r\n').filter((l) => l !== '').map(parseCSVRow);
@@ -339,14 +339,14 @@ test('F.1 每行列数与表头一致（新增列后最容易破的不变量）'
   });
 });
 
-test('F.2 含逗号/换行/引号的 JSON 单元格被正确引用', () => {
+await test('F.2 含逗号/换行/引号的 JSON 单元格被正确引用', () => {
   const item = { ...BOOK_ITEM, rawInfo: { 备注: '含, 逗号 和 "引号"\n还有换行' } };
   const csv = createCsvText(buildSpreadsheetRows([item]), getSpreadsheetHeaders(new Set(['rawInfo'])));
   const raw = cellOf(csv, '原始信息 / Raw Info')[0];
   assert.deepEqual(JSON.parse(raw), item.rawInfo, 'CSV 往返后 JSON 必须可解析');
 });
 
-test('F.3 公式注入防护对序列化后的 JSON 单元格同样生效', () => {
+await test('F.3 公式注入防护对序列化后的 JSON 单元格同样生效', () => {
   const item = { ...BOOK_ITEM, title: '=CMD|\'/C calc\'!A0' };
   const csv = createCsvText(buildSpreadsheetRows([item]), getSpreadsheetHeaders(new Set(['title'])));
   const title = cellOf(csv, '标题 / Name')[0];
@@ -370,13 +370,13 @@ const FULL_NOTE = Object.assign({}, NOTE_ITEM, {
   embeddedLinks: [{ text: '《三体》', url: 'https://book.douban.com/subject/100001/' }],
 });
 
-test('G.1 不带 options 时表头与旧版完全一致（书影音导出不能凭空多空列）', () => {
+await test('G.1 不带 options 时表头与旧版完全一致（书影音导出不能凭空多空列）', () => {
   assert.equal(getSpreadsheetHeaders(null).length, FIELD_SCHEMA.length);
   assert.equal(getNotionHeaders(null).length, FIELD_SCHEMA.length);
   assert.equal(getSpreadsheetHeaders(null).some((h) => /正文/.test(h.label)), false);
 });
 
-test('G.2 includeNoteFields 才追加日记列，且顺序稳定', () => {
+await test('G.2 includeNoteFields 才追加日记列，且顺序稳定', () => {
   const opts = { includeNoteFields: true };
   const heads = getSpreadsheetHeaders(null, opts).map((h) => h.key);
   assert.deepEqual(heads.slice(FIELD_SCHEMA.length), NOTE_FIELD_SCHEMA.map((f) => f.spreadsheetKey));
@@ -384,7 +384,7 @@ test('G.2 includeNoteFields 才追加日记列，且顺序稳定', () => {
   assert.equal(NOTE_FIELD_SCHEMA.length, 6, '日记列数量要受控（每加一列都是给用户加噪声）');
 });
 
-test('G.3 日记列可被勾选过滤（用户不勾正文就不出现，但仍保留标题必需列）', () => {
+await test('G.3 日记列可被勾选过滤（用户不勾正文就不出现，但仍保留标题必需列）', () => {
   const picked = new Set(['title', 'bodyMarkdown', 'tags']);
   const heads = getSpreadsheetHeaders(picked, { includeNoteFields: true }).map((h) => h.key);
   assert.deepEqual(heads, ['title', 'bodyMarkdown', 'tags']);
@@ -394,7 +394,7 @@ test('G.3 日记列可被勾选过滤（用户不勾正文就不出现，但仍�
 
 function key2label(h) { return h.label; }
 
-test('G.4 正文取值优先 bodyMarkdown，退回 bodyText，两者都没有才空', () => {
+await test('G.4 正文取值优先 bodyMarkdown，退回 bodyText，两者都没有才空', () => {
   assert.match(getFieldValue(FULL_NOTE, 'bodyMarkdown'), /\*\*箱子\*\*/);
   const onlyText = Object.assign({}, FULL_NOTE, { bodyMarkdown: '' });
   assert.equal(getFieldValue(onlyText, 'bodyMarkdown'), '今天把箱子全拆了。');
@@ -402,7 +402,7 @@ test('G.4 正文取值优先 bodyMarkdown，退回 bodyText，两者都没有才
   assert.equal(getFieldValue(empty, 'bodyMarkdown'), '');
 });
 
-test('G.5 图片/视频/关联条目压成 "说明: 链接 | 说明: 链接"（不是 [object Object]）', () => {
+await test('G.5 图片/视频/关联条目压成 "说明: 链接 | 说明: 链接"（不是 [object Object]）', () => {
   const images = getFieldValue(FULL_NOTE, 'images');
   assert.equal(images, '纸箱: https://img3.doubanio.com/pic1.jpg | https://img3.doubanio.com/pic2.jpg');
   assert.equal(getFieldValue(FULL_NOTE, 'videos'), '搬家记录: https://video.douban.com/v1');
@@ -410,19 +410,19 @@ test('G.5 图片/视频/关联条目压成 "说明: 链接 | 说明: 链接"（�
   assert.ok(!images.includes('[object Object]'));
 });
 
-test('G.6 标签数组用 " / " 连接（逗号会毁掉 Notion multi-select）', () => {
+await test('G.6 标签数组用 " / " 连接（逗号会毁掉 Notion multi-select）', () => {
   assert.equal(getFieldValue(FULL_NOTE, 'tags'), '生活 / 搬家');
   assert.equal(getFieldValue({ tags: [] }, 'tags'), '');
   assert.equal(getFieldValue({ tags: null }, 'tags'), '');
 });
 
-test('G.7 发布时间缺失时退回 dateText（列表页抓到的日期）', () => {
+await test('G.7 发布时间缺失时退回 dateText（列表页抓到的日期）', () => {
   assert.equal(getFieldValue(FULL_NOTE, 'publishedAt'), '2023-01-05');
   assert.equal(getFieldValue({ publishedAt: '', dateText: '2020-01-01' }, 'publishedAt'), '2020-01-01');
   assert.equal(getFieldValue({}, 'publishedAt'), '');
 });
 
-test('G.8 含换行的正文进 CSV 会被正确引号包裹，行列数不变', () => {
+await test('G.8 含换行的正文进 CSV 会被正确引号包裹，行列数不变', () => {
   const rows = buildSpreadsheetRows([FULL_NOTE], { includeNoteFields: true });
   const heads = getSpreadsheetHeaders(null, { includeNoteFields: true });
   const csv = createCsvText(rows, heads);
@@ -432,12 +432,12 @@ test('G.8 含换行的正文进 CSV 会被正确引号包裹，行列数不变',
   assert.match(parsed[bodyIdx], /箱子/);
 });
 
-test('G.9 书影音条目即使开了 includeNoteFields，日记列也只是空字符串', () => {
+await test('G.9 书影音条目即使开了 includeNoteFields，日记列也只是空字符串', () => {
   const row = buildSpreadsheetRows([BOOK_ITEM], { includeNoteFields: true })[0];
   NOTE_FIELD_IDS.forEach((id) => assert.equal(row[id] ?? '', '', `${id} 应为空`));
 });
 
-test('G.10 Notion 行的日记列用英文属性名（key），label 仍是中英双语', () => {
+await test('G.10 Notion 行的日记列用英文属性名（key），label 仍是中英双语', () => {
   const heads = getNotionHeaders(null, { includeNoteFields: true });
   const body = heads.find((h) => h.key === 'Body');
   assert.ok(body, 'Notion 属性名应为 Body');

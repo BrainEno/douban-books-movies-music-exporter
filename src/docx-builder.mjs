@@ -578,10 +578,112 @@ export function subjectItemToBlocks(item, index) {
  * @param {object} options { sourceLabel, mediaLabel, modeLabel, createdAt, pageBreakBetweenItems }
  * @returns {{fileName:string, content:Uint8Array, stats:object}}
  */
+/**
+ * 一条广播 → Word 块。
+ *
+ * 时间线布局的取舍：广播本质是"按时间流水"，不像日记那样每篇值得起一页。
+ * 所以这里是 **heading2 = 日期 + 活动类型**，同月的条目连排，跨月才插入月份分隔；
+ * 每条内部用一段正文 + 少量元信息行，避免 1000 条广播生成 1000 页的文档
+ * （旧实现给每条日记都插分页符，日记几十篇没问题，广播上千条就变成一本"每条一页"的空书）。
+ *
+ * @param {object} item parseBroadcastItem 产物
+ * @param {{index:number, monthLabel?:string}} ctx
+ * @returns {Array<object>} 块数组
+ */
+export function broadcastItemToBlocks(item, ctx = {}) {
+  const index = Number.isFinite(ctx.index) ? ctx.index : 0;
+  const blocks = [];
+  const day = String(item.publishedAt || '').slice(0, 10) || '时间未知';
+  const label = item.activityLabel || item.activity || '广播';
+  blocks.push({
+    type: 'heading2',
+    runs: item.link ? [run(`${day} · ${label}`, { link: item.link })] : [run(`${day} · ${label}`)],
+  });
+  blocks.push(...metaLine([
+    ['广播 ID', item.broadcastId],
+    ['发布人', item.author],
+    ['原始时间文本', item.publishedAtRaw],
+    ['链接', item.link],
+  ]));
+
+  const body = item.bodyMarkdown || item.bodyText || '';
+  if (body) {
+    blocks.push(...markdownToBlocks(body));
+  } else if (item.fetchStatus === 'failed' || item.visibility) {
+    blocks.push({
+      type: 'para',
+      runs: [run(item.fetchError || `该条广播内容不可用（${item.visibility || '未知原因'}）`, { italic: true })],
+    });
+  } else {
+    blocks.push({ type: 'para', runs: [run('（该条广播没有文字内容，可能只有图片或卡片）')] });
+  }
+
+  if (item.subjectRef && (item.subjectRef.title || item.subjectRef.url)) {
+    const sr = item.subjectRef;
+    blocks.push({
+      type: 'bullet',
+      runs: [
+        run('关联条目：'),
+        sr.url ? run(sr.title || sr.url, { link: sr.url }) : run(sr.title || ''),
+        ...(sr.rating ? [run(` · 我的评分 ${sr.rating} 星`)] : []),
+      ],
+    });
+    if (sr.summary) blocks.push({ type: 'bullet', runs: [run(`摘要：${sr.summary}`)] });
+  }
+
+  if (item.repost) {
+    const r = item.repost;
+    blocks.push({
+      type: 'quote',
+      runs: [
+        run(`转播自 ${r.author || '未知用户'}${r.id ? `（广播 ${r.id}）` : ''}：`),
+        run(r.text || '（原文无文字内容）'),
+        ...(r.link ? [run(' 原文地址', { link: r.link })] : []),
+      ],
+    });
+    for (const img of r.images || []) blocks.push({ type: 'bullet', runs: [run(`[原文图片] ${img.alt || ''}`.trim(), { link: img.url })] });
+  }
+
+  const media = [];
+  for (const img of item.images || []) media.push(run(`[图片] ${img.alt || ''}`.trim(), { link: img.url }));
+  for (const v of item.videos || []) media.push(run('[视频]', { link: v.url }));
+  for (const l of item.embeddedLinks || []) media.push(run(l.text || l.url, { link: l.url }));
+  if (media.length) {
+    blocks.push({ type: 'heading3', runs: [run('图片 / 链接')] });
+    for (const m of media) blocks.push({ type: 'bullet', runs: [m] });
+  }
+  if (index === 0 && !blocks.length) blocks.push({ type: 'para', runs: [run('（空）')] });
+  return blocks;
+}
+
+/** 按"北京时间日历月"分组（与 time-filter 同一时区口径，避免 1 号凌晨的广播被归到上个月） */
+export function groupBroadcastsByMonth(items) {
+  const groups = [];
+  const index = new Map();
+  for (const item of items || []) {
+    const raw = String(item.publishedAt || '');
+    let month = '时间未知';
+    if (raw) {
+      const d = new Date(new Date(raw).getTime() + 8 * 3600 * 1000);
+      if (!Number.isNaN(d.getTime())) month = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    }
+    if (!index.has(month)) {
+      const g = { month, items: [] };
+      index.set(month, g);
+      groups.push(g);
+    }
+    index.get(month).items.push(item);
+  }
+  return groups;
+}
+
 export function buildNotesDocx(items, options = {}) {
   const list = Array.isArray(items) ? items.filter((x) => x && typeof x === 'object') : [];
   const noteItems = list.filter(isNoteItem);
-  const subjectItems = list.filter((item) => !isNoteItem(item));
+  // 广播是第三种形态：既不是日记也不是书影音。漏掉这一步的话
+  // 广播会被 subjectItemToBlocks 当成"书影音条目"渲染，正文与转发关系全丢。
+  const broadcastItems = list.filter((item) => resolveItemMediaType(item) === 'broadcast');
+  const subjectItems = list.filter((item) => !isNoteItem(item) && resolveItemMediaType(item) !== 'broadcast');
   const createdAt = options.createdAt || new Date().toISOString();
 
   const blocks = [];
@@ -591,6 +693,7 @@ export function buildNotesDocx(items, options = {}) {
     ['范围', options.sourceLabel || ''],
     ['条目总数', String(list.length)],
     ['其中日记', String(noteItems.length)],
+    ['其中广播', String(broadcastItems.length)],
     ['其中书影音', String(subjectItems.length)],
   ]));
   blocks.push({ type: 'para', runs: [run('本文档由 douban-books-movies-music-exporter 生成；图片与外部链接以可点击链接形式保留，不内嵌图片文件。')] });
@@ -599,6 +702,21 @@ export function buildNotesDocx(items, options = {}) {
     blocks.push({ type: 'pageBreak' });
     blocks.push(...noteItemToBlocks(item, i));
   });
+  // 广播分节：按月份分组的时间线，条内不分页（见 broadcastItemToBlocks 的说明）
+  if (broadcastItems.length) {
+    blocks.push({ type: 'pageBreak' });
+    blocks.push({ type: 'heading1', runs: [run(`广播时间线（${broadcastItems.length} 条）`)] });
+    let seq = 0;
+    let firstMonth = true;
+    for (const group of groupBroadcastsByMonth(broadcastItems)) {
+      blocks.push(firstMonth ? { type: 'heading2', runs: [run(group.month)] } : { type: 'heading1', runs: [run(group.month)] });
+      firstMonth = false;
+      for (const item of group.items) {
+        blocks.push(...broadcastItemToBlocks(item, { index: seq }));
+        seq += 1;
+      }
+    }
+  }
   if (subjectItems.length) {
     blocks.push({ type: 'pageBreak' });
     blocks.push({ type: 'heading1', runs: [run('书影音条目')] });
@@ -621,6 +739,7 @@ export function buildNotesDocx(items, options = {}) {
       items: list.length,
       noteItems: noteItems.length,
       subjectItems: subjectItems.length,
+      broadcastItems: broadcastItems.length,
       bytes: built.bytes.length,
       // 图片是链接而非内嵌 —— UI 要能如实说明这一点
       imageLinks: noteItems.reduce((n, it) => n + (it.images || []).length, 0),

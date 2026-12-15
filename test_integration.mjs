@@ -243,7 +243,7 @@ const allHeaders = [
 // ============================================================
 // I.1 只选择 CSV (spreadsheet)
 // ============================================================
-test('I.1 只选择 CSV 格式导出不发生异常', () => {
+await test('I.1 只选择 CSV 格式导出不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.SPREADSHEET]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -268,7 +268,7 @@ test('I.1 只选择 CSV 格式导出不发生异常', () => {
 // ============================================================
 // I.2 只选择 Notion CSV
 // ============================================================
-test('I.2 只选择 Notion CSV 格式导出不发生异常', () => {
+await test('I.2 只选择 Notion CSV 格式导出不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.NOTION]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -287,7 +287,7 @@ test('I.2 只选择 Notion CSV 格式导出不发生异常', () => {
 // ============================================================
 // I.3 只选择 JSON
 // ============================================================
-test('I.3 只选择 JSON 格式导出不发生异常', () => {
+await test('I.3 只选择 JSON 格式导出不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.JSON]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -307,7 +307,7 @@ test('I.3 只选择 JSON 格式导出不发生异常', () => {
 // ============================================================
 // I.4 只选择 XLSX
 // ============================================================
-test('I.4 只选择 XLSX 格式导出不发生异常', () => {
+await test('I.4 只选择 XLSX 格式导出不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.XLSX]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -342,7 +342,7 @@ test('I.4 只选择 XLSX 格式导出不发生异常', () => {
 // ============================================================
 // I.5 只选择 Obsidian
 // ============================================================
-test('I.5 只选择 Obsidian 格式导出不发生异常', () => {
+await test('I.5 只选择 Obsidian 格式导出不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.OBSIDIAN]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -378,7 +378,7 @@ test('I.5 只选择 Obsidian 格式导出不发生异常', () => {
 // ============================================================
 // I.6 同时选择全部格式
 // ============================================================
-test('I.6 同时选择全部格式导出不发生异常', () => {
+await test('I.6 同时选择全部格式导出不发生异常', () => {
   const selectedFormats = new Set([
     EXPORT_FORMATS.SPREADSHEET,
     EXPORT_FORMATS.NOTION,
@@ -405,7 +405,7 @@ test('I.6 同时选择全部格式导出不发生异常', () => {
 // ============================================================
 // I.7 空格式选择必须阻止导出
 // ============================================================
-test('I.7 空格式选择必须阻止导出', () => {
+await test('I.7 空格式选择必须阻止导出', () => {
   const selectedFormats = new Set([]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   assertThrows(
@@ -417,7 +417,7 @@ test('I.7 空格式选择必须阻止导出', () => {
 // ============================================================
 // I.8 Obsidian 输出为空数据时的处理
 // ============================================================
-test('I.8 Obsidian 空数据处理不发生异常', () => {
+await test('I.8 Obsidian 空数据处理不发生异常', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.OBSIDIAN]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -435,7 +435,7 @@ test('I.8 Obsidian 空数据处理不发生异常', () => {
 // ============================================================
 // I.9 多篇同名日记文件名不冲突
 // ============================================================
-test('I.9 多篇同名日记文件名不冲突', () => {
+await test('I.9 多篇同名日记文件名不冲突', () => {
   const sameTitleItems = [
     { title: '我的日记', media: 'note', mediaType: 'note', subjectId: '2001', link: 'https://www.douban.com/note/2001/', author: 'A', publishedAt: '2024-01-01', tags: [], bodyMarkdown: '# 日记1', bodyText: '日记1', images: [], videos: [], embeddedLinks: [], fetchStatus: 'completed', fetchError: '' },
     { title: '我的日记', media: 'note', mediaType: 'note', subjectId: '2002', link: 'https://www.douban.com/note/2002/', author: 'B', publishedAt: '2024-01-02', tags: [], bodyMarkdown: '# 日记2', bodyText: '日记2', images: [], videos: [], embeddedLinks: [], fetchStatus: 'completed', fetchError: '' },
@@ -461,7 +461,7 @@ test('I.9 多篇同名日记文件名不冲突', () => {
 // ============================================================
 // I.10 带特殊字符、换行和中文的日记标题及正文
 // ============================================================
-test('I.10 特殊字符和中文日记正文不丢失', () => {
+await test('I.10 特殊字符和中文日记正文不丢失', () => {
   const specialItem = {
     title: '测试"引号"和换行',
     media: 'note',
@@ -502,7 +502,7 @@ test('I.10 特殊字符和中文日记正文不丢失', () => {
 // ============================================================
 // I.11 XLSX ISBN 前导零保留（集成验证）
 // ============================================================
-test('I.11 XLSX ISBN 前导零集成验证', () => {
+await test('I.11 XLSX ISBN 前导零集成验证', () => {
   const isbnItems = [
     { title: 'ISBN 测试', media: 'book', mediaType: 'book', identifier: '0012345678905', subjectId: '1234567890', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' },
   ];
@@ -528,7 +528,7 @@ test('I.11 XLSX ISBN 前导零集成验证', () => {
 // ============================================================
 // I.12 混合书影音和日记数据导出
 // ============================================================
-test('I.12 混合书影音和日记数据导出', () => {
+await test('I.12 混合书影音和日记数据导出', () => {
   const selectedFormats = new Set([EXPORT_FORMATS.SPREADSHEET, EXPORT_FORMATS.OBSIDIAN]);
   const selectedFields = new Set(allHeaders.map((h) => h.key));
   const downloads = createDownloads(
@@ -571,11 +571,11 @@ const NOTE_A = {
 const NOTE_B = Object.assign({}, NOTE_A, { subjectId: '2002', title: '第二篇日记', bodyMarkdown: '第二篇\n正文。' });
 const BOOK_X = { media: 'book', subjectId: '100001', title: '三体', creators: '刘慈欣', link: 'https://book.douban.com/subject/100001/', status: '读过', fetchStatus: 'completed' };
 
-test('I.1 EXPORT_FORMATS 暴露 docx（新增格式没漏进枚举就等于面板里有选项但导出没实现）', () => {
+await test('I.1 EXPORT_FORMATS 暴露 docx（新增格式没漏进枚举就等于面板里有选项但导出没实现）', () => {
   assert.equal(EXPORT_FORMATS.DOCX, 'docx');
 });
 
-test('I.2 勾选 docx → 产出 .docx 字节（Uint8Array，以 PK 开头）', () => {
+await test('I.2 勾选 docx → 产出 .docx 字节（Uint8Array，以 PK 开头）', () => {
   const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['docx']));
   assert.ok(out.docx, `应含 docx 产物：${Object.keys(out).join(',')}`);
   assert.match(out.docx.fileName, /\.docx$/);
@@ -586,12 +586,12 @@ test('I.2 勾选 docx → 产出 .docx 字节（Uint8Array，以 PK 开头）', 
   assert.equal(out.docx.stats.noteItems, 2);
 });
 
-test('I.3 未勾选 docx → 完全不构造该产物（不为省内存而骗用户）', () => {
+await test('I.3 未勾选 docx → 完全不构造该产物（不为省内存而骗用户）', () => {
   const out = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet']));
   assert.equal(out.docx, undefined);
 });
 
-test('I.4 docx 包结构可解且含两篇标题', () => {
+await test('I.4 docx 包结构可解且含两篇标题', () => {
   const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['docx']));
   const parsed = parseZip(out.docx.content);
   assert.deepEqual(parsed.errors, []);
@@ -601,7 +601,7 @@ test('I.4 docx 包结构可解且含两篇标题', () => {
   assert.ok(!doc.includes('**箱子**'), 'Markdown 标记不应漏进 Word 正文');
 });
 
-test('I.5 多篇 Markdown 打成一个 zip（旧行为是 N 次下载 + 浏览器拦截）', () => {
+await test('I.5 多篇 Markdown 打成一个 zip（旧行为是 N 次下载 + 浏览器拦截）', () => {
   const out = createDownloads([NOTE_A, NOTE_B], 'note', 'note', defaultFields(), new Set(['obsidian']));
   const bundle = out.obsidian.bundle;
   assert.ok(bundle, '两篇以上应产出 bundle');
@@ -615,13 +615,13 @@ test('I.5 多篇 Markdown 打成一个 zip（旧行为是 N 次下载 + 浏览�
   assert.match(readme, /解压后/);
 });
 
-test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退）', () => {
+await test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退）', () => {
   const out = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['obsidian']));
   assert.equal(out.obsidian.bundle, null);
   assert.equal(out.obsidian.files.length, 1);
 });
 
-test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含', () => {
+await test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含', () => {
   const noteOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet', 'notion']));
   const noteCsv = noteOut.spreadsheet.content;
   assert.match(noteCsv, /正文 \/ Body/, '日记 CSV 表头应含正文列');
@@ -633,14 +633,14 @@ test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含'
   assert.ok(!/标签 \/ Tags/.test(bookOut.notion.content), '书影音 Notion 不应出现空的标签列');
 });
 
-test('I.8 用户取消勾选"正文"后，正文列就真的不出现（勾选集必须参与过滤）', () => {
+await test('I.8 用户取消勾选"正文"后，正文列就真的不出现（勾选集必须参与过滤）', () => {
   const picked = new Set(FIELD_SCHEMA_FOR_TEST.filter((id) => id !== 'bodyMarkdown'));
   const out = createDownloads([NOTE_A], 'note', 'note', picked, new Set(['spreadsheet']));
   assert.ok(!/正文 \/ Body/.test(out.spreadsheet.content), '取消勾选后仍导出正文 = 字段选择形同虚设');
   assert.match(out.spreadsheet.content, /三体|标题 \/ Name/);
 });
 
-test('I.9 混排（日记+书影音）时 Word 文档分两节且统计正确', () => {
+await test('I.9 混排（日记+书影音）时 Word 文档分两节且统计正确', () => {
   const out = createDownloads([NOTE_A, BOOK_X], 'mixed', 'doulist', defaultFields(), new Set(['docx']));
   const parsed = parseZip(out.docx.content);
   const doc = zipEntryText(parsed, 'word/document.xml');
@@ -650,7 +650,7 @@ test('I.9 混排（日记+书影音）时 Word 文档分两节且统计正确', 
   assert.equal(out.docx.stats.subjectItems, 1);
 });
 
-test('I.10 空格式集合/空字段仍然抛错（回归保护）', () => {
+await test('I.10 空格式集合/空字段仍然抛错（回归保护）', () => {
   assert.throws(() => createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set()), /至少需要选择一个导出格式/);
   assert.throws(() => createDownloads([NOTE_A], 'note', 'note', new Set(), new Set(['docx'])), /至少需要选择一个字段/);
 });

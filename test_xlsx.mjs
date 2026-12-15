@@ -93,7 +93,7 @@ const headers = [
 console.log('\n===== XLSX 真实解析测试（SheetJS）=====\n');
 
 // --- X.1 ISBN 前导零保留 ---
-test('X.1 ISBN 0012345678905 保留原字符串', () => {
+await test('X.1 ISBN 0012345678905 保留原字符串', () => {
   const rows = [
     {
       title: '测试图书',
@@ -124,7 +124,7 @@ test('X.1 ISBN 0012345678905 保留原字符串', () => {
 });
 
 // --- X.2 长数字字符串不丢精度 ---
-test('X.2 长数字 Subject ID 不丢精度', () => {
+await test('X.2 长数字 Subject ID 不丢精度', () => {
   const rows = [
     {
       title: '长 ID 测试',
@@ -149,7 +149,7 @@ test('X.2 长数字 Subject ID 不丢精度', () => {
 });
 
 // --- X.3 中文书名正确 ---
-test('X.3 中文书名正确', () => {
+await test('X.3 中文书名正确', () => {
   const rows = [
     {
       title: '平凡的世界',
@@ -175,7 +175,7 @@ test('X.3 中文书名正确', () => {
 });
 
 // --- X.4 日文书名正确 ---
-test('X.4 日文书名正确', () => {
+await test('X.4 日文书名正确', () => {
   const rows = [
     {
       title: '吾輩は猫である',
@@ -200,7 +200,7 @@ test('X.4 日文书名正确', () => {
 });
 
 // --- X.5 特殊字符 A&B 正确 ---
-test('X.5 特殊字符 A&B 正确', () => {
+await test('X.5 特殊字符 A&B 正确', () => {
   const rows = [
     {
       title: 'A&B 测试',
@@ -225,7 +225,7 @@ test('X.5 特殊字符 A&B 正确', () => {
 });
 
 // --- X.6 带引号的文本正确 ---
-test('X.6 带引号的文本正确', () => {
+await test('X.6 带引号的文本正确', () => {
   const rows = [
     {
       title: '带"引号"的书名',
@@ -250,7 +250,7 @@ test('X.6 带引号的文本正确', () => {
 });
 
 // --- X.7 多行简评正确 ---
-test('X.7 多行简评正确', () => {
+await test('X.7 多行简评正确', () => {
   const rows = [
     {
       title: '多行测试',
@@ -277,7 +277,7 @@ test('X.7 多行简评正确', () => {
 });
 
 // --- X.8 空字段正确 ---
-test('X.8 空字段正确', () => {
+await test('X.8 空字段正确', () => {
   const rows = [
     {
       title: '空字段测试',
@@ -307,7 +307,7 @@ test('X.8 空字段正确', () => {
 // 旧断言要求读回来以单引号开头 —— 那是**破坏用户数据**：豆瓣书名/片名确实有以 - 开头的
 // （如 `-（负一）`、乐队列），加前缀后标题、ISBN 全错，且 t="str" 单元格没有 <f> 本身不合法。
 // 新语义：文本走共享字符串 t="s"，值**原样**保存、且解析库不会把它求值成数字/公式。
-test('X.9 以 = + - @ 开头的文本原样保存且不被求值成公式', () => {
+await test('X.9 以 = + - @ 开头的文本原样保存且不被求值成公式', () => {
   const dangerousValues = ['=1+1', '+100', '-50', '@SUM(A1)', '\tcmd'];
 
   for (const dangerous of dangerousValues) {
@@ -341,7 +341,7 @@ test('X.9 以 = + - @ 开头的文本原样保存且不被求值成公式', () =
 });
 
 // --- X.9b 直接校验 XML：文本单元格一律 t="s"，不再出现 t="str" ---
-test('X.9b 文本单元格类型为 t="s"，共享字符串值原样（无单引号前缀）', () => {
+await test('X.9b 文本单元格类型为 t="s"，共享字符串值原样（无单引号前缀）', () => {
   const rows = [{ title: '=1+1', mediaType: 'book' }];
   const bytes = buildXlsx(rows, headers);
   const xml = extractPart(bytes, 'xl/worksheets/sheet1.xml');
@@ -353,7 +353,7 @@ test('X.9b 文本单元格类型为 t="s"，共享字符串值原样（无单引
 });
 
 // --- X.9c 首尾空格必须保留（P1-7：xml:space="preserve"） ---
-test('X.9c 首尾空格与换行不得被吞掉', () => {
+await test('X.9c 首尾空格与换行不得被吞掉', () => {
   const rows = [{ title: '  带前后空格  ', mediaType: 'book\n第二行' }];
   const data = parseXlsxDataUrl(buildXlsx(rows, headers));
   assertEqual(data[1][0], '  带前后空格  ', '标题首尾空格应保留');
@@ -361,7 +361,7 @@ test('X.9c 首尾空格与换行不得被吞掉', () => {
 });
 
 // --- X.9d sst 的 count 是引用总数、uniqueCount 是去重条目数（P1-7） ---
-test('X.9d sharedStrings 的 count/uniqueCount 语义正确', () => {
+await test('X.9d sharedStrings 的 count/uniqueCount 语义正确', () => {
   const dup = '重复标题';
   const rows = [
     { title: dup, mediaType: 'book' },
@@ -382,7 +382,7 @@ test('X.9d sharedStrings 的 count/uniqueCount 语义正确', () => {
 });
 
 // --- X.9e <dimension ref> 必须是 A1:xxN 区间写法 ---
-test('X.9e dimension ref 使用冒号分隔的完整区间', () => {
+await test('X.9e dimension ref 使用冒号分隔的完整区间', () => {
   const rows = [{ title: 'a', mediaType: 'book' }, { title: 'b', mediaType: 'movie' }];
   const xml = extractPart(buildXlsx(rows, headers), 'xl/worksheets/sheet1.xml');
   const m = xml.match(/<dimension ref="([^"]+)"\/>/);
@@ -392,7 +392,7 @@ test('X.9e dimension ref 使用冒号分隔的完整区间', () => {
 });
 
 // --- X.10 超过 26 列正确 ---
-test('X.10 超过 26 列正确', () => {
+await test('X.10 超过 26 列正确', () => {
   // 构建 30 个表头
   const manyHeaders = [];
   for (let i = 0; i < 30; i++) {
@@ -415,7 +415,7 @@ test('X.10 超过 26 列正确', () => {
 });
 
 // --- X.11 大量图书数据正确 ---
-test('X.11 大量图书数据正确', () => {
+await test('X.11 大量图书数据正确', () => {
   const rows = [];
   for (let i = 0; i < 100; i++) {
     rows.push({
@@ -446,7 +446,7 @@ test('X.11 大量图书数据正确', () => {
 });
 
 // --- X.12 数值字段正确 ---
-test('X.12 数值字段（评分）正确使用数值单元格', () => {
+await test('X.12 数值字段（评分）正确使用数值单元格', () => {
   const rows = [
     {
       title: '数值测试',
@@ -473,7 +473,7 @@ test('X.12 数值字段（评分）正确使用数值单元格', () => {
 });
 
 // --- X.13 XLSX 文件结构合法 ---
-test('X.13 XLSX ZIP 文件结构合法', () => {
+await test('X.13 XLSX ZIP 文件结构合法', () => {
   const rows = [
     {
       title: '结构测试',
@@ -530,7 +530,7 @@ function dataUrlToBytesForNegative(input) {
 }
 
 // --- X.14 损坏 entry 数据导致 CRC32 不匹配应被拒绝 ---
-test('X.14 修改 entry 数据导致 CRC32 不匹配应被拒绝', () => {
+await test('X.14 修改 entry 数据导致 CRC32 不匹配应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);
@@ -545,7 +545,7 @@ test('X.14 修改 entry 数据导致 CRC32 不匹配应被拒绝', () => {
 });
 
 // --- X.15 修改 local header CRC32 应被拒绝 ---
-test('X.15 修改 local header CRC32 应被拒绝', () => {
+await test('X.15 修改 local header CRC32 应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);
@@ -558,7 +558,7 @@ test('X.15 修改 local header CRC32 应被拒绝', () => {
 });
 
 // --- X.16 修改 central directory CRC32 应被拒绝 ---
-test('X.16 修改 central directory CRC32 应被拒绝', () => {
+await test('X.16 修改 central directory CRC32 应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);
@@ -576,7 +576,7 @@ test('X.16 修改 central directory CRC32 应被拒绝', () => {
 });
 
 // --- X.17 修改 entry offset 应被拒绝 ---
-test('X.17 修改 entry offset 应被拒绝', () => {
+await test('X.17 修改 entry offset 应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);
@@ -592,7 +592,7 @@ test('X.17 修改 entry offset 应被拒绝', () => {
 });
 
 // --- X.18 修改文件名长度应被拒绝 ---
-test('X.18 修改文件名长度应被拒绝', () => {
+await test('X.18 修改文件名长度应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);
@@ -605,7 +605,7 @@ test('X.18 修改文件名长度应被拒绝', () => {
 });
 
 // --- X.19 修改 EOCD 信息应被拒绝 ---
-test('X.19 修改 EOCD 条目数应被拒绝', () => {
+await test('X.19 修改 EOCD 条目数应被拒绝', () => {
   const rows = [{ title: '测试', mediaType: 'book', status: '读过', identifier: '', subjectId: '', link: '', doubanRating: '', myRating: '', publishedAt: '', price: '', year: '', comment: '' }];
   const dataUrl = buildXlsx(rows, headers);
   const bytes = dataUrlToBytesForNegative(dataUrl);

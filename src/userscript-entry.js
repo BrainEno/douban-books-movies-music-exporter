@@ -38,6 +38,29 @@ import {
   PARSE_STATUS,
 } from './note-parser.mjs';
 
+// 第 5 轮：广播（Broadcast / 动态）导出。
+// 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
+// 有 DOM 参与的逻辑要能脱离浏览器测试，否则"改版了"只能靠人肉打开页面发现。
+import {
+  parseBroadcastItems,
+  detectBroadcastListPage,
+  broadcastStateKey,
+} from './broadcast-parser.mjs';
+import {
+  TIME_FILTER_MODES,
+  TIME_FILTER_OPTIONS,
+  createDateFilter,
+} from './time-filter.mjs';
+import {
+  readTimeFilterParams,
+  applyTimeFilterParams,
+  summarizeBroadcastPage,
+  mergeBroadcastPage,
+  selectBroadcastExportItems,
+  broadcastProgressLine,
+  decideBroadcastStop,
+} from './broadcast-flow.mjs';
+
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
 import {
@@ -61,6 +84,7 @@ import {
   isBlockedError,
   itemStateKey,
   withMediaTypeAliases,
+  BROADCAST_FIELD_SCHEMA,
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
@@ -97,6 +121,8 @@ import {
   openDialog,
   createCheckboxList,
   createSelectionMemory,
+  resolveFormatSelection,
+  normalizeLegacyFormatSelection,
   CLOSE_REASON,
 } from './dialog.mjs';
 
@@ -123,8 +149,23 @@ import {
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
+    // 格式偏好的结构版本（与字段偏好分开算）：v2 起用 {schemaVersion, values} 存
+    const FORMAT_PREF_VERSION = 2;
+    // 旧版写进 localStorage 的格式值 → 现在的键。改名不迁移就等于偷偷丢掉用户偏好。
+    const FORMAT_VALUE_ALIASES = {
+      csv: EXPORT_FORMATS.SPREADSHEET,
+      excel: EXPORT_FORMATS.XLSX,
+      markdown: EXPORT_FORMATS.OBSIDIAN,
+      md: EXPORT_FORMATS.OBSIDIAN,
+      word: EXPORT_FORMATS.DOCX,
+      all: EXPORT_FORMATS.ALL,
+    };
     const REQUEST_TIMEOUT_MS = 2e4;
     const DOWNLOAD_URL_KEEP_MS = 5 * 60 * 1e3;
+    // 交付完成后的回收宽限：blob: URL 在 a.click() 时已交给浏览器下载管理器，
+    // 但"点击后立刻 revoke"在部分浏览器上会让下载静默失败 —— 留 15 秒，
+    // 既不像 5 分钟那样长期占着整篇文本，也不会把下载掐断。
+    const OBJECT_URL_RELEASE_GRACE_MS = 15e3;
     let lastRequestAt = 0;
     // 本轮抓取的控制面：runExport 开始时创建，结束时清空。
     // 之所以放模块作用域，是因为"取消"必须由面板上的按钮（在抓取循环之外）触发。
@@ -180,11 +221,44 @@ import {
         statusCollect: "\u65E5\u8BB0",
         statusWish: "\u65E5\u8BB0",
         iconColor: "#9b59b6"
+      },
+      // 广播 = 豆瓣「动态」时间线（/people/<user>/statuses）。
+      // 它没有"想读/读过"这类状态，所以 collectText 与 wishText 同值，
+      // 与 note 一致地占位，避免调用方再写一套分支。
+      broadcast: {
+        key: "broadcast",
+        host: "www.douban.com",
+        collectText: "\u5BFC\u51FA\u6211\u7684\u5E7F\u64AD",
+        wishText: "\u5BFC\u51FA\u6211\u7684\u5E7F\u64AD",
+        statusCollect: "\u5E7F\u64AD",
+        statusWish: "\u5E7F\u64AD",
+        iconColor: "#41ad6c"
       }
     };
     const ACTIVE_OBJECT_URLS = [];
     function sleep(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    // ---------- 导航收敛点 ----------
+    // 旧代码有 9 处散落的 location.href = ...，实际代价有两个：
+    //   1. "跳转前先落盘 / 用户已停止就不该再跳"这类保护要改 9 个地方，
+    //      漏一处就变成"点了停止却还是翻到下一页"；
+    //   2. 测试里看不见脚本准备跳去第几页 —— jsdom 的 window.location 与
+    //      Location.prototype.href 都不可重定义（实测抛 Cannot redefine property），
+    //      于是翻页链路只能靠状态文案猜。
+    // 现在统一走 navigateTo()：跳转行为完全不变，只多一个只读观察点
+    // （宿主可注入 window.__dbxOnNavigate 记录目标；未注入时零副作用）。
+    let lastNavigation = "";
+    function navigateTo(url, why = "") {
+      lastNavigation = url;
+      if (typeof window !== "undefined" && typeof window.__dbxOnNavigate === "function") {
+        try {
+          window.__dbxOnNavigate(url, why);
+        } catch (_) {
+          // 观察点抛错绝不能拦住跳转：那是用户的正常操作路径
+        }
+      }
+      location.href = url;
     }
     function isHomepage() {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/?$/.test(location.pathname);
@@ -201,8 +275,11 @@ import {
     function isNotePage() {
       return location.hostname === "www.douban.com" && /^\/note\/\d+\/?/.test(location.pathname);
     }
+    function isBroadcastListPage() {
+      return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/statuses\/?/.test(location.pathname);
+    }
     function isSupportedExportPage() {
-      return isMediaListPage() || isDoulistPage() || isNoteListPage();
+      return isMediaListPage() || isDoulistPage() || isNoteListPage() || isBroadcastListPage();
     }
     function isExportMode() {
       const params = new URLSearchParams(location.search);
@@ -228,11 +305,13 @@ import {
       if (location.hostname.startsWith("movie.")) return "movie";
       if (location.hostname.startsWith("music.")) return "music";
       if (isNoteListPage() || isNotePage()) return "note";
+      if (isBroadcastListPage()) return "broadcast";
       return "mixed";
     }
     function getListModeFromUrl() {
       if (isDoulistPage()) return "doulist";
       if (isNoteListPage() || isNotePage()) return "note";
+      if (isBroadcastListPage()) return "broadcast";
       return location.pathname.includes("/wish") ? "wish" : "collect";
     }
     function getSourceIdFromUrl() {
@@ -330,24 +409,55 @@ import {
         }
       );
     }
-    function registerObjectUrl(url) {
+    // Blob URL 的生命周期集中在这里，原因有两个：
+    //   1. 一篇日记一个 URL 的做法在 100 篇时会留下 100 个活引用（每篇都持有整份文本），
+    //      而打成交付包时**根本用不到**它们；
+    //   2. 定时器必须可撤销，否则"下载完 → 立刻 revoke"会让用户在 5 分钟内
+    //      无法用 delivered[] 里的链接重新点一次保存。
+    // 释放策略：创建时挂一个兜底定时器（DOWNLOAD_URL_KEEP_MS），
+    // 交付完成后用 releaseObjectUrl(宽限) 提前回收。两个定时器都幂等。
+    const OBJECT_URL_TIMERS = new Map();
+    let objectUrlSeq = 0;
+    function registerObjectUrl(url, keepMs) {
       ACTIVE_OBJECT_URLS.push(url);
-      setTimeout(() => {
-        try {
-          URL.revokeObjectURL(url);
-        } catch (_) {
-        }
-        const index = ACTIVE_OBJECT_URLS.indexOf(url);
-        if (index >= 0) ACTIVE_OBJECT_URLS.splice(index, 1);
-      }, DOWNLOAD_URL_KEEP_MS);
+      const timer = setTimeout(() => releaseObjectUrl(url), keepMs || DOWNLOAD_URL_KEEP_MS);
+      OBJECT_URL_TIMERS.set(url, timer);
+      return url;
     }
+    /**
+     * 释放一个 Blob URL。重复调用安全（已释放的 URL 再 revoke 不会报错，
+     * 但注册表必须只有一份，否则 beforeunload 会翻找空位）。
+     * @param {string} url @param {number} [graceMs] 延迟释放，给浏览器把下载接走的时间
+     */
+    function releaseObjectUrl(url, graceMs) {
+      if (graceMs > 0) {
+        // 已排队的释放不重复排队
+        if (PENDING_RELEASES.has(url)) return;
+        PENDING_RELEASES.add(url);
+        setTimeout(() => {
+          PENDING_RELEASES.delete(url);
+          releaseObjectUrl(url);
+        }, graceMs);
+        return;
+      }
+      const timer = OBJECT_URL_TIMERS.get(url);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        OBJECT_URL_TIMERS.delete(url);
+      }
+      PENDING_RELEASES.delete(url);
+      const index = ACTIVE_OBJECT_URLS.indexOf(url);
+      if (index >= 0) ACTIVE_OBJECT_URLS.splice(index, 1);
+      try {
+        URL.revokeObjectURL(url);
+      } catch (_) {
+        // 隐私模式/已失效：不影响导出结果，只是回收失败
+      }
+    }
+    const PENDING_RELEASES = new Set();
     window.addEventListener("beforeunload", () => {
-      ACTIVE_OBJECT_URLS.forEach((url) => {
-        try {
-          URL.revokeObjectURL(url);
-        } catch (_) {
-        }
-      });
+      // 页面要走了：把所有还活着的 URL 一次性回收（含已排队的兜底定时器）
+      ACTIVE_OBJECT_URLS.slice().forEach((url) => releaseObjectUrl(url));
       ACTIVE_OBJECT_URLS.length = 0;
     });
     function loadCollapsedState(storageKey, defaultCollapsed = false) {
@@ -412,6 +522,11 @@ import {
       ["obsidian", "\u53EA\u5BFC\u51FA Obsidian Markdown"],
       ["json", "\u53EA\u5BFC\u51FA\u539F\u59CB JSON"],
     ];
+    /** 面板选项 value → 中文标签（提示文案用，别让提示里出现 "spreadsheet"） */
+    function labelForFormat(key) {
+      const hit = PANEL_FORMAT_OPTIONS.find((pair) => pair[0] === key);
+      return hit ? hit[1] : String(key || "");
+    }
     function formatSelectOptions() {
       return PANEL_FORMAT_OPTIONS.map(
         (pair) =>
@@ -508,6 +623,10 @@ import {
         expandedPadding: "14px"
       });
       return overlay;
+    }
+    function readOverlayStatus() {
+      const el = qs("#douban-media-export-status");
+      return el ? String(el.textContent || "") : "";
     }
     function setOverlayStatus(message) {
       const overlay = ensureOverlay();
@@ -719,9 +838,31 @@ import {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people2)}/notes`);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people2, media: "note", mode: "note", format });
-        location.href = url.toString();
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
       buttonsWrap.appendChild(noteBtn);
+      // 广播入口与日记并列：同一张人主页，两类内容各自成流程
+      const broadcastConf = MEDIA.broadcast;
+      const broadcastBtn = document.createElement("button");
+      broadcastBtn.type = "button";
+      broadcastBtn.style.cssText = `
+      border:none;
+      background:${broadcastConf.iconColor};
+      color:#fff;
+      padding:8px 10px;
+      border-radius:6px;
+      cursor:pointer;
+      margin-top:4px;
+    `;
+      broadcastBtn.textContent = broadcastConf.collectText;
+      broadcastBtn.addEventListener("click", () => {
+        const format = select?.value || EXPORT_FORMATS.ALL;
+        const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/statuses`);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, { sourceId: people, media: "broadcast", mode: "broadcast", format });
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      });
+      buttonsWrap.appendChild(broadcastBtn);
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -752,7 +893,7 @@ import {
       const button = qs("#douban-doulist-export-button", panelBody);
       button?.addEventListener("click", () => {
         const format = select?.value || EXPORT_FORMATS.ALL;
-        location.href = buildDoulistExportLink(format);
+        navigateTo(buildDoulistExportLink(format), "\u9762\u677F\u6309\u94AE");
       });
     }
     function injectNoteLinks() {
@@ -786,7 +927,89 @@ import {
         const url = new URL(location.href);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people, media: "note", mode: "note", format });
-        location.href = url.toString();
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      });
+    }
+    // 时间范围选项来自 src/time-filter.mjs 的 TIME_FILTER_OPTIONS —— UI 与数据层共用一份，
+    // 否则加了新模式却忘了加选项，用户永远选不到（或反过来选了个数据层不认的值）。
+    function timeRangeSelectOptions() {
+      return TIME_FILTER_OPTIONS.map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+    }
+    function yearOptions() {
+      const nowYear = new Date().getFullYear();
+      const list = [];
+      for (let y = nowYear; y >= 2005; y -= 1) list.push(`<option value="${y}">${y}</option>`);
+      return list.join("");
+    }
+    function injectBroadcastLinks() {
+      const people = getPeopleIdFromUrl();
+      if (!people) return;
+      const panel = createFloatingPanel();
+      const panelTitle = qs("#douban-media-export-panel-title", panel);
+      const panelBody = qs("#douban-media-export-panel-body", panel);
+      if (panelTitle) panelTitle.textContent = "豆瓣广播导出";
+      if (!panelBody) return;
+      panelBody.innerHTML = `
+      <div style="color:#666;margin-bottom:10px;">
+        导出你的豆瓣广播（动态时间线）。<br>正文、图片、转播、关联的书影音条目与内嵌链接都会保留。
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">时间范围</label>
+      <select id="douban-broadcast-time-range"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+        ${timeRangeSelectOptions()}
+      </select>
+      <div id="douban-broadcast-time-extra" style="display:none;margin-bottom:10px;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">年份</label>
+        <select id="douban-broadcast-year"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${yearOptions()}
+        </select>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">起始日期（可留空）</label>
+        <input id="douban-broadcast-from" type="text" placeholder="2024-01-01"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">结束日期（可留空）</label>
+        <input id="douban-broadcast-to" type="text" placeholder="2024-12-31"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box;">
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
+      <select id="douban-media-export-format"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
+        ${formatSelectOptions()}
+      </select>
+
+      <button id="douban-broadcast-export-button"
+              style="width:100%;border:none;background:#41ad6c;color:#fff;padding:9px 10px;border-radius:6px;cursor:pointer;">
+        导出我的广播
+      </button>
+    `;
+      const select = qs("#douban-media-export-format", panelBody);
+      const range = qs("#douban-broadcast-time-range", panelBody);
+      const extra = qs("#douban-broadcast-time-extra", panelBody);
+      const sync = () => {
+        // 「最近一年 / 最近三年」不需要额外输入，其余模式才展开子控件
+        const need = range?.value === TIME_FILTER_MODES.YEAR || range?.value === TIME_FILTER_MODES.CUSTOM;
+        if (extra) extra.style.display = need ? "block" : "none";
+      };
+      range?.addEventListener("change", sync);
+      sync();
+      qs("#douban-broadcast-export-button", panelBody)?.addEventListener("click", () => {
+        const url = new URL(location.href);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, {
+          sourceId: people,
+          media: "broadcast",
+          mode: "broadcast",
+          format: select?.value || EXPORT_FORMATS.ALL,
+        });
+        applyTimeFilterParams(url, {
+          mode: range?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-broadcast-year", panelBody)?.value,
+          from: qs("#douban-broadcast-from", panelBody)?.value,
+          to: qs("#douban-broadcast-to", panelBody)?.value,
+        });
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
     }
     function buildEmptyItem(media, mode, statusText, overrides = {}) {
@@ -1745,6 +1968,7 @@ import {
       );
     }
     function createBlobUrl(content, mimeType) {
+      objectUrlSeq += 1;
       const blob = new Blob(
         [content],
         {
@@ -1816,19 +2040,33 @@ import {
         // 逐篇下载在 100 篇的日记上要发 100 次请求、耗 80 秒，还会被
         // 浏览器的"该网站想要下载多个文件"拦下来 —— 用户根本不知道少了什么。
         const bundle = pureDownloads.obsidian.bundle;
-        downloads.obsidian = {
-          bundle: bundle
-            ? {
-                fileName: bundle.fileName,
-                url: createBlobUrl(bundle.content, "application/zip"),
-              }
-            : null,
-          files: (pureDownloads.obsidian.files || []).map((f) => ({
-            fileName: f.fileName,
-            url: createBlobUrl(f.content, "text/markdown;charset=utf-8;"),
-          })),
-          count: pureDownloads.obsidian.count || 0,
-        };
+        const looseFiles = pureDownloads.obsidian.files || [];
+        if (bundle) {
+          // 多篇 → 只有一个交付物（zip）。
+          // 旧实现在这里**照样**给每篇 .md 建一个 Blob URL：100 篇就是 100 个
+          // 活引用、100 份整篇文本的内存，而一个都不会被点。
+          // E2E 现在统计 URL 创建次数（不是下载次数），所以这种"顺手多建"会被抓。
+          downloads.obsidian = {
+            bundle: {
+              fileName: bundle.fileName,
+              url: createBlobUrl(bundle.content, "application/zip"),
+            },
+            files: [],
+            fileCount: looseFiles.length,
+            count: pureDownloads.obsidian.count || looseFiles.length,
+          };
+        } else {
+          // 单篇 → 直接下载那个 .md，不套 zip（用户拿到就能用，多一层解压是负体验）
+          downloads.obsidian = {
+            bundle: null,
+            files: looseFiles.map((f) => ({
+              fileName: f.fileName,
+              url: createBlobUrl(f.content, "text/markdown;charset=utf-8;"),
+            })),
+            fileCount: looseFiles.length,
+            count: pureDownloads.obsidian.count || looseFiles.length,
+          };
+        }
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.DOCX) && pureDownloads.docx) {
@@ -1869,6 +2107,17 @@ import {
       // 漏掉这一步的后果很隐蔽：表头过滤是 selectedFields.has(id)，
       // 对话框里没有这个 id ⇒ 永远勾不上 ⇒ 新增的正文列在真实流程里被静默过滤掉，
       // 单元测试（selectedFields=null）全绿而线上等于没修。
+      if (selectedMedia === "broadcast") {
+        // 与日记同样的教训：对话框里没有这个 id ⇒ 永远勾不上 ⇒ 广播正文列
+        // 在真实流程里被表头过滤静默吃掉，而单测（selectedFields=null）全绿。
+        BROADCAST_FIELD_SCHEMA.forEach((f) => {
+          options.push({
+            key: f.id,
+            label: `${f.label}（广播）`,
+            required: f.id === "bodyMarkdown",
+          });
+        });
+      }
       if (selectedMedia === "note") {
         NOTE_FIELD_SCHEMA.forEach((f) => {
           options.push({
@@ -1951,27 +2200,65 @@ import {
         });
       });
     }
-    function promptFormatSelection(defaultFormat) {
+    function promptFormatSelection(explicitFormat, options = {}) {
       return new Promise((resolve) => {
         const allKeys = FORMAT_OPTIONS.map((o) => o.key);
         const memory = createSelectionMemory(prefStorage(), {
           key: FORMAT_PREF_KEY,
-          schemaVersion: FIELD_PREF_VERSION,
+          // 格式偏好独立计版本：加一种格式（如 docx）不该把用户的字段勾选一起作废
+          schemaVersion: FORMAT_PREF_VERSION,
         });
         const remembered = memory.load(allKeys);
-        const initial = remembered.ok
-          ? remembered.values
-          : new Set(defaultFormat === EXPORT_FORMATS.ALL ? allKeys : [defaultFormat]);
+        // 旧版在这个 key 里写过裸数组/逗号串/单字符串/已改名的格式值。
+        // 只认 v2 结构的话，升级后用户会发现"我上次只勾 Notion，这次又变成全勾了"。
+        let legacy = [];
+        if (!remembered.ok && remembered.reason !== "no-storage") {
+          try {
+            const raw = prefStorage() && prefStorage().getItem(FORMAT_PREF_KEY);
+            legacy = normalizeLegacyFormatSelection(raw, allKeys, FORMAT_VALUE_ALIASES);
+          } catch (_) {
+            legacy = [];
+          }
+        }
+        // 面板下拉传进来的值是**用户本次的明确意图**，优先级高于历史。
+        // 旧实现反过来（有历史就无条件用历史）：选「只导出 Notion CSV」却按上次记录
+        // 勾上 6 个格式，等于"点一个格式结果下了一堆文件"。
+        // 例外：面板的 "all" 是下拉框的**初始默认值**（多数人根本没碰过它），
+        // 把它当成明确意图会让"记住上次格式"永远失效 —— 所以 all 不覆盖历史，
+        // 但提示语必须说清楚现在勾的是上次的集合（并给「全选」入口，见下面的 toolbar）。
+        const panelChoice = explicitFormat === EXPORT_FORMATS.ALL ? null : explicitFormat;
+        const resolved = resolveFormatSelection({
+          allKeys,
+          explicit: panelChoice,
+          remembered: remembered.ok ? remembered.values : null,
+          legacy,
+          defaults: () => (explicitFormat === EXPORT_FORMATS.ALL ? new Set(allKeys) : new Set(allKeys)),
+        });
+        const initial = resolved.values;
+        const notice = document.createElement("p");
+        notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
+        notice.textContent =
+          resolved.source === "explicit"
+            ? `\u5DF2\u6309\u4F60\u5728\u9762\u677F\u91CC\u7684\u9009\u62E9\uFF1A${labelForFormat(explicitFormat)}\u3002\u8FD9\u91CC\u53EF\u4EE5\u518D\u52A0\u5176\u4ED6\u683C\u5F0F\u3002`
+            : resolved.source === "history"
+            ? explicitFormat === EXPORT_FORMATS.ALL
+              ? `\u9762\u677F\u9009\u4E86\u300C\u5168\u90E8\u5BFC\u51FA\u300D\uFF0C\u4F46\u6CBF\u7528\u4E0A\u6B21\u8BB0\u5F55\u7684 ${resolved.values.size} \u9879\uFF1B\u9700\u8981\u5168\u90E8\u8BF7\u70B9\u300C\u5168\u9009\u300D\u3002`
+              : "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u683C\u5F0F\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002"
+            : resolved.source === "legacy"
+            ? "\u5DF2\u4ECE\u65E7\u7248\u8BB0\u5F55\u6062\u590D\u683C\u5F0F\u9009\u62E9\uFF08\u65B0\u7248\u683C\u5F0F\u5217\u8868\u5DF2\u66F4\u65B0\uFF0C\u65E0\u6548\u9879\u5DF2\u5FFD\u7565\uFF09\u3002"
+            : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
         const group = createCheckboxList(document, {
           options: FORMAT_OPTIONS,
           checked: [...initial],
-          showToolbar: false,
+          // 开「全选/反选」工具条：面板选了「全部导出」而这里按记忆只勾了一部分时，
+          // 用户可以一键补齐，而不是逐个点。
+          showToolbar: true,
         });
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description:
             FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
-          contentNodes: [group.container],
+          contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
@@ -1982,6 +2269,9 @@ import {
               resolve(null);
               return;
             }
+            // selectedValues() 只反映**当前勾选项**：用户在本次取消勾选的格式
+            // 不会被历史重新塞回来（旧实现里 initial 来自历史，用户清空后又被 save 回去，
+            // 表现是"勾不掉"）。
             const selected = new Set(group.selectedValues());
             if (selected.size === 0) {
               // 一个都没勾 = 没有可生成的文件，按"取消"处理并给状态提示
@@ -2099,8 +2389,9 @@ import {
                 format: fmt,
                 fileName: entry.bundle.fileName,
                 url: entry.bundle.url,
-                note: `${entry.count || (entry.files || []).length} \u7BC7\u65E5\u8BB0\u5DF2\u6253\u5305`,
+                note: `${entry.count || entry.fileCount || 0} \u7BC7\u5DF2\u6253\u5305`,
               });
+              releaseObjectUrl(entry.bundle.url, OBJECT_URL_RELEASE_GRACE_MS);
               await sleep(600);
               continue;
             }
@@ -2109,6 +2400,7 @@ import {
               if (!file || !file.url) continue;
               triggerDownload(file.url, file.fileName);
               delivered.push({ format: fmt, fileName: file.fileName, url: file.url });
+              releaseObjectUrl(file.url, OBJECT_URL_RELEASE_GRACE_MS);
               // 只有一篇时这里不会循环多次；多篇且无 zip 是异常兜底路径
               await sleep(400);
             }
@@ -2117,6 +2409,7 @@ import {
           if (!entry.url) continue;
           triggerDownload(entry.url, entry.fileName);
           delivered.push({ format: fmt, fileName: entry.fileName, url: entry.url });
+          releaseObjectUrl(entry.url, OBJECT_URL_RELEASE_GRACE_MS);
           await sleep(1200);
         }
       } catch (error) {
@@ -2135,6 +2428,13 @@ import {
 \u539F\u59CB\u6761\u76EE\u6570\uFF1A${items.length}${failedCount ? `\uFF08\u5176\u4E2D ${failedCount} \u6761\u6293\u53D6\u5931\u8D25\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\uFF09` : ""}
 \u751F\u6210\u6587\u4EF6\u6570\uFF1A${delivered.length}${storageNotice ? "\n" + storageNotice : ""}`
       );
+      // 完成态也要说明"为什么到这里就停了"：早停（时间范围下界）与翻到底
+      // 对用户的含义完全不同，只写"导出完成"会让人以为拿到了整条时间线。
+      if (!partial && options && options.reason) {
+        setOverlayStatus(
+          `${readOverlayStatus()}\n说明：${options.reason}`
+        );
+      }
       let renderError = null;
       try {
         renderRedownloadLinks(delivered);
@@ -2172,6 +2472,167 @@ import {
         );
       }
     }
+    // ============================================================
+    // 广播（动态）导出流程
+    //
+    // 为什么独立成一条流程：广播列表页**自带全文**，不需要像书影音那样
+    // 逐条补抓详情页。所以这里没有 fetch 池、没有第二套并发闸门 ——
+    // 翻页沿用既有的"每页一次导航 + localStorage 断点存档"模型
+    // （与日记/书影音完全一致），复用 loadState/saveState/visitedStarts/
+    // promptResumeOrRestart/exportAll/renderCancelButton。
+    //
+    // 三个安全阀（任务书第 6/7/10 条）：
+    //   1. 页面类型先判定再解析：登录墙 / 改版 / 真空列表是三种不同结论，
+    //      绝不能把登录墙说成"你没有广播"（那会让用户以为数据没了）。
+    //   2. 早停只看证据：必须连续 2 页每条都有可解析时间且都早于起始日期，
+    //      判定唯一入口是 src/time-filter.mjs 的 decideStopPaging()。
+    //   3. 时间筛选作用在数据层：交给导出构造器的数组已经筛过，
+    //      六种格式不可能出现"只有某一种漏了筛"。
+    // ============================================================
+    function resolveBroadcastFilterSpec(payload, state) {
+      // URL 上的范围参数优先（每次点按钮/翻页都会带），
+      // 缺省时回退到存档里记过的范围（resume 场景：老存档 + 手敲链接不带参数）。
+      const fromUrl = readTimeFilterParams(new URLSearchParams(location.search));
+      const spec = fromUrl || (state && state.broadcast && state.broadcast.filter) || { mode: TIME_FILTER_MODES.ALL };
+      return spec;
+    }
+    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec) {
+      const nextHref = getRawNextPageHref();
+      if (!nextHref) return "";
+      const url = new URL(nextHref, location.href);
+      applyExportParams(url, { sourceId, media: selectedMedia, mode, format, runId: state.runId });
+      // 不带过去的话，第二页的存档就会用默认范围 —— 用户看到的选择和实际抓的范围不一致
+      applyTimeFilterParams(url, spec);
+      return url.toString();
+    }
+    async function runBroadcastExportFlow(payload) {
+      const currentStart = getCurrentStart();
+      const { sourceId, media: selectedMedia, mode, format } = payload;
+      let state = loadState(sourceId, selectedMedia, mode);
+      if (!state || !Array.isArray(state.items) || !Array.isArray(state.visitedStarts)) {
+        state = createNewState(sourceId, selectedMedia, mode);
+      } else if (currentStart === 0 && state.items.length > 0) {
+        const choice = await promptResumeOrRestart(state);
+        if (choice === "restart") {
+          clearState(sourceId, selectedMedia, mode);
+          state = createNewState(sourceId, selectedMedia, mode);
+        } else if (choice !== "resume") {
+          setOverlayStatus("已取消。既有存档保持不变，下次进入本页面仍可继续。");
+          return;
+        }
+      }
+      const spec = resolveBroadcastFilterSpec(payload, state);
+      const filter = createDateFilter(spec, { now: new Date() });
+      if (!filter.ok) {
+        // 范围本身不合法（例如 2023-02-31、起 > 止）：**先停住问用户**，
+        // 而不是带着一个"什么都不筛"的过滤器跑完几百页再告诉用户范围没生效。
+        setOverlayStatus(`时间范围无效：${filter.error}`);
+        alert(`时间范围无效：${filter.error}\n请回到广播页面重新选择范围。已抓取的数据仍在存档里。`);
+        return;
+      }
+      if (!state.broadcast || typeof state.broadcast !== "object") state.broadcast = {};
+      state.broadcast.filter = spec;
+      state.broadcast.filterLabel = filter.label;
+
+      runToken = createCancellationToken();
+      currentRateGate = createRateGate({ minStartIntervalMs: RATE_LIMIT_MS, jitterRatio: DETAIL_JITTER_RATIO });
+      renderCancelButton();
+
+      const detected = detectBroadcastListPage(document);
+      if (detected.status === PARSE_STATUS.BLOCKED) {
+        // 登录/验证墙：停止自动访问，但**保留存档**，已抓到的先交付
+        setOverlayStatus("页面被登录/安全验证拦住，已停止翻页。已有的广播仍在存档里，登录后从同一页继续即可。");
+        if (state.items.length) {
+          await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, {
+            keepState: true,
+            reason: detected.reason,
+          });
+        }
+        return;
+      }
+      if (detected.status === PARSE_STATUS.STRUCTURE_MISMATCH) {
+        setOverlayStatus(`未识别到广播列表结构（${detected.reason}）。已停止导出，存档保持不变。`);
+        alert("未识别到广播列表结构：可能页面已改版，或当前不是广播列表页。\n已抓取的数据仍在存档里，可从断点继续。");
+        return;
+      }
+      const parsed = parseBroadcastItems(document, { now: new Date() });
+      const page = summarizeBroadcastPage({ items: parsed.items, filter, start: currentStart, pageType: parsed.status });
+      const mergeStats = mergeBroadcastPage(state, { items: parsed.items, summary: page });
+      state.visitedStarts = Array.isArray(state.visitedStarts) ? state.visitedStarts : [];
+      if (!state.visitedStarts.includes(currentStart)) state.visitedStarts.push(currentStart);
+      saveState(sourceId, selectedMedia, mode, state);
+
+      const progress = broadcastProgressLine(state, filter);
+      if (parsed.items.length === 0) {
+        // 结构判定为 OK 却没有条目 = 这一页确实没有广播（EMPTY），不是解析器瞎了
+        if (currentStart === 0 && state.items.length === 0) {
+          setOverlayStatus("这个账号目前没有可导出的广播（列表结构正常，条目为 0）。");
+          return;
+        }
+        setOverlayStatus(`翻页到第 ${currentStart} 条位置结束。${progress}`);
+        await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, {});
+        return;
+      }
+      if (runToken && runToken.cancelled) {
+        setOverlayStatus(`已停止本轮抓取，正在导出已收集的 ${state.items.length} 条。\n存档已保留，下次可继续。`);
+        await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, {
+          keepState: true,
+          reason: "用户停止",
+        });
+        return;
+      }
+      const stopDecision = decideBroadcastStop(state, filter);
+      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec);
+      setOverlayStatus(
+        `${progress}\n本页 ${parsed.items.length} 条（范围内 ${page.inRange}，更早 ${page.before}，更晚 ${page.after}，无时间 ${page.undated}）`
+          + (mergeStats.duplicates ? `，页内重复 ${mergeStats.duplicates} 条已合并` : "")
+          + (parsed.duplicateIds.length ? `，与存档同 id ${parsed.duplicateIds.length} 条` : "")
+      );
+      if (stopDecision.stop) {
+        // 早停必须留下证据文案，否则用户无法判断"是没抓完还是抓完了"。
+        // 同一句话要传进导出层：交付为空时它还得出现在最终提示里（否则"停止原因"会被
+        // "范围内没有条目"顶掉，用户分不清是筛没了还是漏抓了）。
+        const stopWhy = `已到达所选时间范围的下界，停止翻页（证据：${stopDecision.reason} ${stopDecision.evidence}）`;
+        setOverlayStatus(`${stopWhy}。${progress}`);
+        await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, { reason: stopWhy });
+        return;
+      }
+      if (nextPageUrl) {
+        await sleep(RATE_LIMIT_MS);
+        if (runToken && runToken.cancelled) {
+          setOverlayStatus(`已停止本轮抓取，正在导出已收集的 ${state.items.length} 条。`);
+          await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, {
+            keepState: true,
+            reason: "用户停止",
+          });
+          return;
+        }
+        setOverlayStatus(`${progress}\n正在翻页继续收集...`);
+        navigateTo(nextPageUrl, "\u7FFB\u9875");
+        return;
+      }
+      await exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, {});
+    }
+    /** 广播的交付入口：筛选后的集合交给共用的 exportAll（同一套字段选择 + 六种格式 + 重下载） */
+    async function exportBroadcastState(sourceId, selectedMedia, mode, state, format, filter, options) {
+      const selected = selectBroadcastExportItems(state, filter);
+      if (!selected.items.length) {
+        const why = selected.counts && selected.counts.dropped
+          ? `（范围内 0 条，存档里有 ${selected.storedTotal} 条被时间范围排除）`
+          : `（存档 ${selected.storedTotal} 条）`;
+        // 停止原因必须一起说：否则"两页都早于起始日期所以停了"与"账号里就是没东西"
+        // 会显示成同一句话，用户不知道该放宽范围还是该怀疑漏抓。
+        const stopWhy = options && options.reason ? `停止原因：${options.reason}。` : "";
+        setOverlayStatus(`${stopWhy}所选时间范围内没有可导出的广播${why}。放宽范围或回到本页选择"全部时间"。`);
+        return;
+      }
+      // 存档保留全量（换范围不必重抓），导出集合只是筛选视图
+      await exportAll(sourceId, selectedMedia, mode, { ...state, items: selected.items }, format, {
+        ...options,
+        // 早停/正常结束说明"范围之外的没再翻"；partial 说明"没抓完，可续"
+        reason: options && options.reason ? options.reason : (filter.active ? `时间范围：${filter.label}` : ""),
+      });
+    }
     async function runExportFlow() {
       const currentStart = getCurrentStart();
       const payload = getExportPayloadFromUrl();
@@ -2179,6 +2640,10 @@ import {
       const selectedMedia = payload.media;
       const mode = payload.mode;
       const format = payload.format;
+      // 广播走自己的流程（无详情页补抓），其余保持原路径不动
+      if (selectedMedia === "broadcast" && sourceId) {
+        return runBroadcastExportFlow(payload);
+      }
       if (!sourceId || !selectedMedia || !mode) {
         alert(
           "\u65E0\u6CD5\u8BC6\u522B\u5F53\u524D\u5BFC\u51FA\u4E0A\u4E0B\u6587"
@@ -2262,7 +2727,7 @@ import {
             `\u68C0\u6D4B\u5230\u5F53\u524D\u9875\u5DF2\u5904\u7406\u8FC7\uFF0C\u51C6\u5907\u8DF3\u5230\u4E0B\u4E00\u9875...
 \u5F53\u524D start=${currentStart}`
           );
-          location.href = nextPageUrl2;
+          navigateTo(nextPageUrl2, "\u7FFB\u9875");
           return;
         }
         await exportAll(
@@ -2477,7 +2942,7 @@ start=${currentStart}`
 \u5DF2\u7D2F\u8BA1\u6761\u76EE\uFF1A${state.items.length}
 \u51C6\u5907\u8DF3\u8F6C\u4E0B\u4E00\u9875...`
         );
-        location.href = nextPageUrl;
+        navigateTo(nextPageUrl, "\u7FFB\u9875");
         return;
       }
       await exportAll(
@@ -2508,6 +2973,9 @@ start=${currentStart}`
     }
     if (isNoteListPage() && !isExportMode()) {
       injectNoteLinks();
+    }
+    if (isBroadcastListPage() && !isExportMode()) {
+      injectBroadcastLinks();
     }
     if (isSupportedExportPage() && isExportMode()) {
       runExport().catch((error) => {

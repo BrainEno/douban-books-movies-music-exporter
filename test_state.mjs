@@ -28,6 +28,8 @@ import {
   CHECKPOINT_TIME_INTERVAL_MS,
   LITE_EXCLUDED_FIELDS,
   MINIMAL_FIELDS,
+  FLOW_PAGE_KEEP,
+  BROADCAST_BODY_KEEP,
 } from './src/state.mjs';
 import { mergeItemsIntoState } from './src/export-pure.mjs';
 
@@ -553,6 +555,107 @@ await test('G.7 run() 必须等队列彻底清空才 resolve（否则 clearState
 
 await test('G.6 传函数以外的东西直接 TypeError（编程错误不静默）', () => {
   assert.throws(() => createSerializedTask(null), TypeError);
+});
+
+
+// ============================================================
+// H. 广播流程元数据与正文降级（第 5 轮）
+//
+// 为什么这几条必须存在：toPersistedState 是**白名单**式的，新加的
+// state.broadcast（时间筛选范围 + 每页早停证据）一度被静默丢掉，
+// 表现是"续抓时又问一遍范围、早停永远攒不够证据"。
+// 而 lite 档原本会剥离 bodyMarkdown —— 对书影音无所谓（详情页能再抓），
+// 对广播就等于"备份出来是一片空正文"，且原帖可能已被删除，无从恢复。
+// ============================================================
+
+console.log('\n--- H. 广播流程元数据与正文降级 ---');
+
+const bcItem = (id, body) => ({
+  media: 'broadcast',
+  mediaType: 'broadcast',
+  subjectId: id,
+  broadcastId: id,
+  title: `广播 ${id}`,
+  bodyMarkdown: body,
+  publishedAt: '2026-10-01T10:00:00.000Z',
+  fetchStatus: 'completed',
+});
+
+await test('H.1 流程元数据（筛选范围 + 页证据）随 full 档落盘并读回', () => {
+  const state = {
+    runId: 'r1', sourceId: 'test', media: 'broadcast', mode: 'broadcast',
+    createdAt: 'x', updatedAt: 'x', items: [], visitedStarts: [0],
+    broadcast: { filter: { mode: 'year', year: 2026 }, filterLabel: '2026 年', pages: [{ start: 0, rows: [] }, { start: 30, rows: [] }] },
+  };
+  const payload = toPersistedState(state, 'full');
+  assert.ok(payload.broadcast, '白名单必须放行 broadcast 元数据，否则续抓时范围丢失');
+  assert.deepEqual(payload.broadcast.filter, { mode: 'year', year: 2026 });
+  assert.equal(payload.broadcast.pages.length, 2);
+  const storage = makeStorage();
+  storage.setItem(getStorageKey('test', 'broadcast', 'broadcast'), JSON.stringify(payload));
+  const back = readState(storage, getStorageKey('test', 'broadcast', 'broadcast'));
+  assert.deepEqual(back.broadcast.filter, { mode: 'year', year: 2026 }, '读回的存档要能直接接着用');
+  assert.equal(back.broadcast.pages.length, 2);
+});
+
+await test('H.2 非广播流程不写 broadcast 字段（旧存档形状不变）', () => {
+  const payload = toPersistedState({ runId: 'r', sourceId: 's', media: 'book', mode: 'collect', items: [], visitedStarts: [] }, 'full');
+  assert.equal('broadcast' in payload, false, `书影音存档里不该出现该字段：${Object.keys(payload).join(',')}`);
+});
+
+await test('H.3 降级档位只保留尾部页证据（早停只需最后 N 页，载荷必须递减）', () => {
+  const pages = Array.from({ length: 80 }, (_, i) => ({ start: i * 30, rows: [{ publishedAt: '2026-01-01T00:00:00.000Z', fetchStatus: 'completed' }] }));
+  const state = { runId: 'r', sourceId: 's', media: 'broadcast', mode: 'broadcast', items: [], visitedStarts: [], broadcast: { filter: { mode: 'all' }, pages } };
+  const full = toPersistedState(state, 'full');
+  const lite = toPersistedState(state, 'lite');
+  const minimal = toPersistedState(state, 'minimal');
+  assert.equal(full.broadcast.pages.length, FLOW_PAGE_KEEP.full, 'full 档应有上限（无限增长会顶满配额）');
+  assert.equal(full.broadcast.pages[full.broadcast.pages.length - 1].start, 79 * 30, '保留的必须是**最后**几页');
+  assert.ok(lite.broadcast.pages.length < full.broadcast.pages.length, 'lite 必须比 full 小');
+  assert.ok(minimal.broadcast.pages.length >= 2, `minimal 至少留 2 页，否则早停判定永远凑不齐证据：${minimal.broadcast.pages.length}`);
+});
+
+await test('H.4 广播正文在 lite 档截断保留而不是整段剥离', () => {
+  const long = '肉'.repeat(6000);
+  const slim = slimItem(bcItem('4001', long), 'lite');
+  assert.ok(slim.bodyMarkdown && slim.bodyMarkdown.length > 0, 'lite 档丢掉广播正文等于导出空白备份');
+  assert.ok(slim.bodyMarkdown.length <= BROADCAST_BODY_KEEP.lite, `应截断到上限，实际 ${slim.bodyMarkdown.length}`);
+  assert.equal(slim.bodyTruncated, true, '截断必须留标记，不能假装是全文');
+  const short = slimItem(bcItem('4002', '短正文'), 'lite');
+  assert.equal(short.bodyMarkdown, '短正文');
+  assert.equal(short.bodyTruncated, undefined, '没截断就不该打标记');
+});
+
+await test('H.5 minimal 档仍留正文摘录，且不影响其它媒体的剥离规则', () => {
+  const slim = slimItem(bcItem('4003', '甲'.repeat(2000)), 'minimal');
+  assert.ok(slim.bodyMarkdown.length > 0 && slim.bodyMarkdown.length <= BROADCAST_BODY_KEEP.minimal);
+  assert.equal(slim.bodyTruncated, true);
+  // 日记/书影音维持原状：lite 依旧剥离正文（回归保护，别把老策略一起改了）
+  const note = slimItem({ media: 'note', mediaType: 'note', subjectId: '2001', title: 'n', bodyMarkdown: 'x'.repeat(100), bodyText: 'y' }, 'lite');
+  assert.equal(note.bodyMarkdown, undefined, '日记正文仍按原规则剥离（详情页可再抓）');
+  assert.ok(LITE_EXCLUDED_FIELDS.includes('bodyMarkdown'));
+});
+
+await test('H.6 截断标记经过 JSON 往返后仍在（导出层据此提示用户）', () => {
+  const state = { runId: 'r', sourceId: 'test', media: 'broadcast', mode: 'broadcast', visitedStarts: [], items: [bcItem('4004', '乙'.repeat(9000))] };
+  // 容量卡在 full 与 lite 之间：迫使降级，才能验证"截断 + 标记"这条链路真的走通
+  const fullBytes = JSON.stringify(toPersistedState(state, 'full')).length;
+  const storage = makeStorage(fullBytes - 1);
+  const key = getStorageKey('test', 'broadcast', 'broadcast');
+  const res = persistState(storage, key, state);
+  assert.equal(res.ok, true, '降级后应至少写进 lite 档');
+  assert.equal(res.level, 'lite', `本例应落在 lite 档，实际 ${res.level}`);
+  const back = readState(storage, key);
+  assert.equal(back.items[0].bodyTruncated, true, `往返后标记丢失：${JSON.stringify(Object.keys(back.items[0]))}`);
+  assert.ok(back.items[0].bodyMarkdown.length < 9000);
+});
+
+await test('H.7 陈旧页证据不会污染读回的存档形状（手改/旧版存档给空壳而非 undefined）', () => {
+  const key = getStorageKey('test', 'broadcast', 'broadcast');
+  const storage = makeStorage();
+  storage.setItem(key, JSON.stringify({ runId: 'r', sourceId: 'test', media: 'broadcast', mode: 'broadcast', items: [], visitedStarts: [], broadcast: { filter: { mode: 'all' } } }));
+  const back = readState(storage, key);
+  assert.ok(Array.isArray(back.broadcast.pages), '缺 pages 时应补空数组，不能让 decideStopPaging 拿到 undefined');
 });
 
 // ============================================================

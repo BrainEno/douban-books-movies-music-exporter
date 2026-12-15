@@ -58,18 +58,18 @@ const EMOJI_TITLE = '🌸 春天的第一次搬家 🎉 很长很长很长很长
 
 console.log('\n--- A. 文件名主干清理 ---');
 
-test('A.1 非法字符被替换，空白被压缩', () => {
+await test('A.1 非法字符被替换，空白被压缩', () => {
   const out = normalizeFileBaseName('a/b:c*d?e"f<g>h|i   j');
   assert.ok(!/[\\/:*?"<>|]/.test(out), `仍含非法字符：${out}`);
   assert.ok(!out.includes('  '), '连续空白应压缩');
 });
 
-test('A.2 控制字符被剥掉（详情页标题里可能出现 \\u0000-\\u001f）', () => {
+await test('A.2 控制字符被剥掉（详情页标题里可能出现 \\u0000-\\u001f）', () => {
   const out = normalizeFileBaseName('标题\u0000\u0007\u001f尾巴');
   assert.ok(!/[\u0000-\u001f]/.test(out), `仍含控制字符：${JSON.stringify(out)}`);
 });
 
-test('A.3 按码点截断，绝不产生孤立代理项（P1-8 主问题）', () => {
+await test('A.3 按码点截断，绝不产生孤立代理项（P1-8 主问题）', () => {
   const out = normalizeFileBaseName(EMOJI_TITLE, { maxLen: 12 });
   assert.ok(!hasLoneSurrogate(out), `出现孤立代理项：${JSON.stringify(out)}`);
   assert.equal(Array.from(out).length <= 12, true, '应按码点计数截断');
@@ -81,12 +81,12 @@ test('A.3 按码点截断，绝不产生孤立代理项（P1-8 主问题）', ()
   }
 });
 
-test('A.4 结尾的点号与空格被去掉（Windows 不允许）', () => {
+await test('A.4 结尾的点号与空格被去掉（Windows 不允许）', () => {
   assert.equal(normalizeFileBaseName('标题...   '), '标题');
   assert.equal(normalizeFileBaseName('a. . '), 'a');
 });
 
-test('A.5 Windows 保留名被加前缀（CON → _CON，含带后缀形式）', () => {
+await test('A.5 Windows 保留名被加前缀（CON → _CON，含带后缀形式）', () => {
   ['CON', 'con', 'PRN.txt', 'nul', 'COM1', 'lpt9.zip'].forEach((name) => {
     const out = normalizeFileBaseName(name);
     assert.notEqual(out, name, `${name} 不应原样输出`);
@@ -95,7 +95,7 @@ test('A.5 Windows 保留名被加前缀（CON → _CON，含带后缀形式）',
   assert.equal(normalizeFileBaseName('content'), 'content', '普通词不能被误伤');
 });
 
-test('A.6 空/纯空白/异常输入退回 fallback', () => {
+await test('A.6 空/纯空白/异常输入退回 fallback', () => {
   assert.equal(normalizeFileBaseName('', { fallback: 'fb' }), 'fb');
   assert.equal(normalizeFileBaseName('   ', { fallback: 'fb' }), 'fb');
   assert.equal(normalizeFileBaseName('...', { fallback: 'fb' }), 'fb');
@@ -110,28 +110,28 @@ test('A.6 空/纯空白/异常输入退回 fallback', () => {
 
 console.log('\n--- B. 日记文件名 ---');
 
-test('B.1 有标题时 = 标题主干 + 日记 ID（E2E.7 依赖 ID 后缀）', () => {
+await test('B.1 有标题时 = 标题主干 + 日记 ID（E2E.7 依赖 ID 后缀）', () => {
   assert.equal(buildNoteFileName({ title: '春天的第一次搬家', subjectId: '2001' }), '春天的第一次搬家-2001.md');
 });
 
-test('B.2 无标题时退化为 日记-<ID>，且 ID 不会被追加两次', () => {
+await test('B.2 无标题时退化为 日记-<ID>，且 ID 不会被追加两次', () => {
   assert.equal(buildNoteFileName({ title: '', subjectId: '1003' }, 2), '日记-1003.md');
   assert.equal(buildNoteFileName({ title: '   ', subjectId: '1003' }, 2), '日记-1003.md');
 });
 
-test('B.3 同标题不同 ID 不重名，同 ID 不同标题也不混淆', () => {
+await test('B.3 同标题不同 ID 不重名，同 ID 不同标题也不混淆', () => {
   const a = buildNoteFileName({ title: '同名标题', subjectId: '2001' });
   const b = buildNoteFileName({ title: '同名标题', subjectId: '2002' });
   assert.notEqual(a, b);
 });
 
-test('B.4 emoji 长标题生成的文件名完整可用', () => {
+await test('B.4 emoji 长标题生成的文件名完整可用', () => {
   const name = buildNoteFileName({ title: EMOJI_TITLE, subjectId: '9001' });
   assert.ok(!hasLoneSurrogate(name), `文件名含孤立代理项：${JSON.stringify(name)}`);
   assert.ok(name.endsWith('-9001.md'), `应保留 ID 后缀：${name}`);
 });
 
-test('B.5 sanitizeFileName 保持向后兼容（旧调用点/旧测试仍可用）', () => {
+await test('B.5 sanitizeFileName 保持向后兼容（旧调用点/旧测试仍可用）', () => {
   assert.equal(sanitizeFileName('正常标题', '1001', 0), '正常标题-1001.md');
   assert.equal(sanitizeFileName('', '1003', 2), '日记-1003.md');
   assert.ok(!/[\\/:*?"<>|]/.test(sanitizeFileName('非法/字符:*?"<>|', '1002', 1)));
@@ -143,7 +143,7 @@ test('B.5 sanitizeFileName 保持向后兼容（旧调用点/旧测试仍可用�
 
 console.log('\n--- C. 导出层共用同一实现 ---');
 
-test('C.1 buildObsidianMd 生成的日记文件名等于 buildNoteFileName', () => {
+await test('C.1 buildObsidianMd 生成的日记文件名等于 buildNoteFileName', () => {
   const items = [
     { media: 'note', mediaType: 'note', subjectId: '2001', title: EMOJI_TITLE, fetchStatus: 'completed' },
     { media: 'note', mediaType: 'note', subjectId: '2002', title: '普通标题', fetchStatus: 'completed' },
@@ -153,7 +153,7 @@ test('C.1 buildObsidianMd 生成的日记文件名等于 buildNoteFileName', () 
   assert.deepEqual(files.map((f) => f.fileName), expected, '文件名应出自唯一实现');
 });
 
-test('C.2 只有 media（没有 mediaType）的日记条目也会被拆成独立文件', () => {
+await test('C.2 只有 media（没有 mediaType）的日记条目也会被拆成独立文件', () => {
   const files = buildObsidianMd([
     { media: 'note', subjectId: '3001', title: '仅 media 字段的日记', fetchStatus: 'completed' },
     { media: 'book', subjectId: '3002', title: '一本书', fetchStatus: 'completed' },
@@ -182,7 +182,7 @@ const LIST_HTML = `<!DOCTYPE html><html><body>
   </div>
 </body></html>`;
 
-test('D.1 parseNoteItems 产出的条目同时带 media 与 mediaType', () => {
+await test('D.1 parseNoteItems 产出的条目同时带 media 与 mediaType', () => {
   const doc = domOf(LIST_HTML);
   const result = parseNoteItems(doc, 'note');
   assert.equal(result.status, PARSE_STATUS.OK, `解析状态：${result.status}`);
@@ -191,7 +191,7 @@ test('D.1 parseNoteItems 产出的条目同时带 media 与 mediaType', () => {
   assert.equal(item.mediaType, 'note');
 });
 
-test('D.2 parseNoteDetail 的三条返回路径都带 media', () => {
+await test('D.2 parseNoteDetail 的三条返回路径都带 media', () => {
   const baseItem = { media: 'note', mediaType: 'note', subjectId: '4001', link: 'https://www.douban.com/note/4001/' };
   // 正常路径
   const okDoc = domOf(`<!DOCTYPE html><html><body>

@@ -57,11 +57,16 @@ async function build() {
     console.log(`构建完成: ${OUTPUT}`);
     console.log(`文件大小: ${(fs.statSync(OUTPUT).size / 1024).toFixed(2)} KB`);
 
-    // 验证构建产物不包含 ESM import
-    if (finalContent.includes('import ') || finalContent.includes('from ')) {
-      console.warn('警告：构建产物包含 ESM import 语句，可能无法直接作为 Userscript 安装');
-    } else {
+    // 验证构建产物不包含 ESM import（判定逻辑在 src/build-guard.mjs，可单测）
+    // 旧写法是 includes('from ')，会被 `const from = ...` 这类普通代码误触发，
+    // 每次构建都报警 → 真正的 ESM 泄漏反而没人看。
+    const { checkBundleIsUserscriptSafe } = await import('./src/build-guard.mjs');
+    const guard = checkBundleIsUserscriptSafe(finalContent);
+    if (guard.ok) {
       console.log('验证通过：构建产物不包含 ESM import 语句');
+    } else {
+      guard.messages.forEach((m) => console.warn(`警告：${m}`));
+      process.exitCode = 1;
     }
   } finally {
     // 清理临时文件

@@ -368,3 +368,36 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 未发现 `product-import` 残留代码。所有修改在分支 `arena/dc76fe76-douban-books-movies-music-expo` 上进行。
 
 **GitHub Actions CI 已在第十三轮最新提交 `83cd0d2` 上真实通过**（Run #25，https://github.com/BrainEno/douban-books-movies-music-exporter/actions/runs/48551571536）。真实浏览器测试和真实豆瓣页面测试标记为“未执行”。npm audit 报告 xlsx 包有 1 个 high severity 漏洞（Prototype Pollution + ReDoS），上游无可用修复，该包仅用于开发测试环境，不随 Userscript 发布，已在报告第 8 节如实记录。
+
+---
+
+## 15. 第五轮（广播导出）验证记录 · 2026-12-13
+
+基线：PR #7 合并后的 `main`（`02d5dca`）。分支：`arena/06123267-douban-books-movies-music-expo`。
+
+### 15.1 本轮跑过的命令与结果
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm run build` | `script.js` 274.21 KB，`验证通过：构建产物不包含 ESM import 语句` |
+| `npm run lint` | 4 项全过（`node --check script.js` / `tools/lint-src.mjs` 16 文件 / `tools/check-test-await.mjs` 548 处调用 / `tools/check-bundle-esm.mjs`） |
+| `npm run test:unit` | **501 通过 / 0 失败**（18 个套件，见 README 清单） |
+| `node test_e2e.mjs` | **54 通过 / 0 失败**（含 E2E.42 ~ E2E.54 广播 13 条） |
+| `node tools/mutation-check.mjs --fast` | 11 条变异全部被预期断言抓住 |
+| `node tools/mutation-check.mjs --only=M9` / `--only=M10` | 2 条端到端级变异也被抓住（合计 **13/13，0 逃逸**） |
+| `cmp` 复构建一致性 | 连续两次构建产物字节一致 |
+
+### 15.2 标记为"未执行"的项目
+
+- **真实豆瓣页面验证：未执行。** 本环境到 `*.douban.com` 的出网全部失败，
+  广播选择器取自多个开源广播导出器的交叉印证（见 `CODE_REVIEW.md` §10.6），
+  夹具为手工构造且在文件头注明。**真机首次使用请把结构告警当成需要回报的信号。**
+- 真实浏览器（Tampermonkey/Violentmonkey）安装运行：未执行（jsdom 不等于浏览器）。
+- Word / Notion / Excel / Obsidian 导入观感：未执行（自动化只验证字节与独立解析器读回）。
+
+### 15.3 本轮修掉的测试基础设施缺陷（影响此前若干轮的可信度）
+
+12 个测试套件的 323 处顶层 `test()` 调用漏了 `await`：异步断言跑在汇总打印之后，
+于是出现"打印全绿 → 进程 exit 1 → `&&` 链把后面的套件整批跳过"。
+直接后果是 `test_docx`（50 条）与 `test_zip_builder` 尾部几条长期没有真正参与门控。
+已修：补 `await` + 新增 `tools/check-test-await.mjs` 接进 `npm run lint` 与 CI。

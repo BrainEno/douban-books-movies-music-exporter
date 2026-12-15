@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<!--
+  豆瓣「用户广播」列表页夹具（第 1 页，9 条）
+  ============================================================
+  采集页面类型：https://www.douban.com/people/<screen_name>/statuses?start=0
+  结构特征（**不是抓包快照**：本仓库沙箱只能访问 github/npm/pypi，无法访问 douban.com；
+  下列组构由 4 个独立实现的源码交叉验证得出，出处见 src/broadcast-parser.mjs 头部注释）：
+    - 列表容器：div.stream-items
+    - 条目根节点：div.new-status.status-wrapper[data-sid][data-atype][data-aid]
+      （旧结构别名 div.status-item；两条选择器都保留在 BROADCAST_ITEM_SELECTORS 里）
+    - 层级：.status-item > .mod > (.hd 作者 / .bd 正文+图 / .actions 时间)
+    - 时间：span.created_at[title="绝对时间"] 内含 a.lnk-time[href=该条广播 permalink]，
+      可见文本是相对/短日期（「11月2日」「昨天」）—— 所以解析必须优先读 title/data-time
+    - 转发：外层 .text 是自己的按语，原文在 div.status-real-wrapper[data-sid] 里
+    - 分页：div.paginator span.next a[href="?start=30"]
+  覆盖的边界情况（每条都有对应单测）：
+    4001 纯文本「说句话」        4002 发照片（只有图，无正文）
+    4003 推荐网页（卡片+外链）    4004 转播（按语 + 原文，原文也有图）
+    4005 标记图书（评分卡片）     4006 写日记（卡片指向 /note/）
+    4007 话题讨论（data-atype=group/topic + data-aid）
+    4008 已删除/不可见（只有占位节点，无内容）
+    4009 异常时间（data-time 非数字、title 为「未知」）
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我的广播</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1>我的广播</h1>
+    <div class="stream-items">
+
+      <div class="new-status status-wrapper" data-sid="4001" data-atype="status" id="status-4001">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="activity">说句话：</span>今天把阳台的多肉换完了盆，土里挖出两只西瓜虫。</div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-11-02 21:14:03"><a class="lnk-time" href="https://www.douban.com/people/test/status/4001/">11月2日</a></span>
+              <a class="btn-action-reply" href="#">3</a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4002" data-atype="status/photo" id="status-4002">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="status-images">
+                <img src="https://img3.doubanio.com/view/photo/albumpublic/small/p10001.jpg" alt="换盆的土">
+                <img src="https://img3.doubanio.com/view/photo/albumpublic/small/p10002.jpg" alt="">
+              </div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-10-28 09:02:11"><a class="lnk-time" href="https://www.douban.com/people/test/status/4002/">10月28日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4003" data-atype="sharing_url" id="status-4003">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="activity">推荐网页：</span>这篇讲土壤配比的写得挺实在。</div>
+              <div class="card">
+                <div class="title"><a href="https://www.someblog.com/soil-mix">多肉配土的几个误区</a></div>
+                <div class="card-summary">作者强调颗粒土比例不要超过七成，纯颗粒夏天反而容易干死。</div>
+              </div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-10-20 18:40:00"><a class="lnk-time" href="https://www.douban.com/people/test/status/4003/">10月20日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4004" data-atype="reshare" data-aid="4000" id="status-4004">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="reshared_by">转播了 友邻甲 的广播：</span>这个说法有意思，记一下。</div>
+              <div class="status-real-wrapper" data-sid="4000" data-atype="status">
+                <div class="text"><a class="lnk-people" href="https://www.douban.com/people/friend_a/">友邻甲</a>：植物是需要谈话的，你不理它它就长歪。</div>
+                <div class="status-images">
+                  <img src="https://img3.doubanio.com/view/photo/albumpublic/small/p09000.jpg" alt="友邻的图">
+                </div>
+              </div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-10-15 07:25:44"><a class="lnk-time" href="https://www.douban.com/people/test/status/4004/">10月15日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4005" data-atype="book" id="status-4005">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="activity">读过</span> 《<a href="https://book.douban.com/subject/100001/">瓦尔登湖</a>》</div>
+              <div class="subject-card">
+                <img src="https://img3.doubanio.com/spic100001.jpg" alt="瓦尔登湖">
+                <div class="title"><a href="https://book.douban.com/subject/100001/">瓦尔登湖</a></div>
+                <span class="rating-stars" title="力荐 10.0">5星</span>
+              </div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-09-30 22:10:05"><a class="lnk-time" href="https://www.douban.com/people/test/status/4005/">9月30日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4006" data-atype="miniblog" id="status-4006">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="activity">写了日记</span> <a href="https://www.douban.com/note/2001/">秋天的第一次整理</a></div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-09-12 13:00:00"><a class="lnk-time" href="https://www.douban.com/people/test/status/4006/">9月12日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4007" data-atype="group/topic" data-aid="889900" id="status-4007">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="content"><p>阳台光照只有两小时，能养什么？</p></div>
+              <div class="topic-pics"><img src="https://img3.doubanio.com/view/topic/small/p77777.jpg" alt="话题图"></div>
+            </div>
+            <div class="actions">
+              <span class="created_at" title="2026-08-05 11:41:09"><a class="lnk-time" href="https://www.douban.com/group/topic/889900/">8月5日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4008" data-atype="status" id="status-4008">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd"><div class="unavailable">该条广播已被删除，或仅对特定人群可见。</div></div>
+            <div class="actions">
+              <span class="created_at" title="2026-07-19 16:00:00"><a class="lnk-time" href="https://www.douban.com/people/test/status/4008/">7月19日</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-status status-wrapper" data-sid="4009" data-atype="status" id="status-4009">
+        <div class="status-item">
+          <div class="mod">
+            <div class="hd"><a class="lnk-people" href="https://www.douban.com/people/test/">我自己</a></div>
+            <div class="bd">
+              <div class="text"><span class="activity">说句话：</span>时间字段坏掉也要能把内容导出来。</div>
+            </div>
+            <div class="actions">
+              <span class="created_at" data-time="not-a-number" title="未知"><a class="lnk-time" href="https://www.douban.com/people/test/status/4009/">未知</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+    <div class="paginator">
+      <span class="prev"><a href="?start=0">前页</a></span>
+      <span class="next"><a href="https://www.douban.com/people/test/statuses?start=30">后页</a></span>
+    </div>
+  </div>
+</div>
+</body>
+</html>

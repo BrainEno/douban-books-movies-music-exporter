@@ -14,6 +14,9 @@
   - 豆瓣电影（看过 / 想看）
   - 豆瓣音乐（听过 / 想听）
   - 豆瓣日记（个人主页与日记列表页入口）
+  - **豆瓣广播（动态时间线）**：正文、图片、视频链接、转播、关联的书影音卡片、内嵌链接与互动数
+- 广播导出支持**时间范围筛选**（全部时间 / 指定年份 / 最近一年 / 最近三年 / 自定义起止日期），
+  筛选发生在数据层：交给导出构造器的集合本身就是筛过的，六种格式不可能出现"只有某一种漏了筛"
 - 支持导出：
   - 已标记（读过 / 看过 / 听过）
   - 想读 / 想看 / 想听
@@ -21,12 +24,13 @@
 - 自动访问详情页补充字段
 - 导出前自动排序，便于在 Notion 中归档查看
 - 导出前**字段预选**，勾选只导出需要的列（标题/Name 为必需字段，不可取消）
-- 导出前**格式预选**，勾选要生成的文件格式（表格 CSV / Notion CSV / Obsidian Markdown / Excel XLSX / JSON，可多选）
+- 导出前**格式预选**，勾选要生成的文件格式（表格 CSV / Notion CSV / Obsidian Markdown / Excel XLSX / Word DOCX / JSON，可多选）
 - 同时生成：
   - 普通表格 CSV（带 UTF-8 BOM，Excel 打开中文不乱码）
   - Notion 专用 CSV（带 UTF-8 BOM，Notion 会自动剥离 BOM）
-  - Obsidian Markdown（带 YAML frontmatter，适合知识库归档；日记条目每篇生成独立 Markdown 文件）
+  - Obsidian Markdown（带 YAML frontmatter，适合知识库归档；日记与广播每篇生成独立 Markdown 文件，多篇自动打成一个 `.obsidian.zip`）
   - Excel XLSX（真正的 Excel 二进制格式，可被 Excel / Numbers / Google Sheets / SheetJS 等真实解析库打开）
+  - Word 文档 DOCX（日记按月份分节、广播按时间线分节，可被 mammoth 等真实读取库解析）
   - JSON 备份文件
 - 多语言条目支持（含日语、繁体中文），自动检测编码异常并标记
 - CSV 公式注入防护（以 =、+、-、@ 开头的单元格前置制表符）
@@ -73,6 +77,18 @@
 - Subject ID
 - 原始信息（JSON 字符串）
 
+导出广播时会额外出现这些列（只在本次条目里真的有广播时才加入，
+纯书影音导出不会有成排的空广播列）：
+
+- 广播内容 / Body（Markdown 正文）
+- 动态类型 / Activity（说句话、发照片、推荐网页、转播、标记图书…）
+- 发布时间 / Published At（统一成 UTC ISO；页面按北京时间 UTC+8 解读）
+- 广播 ID / Broadcast ID（`data-sid`，去重与回溯用）
+- 转播来源 / Repost Of（`转播自 @某人 — 原文摘要 — 原文直链`）
+- 关联条目 / Subject（广播里标记的书影音卡片：标题 / 评分 / 摘要）
+- 图片 / 视频 / 内嵌链接（保留原始链接，不下载文件）
+- 可见性 / Visibility（`deleted` 表示原帖已删除、`unavailable` 表示抓取失败）
+
 Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 - `Archive Sort Creator`
@@ -102,6 +118,12 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ### 豆列 / 书单
 - `https://www.douban.com/doulist/<豆列ID>/`
+
+### 广播（动态）
+- `https://www.douban.com/people/<你的ID>/statuses`
+- 入口：个人主页浮窗里的「导出我的广播」按钮，或直接打开上面的地址后用浮窗选择时间范围
+- 需要登录才能看到自己的广播；被登录页 / 安全验证拦住时脚本会**停止翻页并保留存档**，
+  而不是把"看不见"当成"没有广播"
 
 ---
 
@@ -141,6 +163,19 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 5. 脚本会自动翻页并抓取详情页信息。
 6. 在下载前会弹出**字段预选**对话框，勾选要导出的列，取消勾选不需要的字段，然后点击"确认导出"。
 7. 完成后会自动下载文件。
+
+### 导出广播（动态）
+
+1. 打开 `https://www.douban.com/people/<你的ID>/statuses`（或从个人主页浮窗点「导出我的广播」）。
+2. 浮窗里选**时间范围**：全部时间 / 最近一年 / 最近三年 / 指定年份 / 自定义起止日期
+   （自定义支持只填起始或只填结束；日期可按 `2024-05-01`、`2024/5/1`、`2024年5月1日`、`20240501` 写）。
+3. 选格式后确认，脚本逐页收集并显示进度（已收集多少条、其中多少在范围内、无时间与抓取失败各多少）。
+4. 中途可点「停止本轮抓取」：已收集的条目会保留在存档里，下次进入同一页面可继续。
+5. 翻到最后一页、或连续两页的条目都早于起始日期时自动停止翻页并开始导出；
+   早停会在提示里带上判定依据，方便你判断"是没翻完还是翻到底了"。
+
+范围写得无法解析（例如 `2023-02-31`、起始晚于结束）时脚本**先停下来问**，
+不会带着一个失效的筛选器跑完几百页再告诉你范围没生效。
 
 ---
 
@@ -272,6 +307,15 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - 个别条目详情页字段不完整时，导出结果也会不完整。
 - 音乐、电影、书籍三类详情页结构并不完全一致，因此部分字段会因类型不同而为空。
 - 导出大量条目时需要等待一段时间，因为脚本会逐页并访问详情页抓取信息。
+- 广播列表页的可见时间是**相对文字**（「昨天」「11月2日」），绝对时间取自 `span.created_at` 的
+  `title` / `data-time`。若某个页面两处都缺失，该条广播会被标记为"时间未知"：
+  时间筛选默认排除它，但会在提示里明确报出条数（不会静默丢内容）。
+- 广播正文只存在于列表页（没有可回补的详情页），因此断点存档降级到 lite/minimal 档时
+  正文会**截断保留**并打上 `bodyTruncated` 标记，而不是整段丢掉。
+- **广播选择器尚未在登录后的真实豆瓣页面上验证过**：本轮开发环境无法访问 douban.com，
+  列表结构是从多个开源广播导出器与 RSSHub 的记录交叉印证后构造的。
+  真实页面若结构不同，脚本会报「未识别到广播列表结构」并保留存档（不会产出空文件冒充成功），
+  此时请把页面结构反馈给维护者更新选择器。详见 `CODE_REVIEW.md` 第 10 节。
 
 ---
 
@@ -290,10 +334,19 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `src/xlsx-builder.mjs`：XLSX 构建模块，支持 CRC32、通用列名、文本/数值字段区分
 - `src/export-pure.mjs`：独立纯逻辑模块（媒介真源、单元格序列化、存档合并、限速/风控判定等），从 script.js 提取
 - `src/state.mjs`：断点存档模块（`localStorage` 读写校验、full/lite/minimal 三级体积降级、写入节流、`createSerializedTask` 串行化写入），永不抛异常
+- `src/broadcast-parser.mjs`：广播（动态）列表解析——页面类型判定、条目解析、时间归一化，输出可序列化的统一条目
+- `src/time-filter.mjs`：时间范围筛选（按北京时间日历日比较、边界闭合、无效输入的安全处置、早停证据判定）
+- `src/broadcast-flow.mjs`：广播流程层（范围参数 URL 往返、页内去重、断点合并、导出集合筛选、进度文案）
+- `src/build-guard.mjs`：构建产物守卫（判断 bundle 里是否残留 ESM 语句；CI 与 build.mjs 共用同一实现）
 - `src/fetch-scheduler.mjs`：抓取调度器（共享限速闸门 `createRateGate`、取消令牌 `createCancellationToken`、并发池 `runPool`、进度/ETA），只负责"什么时候发请求"，不认识豆瓣 DOM
 - `src/dialog.mjs`：可访问模态框（`role=dialog` + `aria-modal`、焦点圈定与归还、ESC/遮罩策略、`createCheckboxList` 全选/反选、`createSelectionMemory` 选择记忆）
 - `src/list-scope.mjs`：列表容器限定（只在识别到的列表容器内取 subject 链接，识别失败退回全页扫描）
 - `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
+- `tools/lint-src.mjs`：对 src/ 与 tools/ 下所有 JS/MJS 跑 `node --check`
+- `tools/check-test-await.mjs`：检查套件里的 `test()` 调用是否都带 `await`（漏 await 会让"全绿"变成假象）
+- `tools/check-bundle-esm.mjs`：CI 侧的产物守卫入口
+- `tools/check-bundle-modules.mjs`：模块接线检查（入口与 export-builder 的直接依赖 + 代表符号是否真的进了产物）
+- `tools/mutation-check.mjs`：变异检验——把已修的缺陷改回去，要求对应测试必须变红
 - `test_export.mjs`：书影音导出自动化测试（17 个测试）
 - `test_simulation.mjs`：模拟验收测试（7 个场景）
 - `test_notes.mjs`：日记导出自动化测试（33 个测试，调用 src/note-parser.mjs，含空列表/结构失配/登录拦截/BLOCKED 误判修复）
@@ -317,6 +370,8 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 
 - 支持豆列 / 书单导出（浮窗面板直接入口）
 - 支持豆瓣日记导出（个人主页与日记列表页入口）
+- 支持豆瓣广播（动态）导出：页面类型判定 → 列表解析 → 翻页 → 去重 → 时间筛选 → 断点存档 → 六种格式交付
+- 广播时间范围筛选（全部 / 指定年份 / 最近一年 / 最近三年 / 自定义起止），日期解析容忍 `2024/5/1`、`2024年5月1日` 等写法，边界日闭合且按北京时间日历日比较
 - 多语言条目支持（含日语等，强制 UTF-8 解码）
 - 导出前字段预选（勾选只导出需要的列）
 - 导出前格式预选（勾选要生成的文件格式，可多选）
@@ -337,20 +392,39 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 ```bash
 npm ci
 npm run build    # src/ -> script.js（CI 会校验产物与源码一致，改了 src 忘 build 会红）
-npm run test:unit # 单元 + 集成测试（12 个套件，269 个测试）
+npm run lint     # node --check + src 全量语法 + test() await 检查 + 产物 ESM 守卫
+npm run test:unit # 单元 + 集成测试（18 个套件，501 个测试）
 npm test          # test:unit + test:e2e（端到端已是强制关卡，不再是非阻塞观测网）
+npm run test:broadcast  # 只跑广播四层：解析 29 · 时间筛选 25 · 流程层 30 · 导出集成 19
 ```
 
 测试清单：`test_export` 17 · `test_simulation` 7 · `test_notes` 33 · `test_xlsx` 23 ·
-`test_integration` 12 · `test_yaml_frontmatter` 13 · `test_state` 31 · `test_export_pure` 30 ·
-`test_filename` 15 · `test_scheduler` 34 · `test_dialog` 37 · `test_list_scope` 17 = 269；
-端到端 `test_e2e` 为 13 个场景 / 25 条断言。
+`test_integration` 22 · `test_yaml_frontmatter` 13 · `test_state` 38 · `test_export_pure` 40 ·
+`test_filename` 15 · `test_scheduler` 34 · `test_dialog` 48 · `test_list_scope` 17 ·
+`test_broadcast_parser` 29 · `test_time_filter` 25 · `test_broadcast_flow` 30 ·
+`test_broadcast_export` 19 · `test_zip_builder` 41 · `test_docx` 50 = **501**；
+端到端 `test_e2e` 为 **54** 条（其中 E2E.42 ~ E2E.54 覆盖广播：翻页、跨页去重、登录墙、
+空列表、结构失配、六种格式产物、数据层筛选、早停与不早停、翻页带范围、续抓、模式隔离）。
+
+> 第 5 轮修掉的一个测试基础设施缺陷：12 个套件共 323 处 `test()` 调用漏了 `await`，
+> 于是汇总先打印"全绿"、进程随后因未处理的 Promise 拒绝以 exit 1 崩掉，
+> 而 `&&` 链把崩溃点之后的套件**整批跳过**（`test_docx` 的 50 条就这样长期没进 CI）。
+> 现在 `npm run lint` 里有一条 `tools/check-test-await.mjs` 专门挡这个。
 
 可单独运行：`npm run test:state` · `test:scheduler` · `test:dialog` · `test:scope` · `test:e2e`。
 
 注意：`test:e2e` 运行在 jsdom 模拟环境中，只证明"脚本产物在 DOM 环境里的行为"，不等价于真实浏览器验证，
 也不等价于线上豆瓣页面验证；导入 Notion / Excel / Obsidian 的实际效果仍需人工确认。
 运行日志与结论见 `STAGE0_VALIDATION.md`。
+
+变异检验（可重跑的证据）：
+
+```bash
+node tools/mutation-check.mjs --fast   # 只跑不依赖构建产物的（秒级）
+node tools/mutation-check.mjs          # 全部（含两条需要重新构建 + 跑端到端的）
+```
+
+本轮 13 条变异全部被对应断言抓住（0 逃逸），清单见 `CODE_REVIEW.md` 第 10 节。
 
 ## License
 

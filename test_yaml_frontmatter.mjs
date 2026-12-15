@@ -49,7 +49,7 @@ const noteItem = {
 console.log('\n===== YAML Frontmatter 真正 YAML Parser 验证测试 =====\n');
 
 // --- Y.1 双引号字段值 ---
-test('Y.1 双引号字段值能被 YAML Parser 正确解析', () => {
+await test('Y.1 双引号字段值能被 YAML Parser 正确解析', () => {
   const files = buildObsidianMd([noteItem]);
   assertEqual(files.length, 1, '应生成 1 个文件');
   const fm = extractFrontmatter(files[0].content);
@@ -57,7 +57,7 @@ test('Y.1 双引号字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.2 单引号字段值 ---
-test('Y.2 单引号字段值能被 YAML Parser 正确解析', () => {
+await test('Y.2 单引号字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: "It's a test" };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -65,7 +65,7 @@ test('Y.2 单引号字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.3 冒号字段值 ---
-test('Y.3 冒号字段值能被 YAML Parser 正确解析', () => {
+await test('Y.3 冒号字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '标题: 副标题' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -73,7 +73,7 @@ test('Y.3 冒号字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.4 # 号字段值 ---
-test('Y.4 # 号字段值能被 YAML Parser 正确解析', () => {
+await test('Y.4 # 号字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '# 热门话题' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -81,7 +81,7 @@ test('Y.4 # 号字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.5 方括号和花括号 ---
-test('Y.5 方括号和花括号字段值能被 YAML Parser 正确解析', () => {
+await test('Y.5 方括号和花括号字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '测试 [括号] 和 {花括号}' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -89,7 +89,7 @@ test('Y.5 方括号和花括号字段值能被 YAML Parser 正确解析', () => 
 });
 
 // --- Y.6 换行与回车 ---
-test('Y.6 换行字段值能被 YAML Parser 正确解析', () => {
+await test('Y.6 换行字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '第一行\n第二行' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -97,7 +97,7 @@ test('Y.6 换行字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.7 中文和日文 ---
-test('Y.7 中文和日文字段值能被 YAML Parser 正确解析', () => {
+await test('Y.7 中文和日文字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '春天の日記 测试中文' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -105,7 +105,7 @@ test('Y.7 中文和日文字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.8 空字符串 ---
-test('Y.8 空字符串字段值能被 YAML Parser 正确解析', () => {
+await test('Y.8 空字符串字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, author: '' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -113,7 +113,7 @@ test('Y.8 空字符串字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.9 看起来像数字的字符串 ---
-test('Y.9 看起来像数字的字符串能被 YAML Parser 正确解析为字符串', () => {
+await test('Y.9 看起来像数字的字符串能被 YAML Parser 正确解析为字符串', () => {
   const item = { ...noteItem, subjectId: '12345' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -121,7 +121,7 @@ test('Y.9 看起来像数字的字符串能被 YAML Parser 正确解析为字符
 });
 
 // --- Y.10 布尔字面量作为字符串 ---
-test('Y.10 true/false 字符串能被 YAML Parser 正确解析', () => {
+await test('Y.10 true/false 字符串能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: 'true' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -129,7 +129,7 @@ test('Y.10 true/false 字符串能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.11 数组标签 ---
-test('Y.11 包含特殊字符的数组标签能被 YAML Parser 正确解析', () => {
+await test('Y.11 包含特殊字符的数组标签能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, tags: ['生活', 'C++', 'A&B'] };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -141,7 +141,7 @@ test('Y.11 包含特殊字符的数组标签能被 YAML Parser 正确解析', ()
 });
 
 // --- Y.12 前后空格 ---
-test('Y.12 前后空格字段值能被 YAML Parser 正确解析', () => {
+await test('Y.12 前后空格字段值能被 YAML Parser 正确解析', () => {
   const item = { ...noteItem, title: '  带空格的标题  ' };
   const files = buildObsidianMd([item]);
   const fm = extractFrontmatter(files[0].content);
@@ -149,7 +149,7 @@ test('Y.12 前后空格字段值能被 YAML Parser 正确解析', () => {
 });
 
 // --- Y.13 所有字段一致性验证 ---
-test('Y.13 所有 frontmatter 字段与原始数据一致', () => {
+await test('Y.13 所有 frontmatter 字段与原始数据一致', () => {
   const files = buildObsidianMd([noteItem]);
   const fm = extractFrontmatter(files[0].content);
   assertEqual(fm.title, noteItem.title, 'title 应一致');
