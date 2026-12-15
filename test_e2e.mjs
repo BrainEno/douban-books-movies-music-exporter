@@ -570,6 +570,7 @@ async function runBrowserExport({
     // 第 7 轮：方案条要在真实面板上被断言。E2E.66 那类 probe 是"现场点按钮"，
     // 而方案条是常驻的一行，收进 run 结果比塞进某个探针回调更清楚。
     profileBar: panelProfileBar(w),
+    panelText: ((w.document.getElementById('douban-media-export-panel-body') || {}).textContent || '').replace(/\s+/g, ' '),
     dialogOpen: Boolean(w.document.querySelector('[role="dialog"]')),
     // 面板"导出格式"下拉的声明（P1-2：README 承诺可以只导出 Excel XLSX，需与实际选项一致）
     formatOptions: panelFormatOptions(w),
@@ -2728,7 +2729,7 @@ function profileSeed(profiles, activeId) {
   });
 }
 
-let sPfBar, sPfAuto, sPfSuggest;
+let sPfBar, sPfAuto, sPfSuggest, sPfHome;
 try {
   sPfBar = await runBrowserExport({
     url: 'https://www.douban.com/people/test/notes',
@@ -2746,6 +2747,33 @@ try {
 } catch (err) {
   sPfBar = null;
   console.log(`  [基础设施] 方案条场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+try {
+  // 个人主页面板：这里既有「一键全量备份」区块又有底部的「本地断点存档」区块，
+  // 第 6 轮的 R6-12 就是被这类"后面还有一整段渲染"的点位冲掉的。方案条必须在，
+  // 且必须与存档区块共存（谁也不许把谁盖掉）。
+  sPfHome = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 2600,
+    autoDriveModals: false,
+    seedStorage: {
+      'douban_media_export_state:braineno:book:collect': JSON.stringify({
+        sourceId: 'braineno', media: 'book', mode: 'collect',
+        items: [{ fetchStatus: 'completed' }, { fetchStatus: 'pending' }],
+        visitedStarts: [0], persistLevel: 'full', updatedAt: '2026-12-13T00:00:00.000Z',
+      }),
+      [PROFILE_PREF_KEY]: profileSeed([
+        { id: 'lite', name: '轻量', formats: ['spreadsheet'], fields: ['title'] },
+      ], 'lite'),
+    },
+  });
+} catch (err) {
+  sPfHome = null;
+  console.log(`  [基础设施] 主页方案条场景未能跑完：${String(err.message).split('\n')[0]}`);
 }
 
 try {
@@ -2810,6 +2838,17 @@ await test('E2E.67 真实面板里出现了「导出方案」这一行（接线�
   assert.ok(bar.buttons.some((t) => t.includes('管理方案')), `应能进入方案管理：${bar.buttons.join('/')}`);
   assert.ok(bar.buttons.some((t) => t.includes('列名')), `应能改列名：${bar.buttons.join('/')}`);
   assert.equal(bar.autoChecked, false, '没设置时默认仍逐项确认——「要确认」是默认状态，不是回归');
+});
+
+await test('E2E.70 个人主页面板里方案条与「本地断点存档」共存（后面那整段渲染不许盖掉它）', () => {
+  assert.ok(sPfHome, '主页面板场景应完成');
+  assert.ok(sPfHome.profileBar, '主页面板也要有方案条（这里比日记页多了备份区块与存档区块）');
+  const labels = sPfHome.profileBar.options.map((o) => o.label);
+  assert.ok(labels.some((t) => t.includes('轻量')), `主页上也要列出用户存的方案：${labels.join(' / ')}`);
+  assert.equal(sPfHome.profileBar.value, 'lite', '激活方案应被恢复');
+  const body = (sPfHome.panelText || '');
+  assert.match(body, /本地断点存档/, '存档区块必须还在（方案条不能把它挤掉）');
+  assert.match(body, /一键全量备份|开始一键全量备份/, '一键备份区块必须还在');
 });
 
 await test('E2E.68 勾了「按方案直接导出」：一个对话框都不弹，产物就是方案说的那几列那几份', () => {

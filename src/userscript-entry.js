@@ -2448,6 +2448,14 @@ import {
         columnLabels: plan.columnLabels,
       };
     }
+    /**
+     * 列名与"要不要跳过确认"是两件事：列名属于方案本身，用户没勾那个复选框不该改变它。
+     * 两条路都取方案列名，但只解析一次（resolveRunPlan 不是免费的，导出主路径上别白跑）。
+     */
+    function autoRunColumnLabels(auto) {
+      if (auto && auto.columnLabels) return auto.columnLabels;
+      return (profileRunPlan() || {}).columnLabels || null;
+    }
     /** 方案信息进备份清单（回溯"这次是用哪套口径备的"） */
     function profileStamp() {
       const profile = activeProfile();
@@ -2714,7 +2722,7 @@ import {
           selectedFormats,
           // 方案的自定义列名对"直接导出"和"逐项确认"两条路都生效：列名属于方案，
           // 用户没勾那个复选框不该改变它。
-          { columnLabels: (auto && auto.columnLabels) || (profileRunPlan() || {}).columnLabels || null }
+          { columnLabels: autoRunColumnLabels(auto) }
         );
       } catch (error) {
         setOverlayStatus(

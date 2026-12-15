@@ -453,7 +453,7 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
   列表结构是从多个开源广播导出器与 RSSHub 的记录交叉印证后构造的。
   真实页面若结构不同，脚本会报「未识别到广播列表结构」并保留存档（不会产出空文件冒充成功），
   此时请把页面结构反馈给维护者更新选择器。详见 `CODE_REVIEW.md` 第 10、11 节。
-  一键全量备份与导出方案的端到端场景（`test_e2e.mjs` E2E.57 ~ E2E.69）用的是**按同一结构手工构造的夹具**，
+  一键全量备份与导出方案的端到端场景（`test_e2e.mjs` E2E.57 ~ E2E.70）用的是**按同一结构手工构造的夹具**，
   能证明编排、失败隔离、熔断、断点续跑、单包交付、方案驱动导出这些行为成立，但**不能代替真机验证**。
 - 导出方案只存在浏览器的 `localStorage` 里，**不跟着 zip 一起备份**：换浏览器或清了站点数据方案就没了，
   重要方案请事先用「管理方案… → 导出 JSON」存一份文件（导入时一律换新 id，不会覆盖你本地的方案）。
@@ -512,7 +512,7 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `test_backup_plan.mjs`：一键备份纯逻辑测试（73 个测试：任务表覆盖、翻页守卫与上限、记账、终态判定、清单字段、包内布局、清单自身体积收敛、README、本地断点存档汇总与清理候选）
 - `test_broadcast_parser.mjs` / `test_time_filter.mjs` / `test_broadcast_flow.mjs` / `test_broadcast_export.mjs`：广播的解析（29）、时间筛选（25）、流程层（30）、导出集成（19）
 - `test_zip_builder.mjs` / `test_docx.mjs`：ZIP 层（41）与 Word 导出（50，含 mammoth 真实读回）
-- `test_e2e.mjs`：端到端验收测试（68 条断言，含一键备份的 E2E.57 ~ E2E.66 与导出方案的 E2E.67 ~ E2E.69），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `test_e2e.mjs`：端到端验收测试（69 条断言，含一键备份的 E2E.57 ~ E2E.66 与导出方案的 E2E.67 ~ E2E.70），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
 - `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列 / 广播 / 备份页面结构夹具（**手工构造**，非抓包快照）
 - `CHANGELOG.md`：版本变更（发布说明的来源）
 - `docs/PUBLISHING.md`：上架脚本托管平台的流程与可直接粘贴的文案
@@ -565,9 +565,10 @@ npm run test:broadcast  # 只跑广播四层：解析 29 · 时间筛选 25 · �
 `test_broadcast_parser` 29 · `test_time_filter` 25 · `test_broadcast_flow` 30 ·
 `test_broadcast_export` 19 · `test_backup_plan` 73 · `test_export_profile` 61 · `test_profile_ui` 21 ·
 `test_zip_builder` 41 · `test_docx` 50 = **667**；
-端到端 `test_e2e` 为 **68** 条（E2E.42 ~ E2E.54 覆盖广播：翻页、跨页去重、登录墙、空列表、
+端到端 `test_e2e` 为 **69** 条（E2E.42 ~ E2E.54 覆盖广播：翻页、跨页去重、登录墙、空列表、
 结构失配、六种格式产物、数据层筛选、早停与不早停、翻页带范围、续抓、模式隔离；
-E2E.57 ~ E2E.66 覆盖一键备份与断点存档面板；E2E.67 ~ E2E.69 覆盖导出方案的两条路径）。
+E2E.57 ~ E2E.66 覆盖一键备份与断点存档面板；E2E.67 ~ E2E.70 覆盖导出方案的两条路径
+与「方案条不被后续渲染盖掉」）。
 
 另有 `node tools/mutation-check.mjs`：**28 条变异检验**，每条把一处生产实现改回它有缺陷的版本，
 要求对应测试必须变红（`--fast` 跑不依赖构建产物的 21 条，其余 7 条重新构建后跑真实 bundle）。

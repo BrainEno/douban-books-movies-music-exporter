@@ -892,13 +892,19 @@ v2.2 之前只有两种状态——全都要（默认），或者在两个确认
 
 - `node test_export_profile.mjs` → 61 通过 / 0 失败；`node test_profile_ui.mjs` → 21 通过 / 0 失败；
   `node test_export_pure.mjs` → 44 通过（含本轮新增列名 H.1~H.4）。
-- `node test_e2e.mjs` → 68 通过 / 0 失败。本轮新增三条**必须跑真实 bundle**的场景：
-  E2E.67 方案条确实在面板里（守 R6-12 / R7-10 那一族渲染顺序问题）、
-  E2E.68 勾了直接导出后驱动器一次按钮都没点却拿到了方案指定的那一份 CSV 且表头是自定义列名、
-  E2E.69 没勾时格式框仍出现且预置值来自方案。
-- `npm test` → exit 0，21 个单元套件 + E2E 共 735 条断言，0 失败；`npm run lint` → exit 0。
-- `node tools/mutation-check.mjs` → 28 条变异全部被抓住（M25 内置默认顶替、M26 enrich 布尔误读、
-  M27 列名不落地、M28 装配层断线）。
+- `node test_e2e.mjs` → 69 通过 / 0 失败。本轮新增四条**必须跑真实 bundle**的场景：
+  E2E.67 日记页面板里方案条确实在（守 R6-12 / R7-10 那一族渲染顺序问题）、
+  E2E.68 勾了直接导出后驱动器 `clicked` 全空（一次按钮都没点）却拿到了方案指定的那一份 CSV 且表头是自定义列名、
+  E2E.69 没勾时格式框仍出现且预置值来自方案、
+  E2E.70 个人主页面板里方案条与「本地断点存档」「一键全量备份」两个区块共存——
+  主页那条路径在方案条之后还有一次整段区块渲染，只有真实 bundle 测得出谁盖掉了谁。
+- `npm test` → exit 0，21 个单元套件 667 条 + E2E 69 条 = 736 条断言，0 失败；`npm run lint` → exit 0
+  （`lint-src` 23 文件 / `check-test-await` 22 套件 729 处顶层 `test()` 全部合规 /
+  `check-bundle-esm` 383.69 KB 无残留 / `check-bundle-modules` 18 项接线声明 + 17 项产物符号）。
+- `npm run build` → `script.js` 383.69 KB / 392,903 字节，`sha256` 头 `6dbe761995b61e98`。
+- `node tools/mutation-check.mjs`（全量）→ **28 条变异：28 抓住 / 0 逃逸**
+  （21 条 `--fast` + 7 条需重新构建跑真实 bundle）；本轮新增 M25 内置默认顶替、M26 enrich 布尔误读、
+  M27 列名不落地、M28 装配层断线，且 M28 与 `--fast` 全组在最后一版源码上**复跑过一遍**。
 - `node tools/check-bundle-modules.mjs` → 接线声明新增 `export-profile` / `profile-ui` 两个直接依赖，
   产物符号核对新增 `resolveRunPlan` / `createProfileUi`，并钉住三个方案条 DOM id。
 

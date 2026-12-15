@@ -7873,6 +7873,10 @@ ${storageNotice}` : message;
         columnLabels: plan.columnLabels
       };
     }
+    function autoRunColumnLabels(auto) {
+      if (auto && auto.columnLabels) return auto.columnLabels;
+      return (profileRunPlan() || {}).columnLabels || null;
+    }
     function profileStamp() {
       const profile = activeProfile();
       if (!profile) return null;
@@ -8101,7 +8105,7 @@ ${storageNotice}` : message;
           selectedFormats,
           // 方案的自定义列名对"直接导出"和"逐项确认"两条路都生效：列名属于方案，
           // 用户没勾那个复选框不该改变它。
-          { columnLabels: auto && auto.columnLabels || (profileRunPlan() || {}).columnLabels || null }
+          { columnLabels: autoRunColumnLabels(auto) }
         );
       } catch (error) {
         setOverlayStatus(

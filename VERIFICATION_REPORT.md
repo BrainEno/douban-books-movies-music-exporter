@@ -539,12 +539,12 @@ Obsidian 的导入观感，以及"上架"本身（出网被限制）。
 | `node test_export_profile.mjs` | **61 通过 / 0 失败**（方案模型、解析消毒、计划求解、摘要、store 读写、导入导出、配额与隐私模式） |
 | `node test_profile_ui.mjs` | **21 通过 / 0 失败**（方案条渲染、计划求解、管理器、存为方案与列名编辑；依赖全部注入，同一个 storage double 重开第二个 store 验真的落盘） |
 | `node test_export_pure.mjs` | **44 通过 / 0 失败**（本轮新增 H.1~H.4 自定义列名 4 条） |
-| `node test_e2e.mjs` | **68 通过 / 0 失败** = 原 65 条 + 本轮 E2E.67 / E2E.68 / E2E.69 |
-| `npm test` | **exit 0**：21 个单元套件 **667 通过 / 0 失败** + 端到端 **68 通过 / 0 失败** = **735 条断言**，日志里 `✗` 行 0 |
-| `npm run build` | `script.js` 383.58 KB / 392,742 字节；`验证通过：构建产物不包含 ESM import 语句` |
-| `sha256sum script.js` | `f5eb780cf3b8b51f…d5a60a5d`（构建前该守卫还拦下过一次产物残留 ESM，见 17.3） |
-| `npm run lint` | exit 0：`node --check script.js` / `lint-src` 23 文件 / `check-test-await` 22 套件 / `check-bundle-esm` 383.58 KB / `check-bundle-modules` 18 项接线声明 + 17 项产物符号 |
-| `node tools/mutation-check.mjs --only=M25/M26/M27/M28` | 4 条本轮变异**全部被预期断言抓住**（汇总见 17.4） |
+| `node test_e2e.mjs` | **69 通过 / 0 失败** = 原 65 条 + 本轮 E2E.67 / E2E.68 / E2E.69 / E2E.70 |
+| `npm test` | **exit 0**：21 个单元套件 **667 通过 / 0 失败** + 端到端 **69 通过 / 0 失败** = **736 条断言**，日志里 `✗` 行 0 |
+| `npm run build` | `script.js` 383.69 KB / 392,903 字节；`验证通过：构建产物不包含 ESM import 语句` |
+| `sha256sum script.js` | `6dbe761995b61e98…`（本轮最后一次构建；此前该守卫还拦下过一次产物残留 ESM，见 17.3） |
+| `npm run lint` | exit 0：`node --check script.js` / `lint-src` 23 文件 / `check-test-await` 22 套件（729 处顶层 `test()` 全部合规）/ `check-bundle-esm` 383.69 KB / `check-bundle-modules` 18 项接线声明 + 17 项产物符号 + 3 个方案条 DOM id |
+| `node tools/mutation-check.mjs`（全量） | **28 条变异：28 抓住 / 0 逃逸**（21 条 `--fast` + 7 条 `needsBuild` 重新构建后跑真实 bundle） |
 
 ### 17.2 「两条路径都成立」是怎么被证明的
 
@@ -555,7 +555,7 @@ Obsidian 的导入观感，以及"上架"本身（出网被限制）。
    `test_profile_ui` A 组（没存过方案时摘要必须写出"内置默认 · 全部字段 · 全部格式"，
    `按方案直接导出` 默认未勾）；E2E.69 之外原有的 65 条端到端断言一条都没改预期就全绿——
    说明默认路径的产物字节没被本轮动过。
-2. **要定制的人随时能定制**：E2E.67（面板上确实有方案条与两个入口）、
+2. **要定制的人随时能定制**：E2E.67 与 E2E.70（两种面板上确实都有方案条，且与存档/备份区块共存）、
    E2E.68（勾了直接导出：驱动器 `clicked` 全空、一次按钮都没点，却只拿到方案指定的
    **那 1 份** CSV，且表头是自定义列名「书名 / 年份」——方案没勾的列一个都没混进来）、
    E2E.69（没勾时格式框照旧出现，预置值来自方案且提示条写明是按方案预置）。
