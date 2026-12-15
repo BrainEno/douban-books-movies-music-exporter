@@ -418,7 +418,7 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 | `npm run build` | `script.js` 327.92 KB / 335,789 字节；`验证通过：构建产物不包含 ESM import 语句` |
 | 连续两次构建 | `sha256` 一致（当前头 `7cb3ddfeb0171205…`；一键备份主体提交时为 `ff0a2dde67d882ce…`）→ **可复现构建** |
 | `npm test` | **exit 0**：19 个单元套件 **581 通过 / 0 失败** + 端到端 **65 通过 / 0 失败** = **646 条断言**，`✗` 行 0（数字为 `29eeba2` 之后重跑） |
-| `npm run lint` | exit 0，5 项全过（`node --check` / `lint-src` 21 文件 / `check-test-await` 20 套件 630 处调用 / `check-bundle-esm` / `check-bundle-modules` 16 项接线 + 15 项产物符号） |
+| `npm run lint` | exit 0，5 项全过（`node --check` / `lint-src` 21 文件 / `check-test-await` 20 套件 639 处顶层 `test()` 调用全部合规 / `check-bundle-esm` 327.92 KB / `check-bundle-modules` 16 项接线声明 + 15 项产物符号） |
 | `node tools/mutation-check.mjs --fast` | 18 条不依赖构建产物的变异全部被预期断言抓住 |
 | `node tools/mutation-check.mjs`（全量） | **24 条变异：24 抓住 / 0 逃逸**（其中 6 条 `needsBuild`，跑真实 bundle：M9、M10、M19、M20、M21、M24） |
 | `git diff --shortstat a72936b HEAD` | **24 files changed, 4836 insertions(+), 53 deletions(-)**（第 6 轮五个提交合计，`fa25df6` 之后重跑；GitHub 侧 `gh pr view 9` 报同一组数字） |
