@@ -9,14 +9,20 @@
 
 | 通道 | 状态 | 依据 |
 | --- | --- | --- |
-| **GitHub Release v2.2.0** | **已公开发布**（2026-12-15） | `gh api .../releases/latest` → `{"draft":false,"tag_name":"v2.2.0","published_at":"2026-12-15T05:17:17Z","target_commitish":"main"}`；`gh api .../tags` → `v2.2.0` |
+| **GitHub Release v2.3.0** | **已公开发布**（2026-12-15） | `gh api .../releases/latest` → `{"draft":false,"tag_name":"v2.3.0","published_at":"2026-12-15T09:18:17Z","target_commitish":"main"}` |
+| v2.3.0 标签指向 | PR #11 的合并提交 | `gh api .../git/ref/tags/v2.3.0` → `9cc97569b1289c049d103637cda8bcd9906b0f99`（== `origin/main`） |
+| 标签上的产物 == 本地产物 | 一致 | `gh api "contents/script.js?ref=v2.3.0"` → blob `24a64cf40fdebaf229e798dcca46a28657d13f45` / 392,903 字节；本地 `git hash-object script.js` → `24a64cf40fdebaf2…`（同一 blob、同一字节数） |
+| **GitHub Release v2.2.0** | 已公开发布（2026-12-15） | `gh api .../releases/latest` → `{"draft":false,"tag_name":"v2.2.0","published_at":"2026-12-15T05:17:17Z","target_commitish":"main"}`；`gh api .../tags` → `v2.2.0` |
 | 标签指向 | PR #9 的合并提交 | `gh api .../git/ref/tags/v2.2.0` → `dd4520c4013ead3c8c5f064c866baf04a5045c15`（`origin/main` 同一提交） |
 | 标签上的产物 == 本地产物 | 一致 | `gh api "contents/script.js?ref=v2.2.0"` → blob `85c0d0b3bdb82f71d4471015c917ae885295687c` / 335,789 字节；本地 `git hash-object script.js` → `85c0d0b3bdb8…` |
 | GitHub Release 附件上传 | **不可用** | `gh release create ... asset` → `Post https://uploads.github.com/... EOF`（沙箱出口只放行 github.com / api.github.com / codeload / npm / pypi） |
 | GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
 | OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
 
-**GitHub 侧已发布完毕**（PR #9 合并 + v2.2.0 标签 + Release 公开，证据见上表）。
+**GitHub 侧已发布完毕**（PR #11 合并 + `v2.3.0` 标签 + Release 公开，main CI
+run `49504617419` conclusion=success，证据见上表；上一版 v2.2.0 见 PR #9 / #10）。
+`raw/v2.3.0/script.js` 的跳转终点 `raw.githubusercontent.com` 不在本环境出网白名单里
+（`SSL_ERROR_SYSCALL`，与 v2.2.0 时相同），所以链接本身只能由上表的 API blob 一致性来证明。
 剩下的只有脚本托管平台：GreasyFork / OpenUserJS 的出网在本环境返回 `000`，且 GreasyFork 没有
 公开提交 API，所以「点提交」这一步必须由你在浏览器里做一次（第 2 节给了逐项字段与可直接粘贴的文案）。
 
