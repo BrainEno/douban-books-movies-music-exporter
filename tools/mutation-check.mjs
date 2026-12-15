@@ -237,6 +237,35 @@ const MUTATIONS = [
     slow: true,
     expectMustFail: /E2E\.58|E2E\.59/,
   },
+  {
+    id: 'M22',
+    file: 'src/state.mjs',
+    from: "  if (typeof storage.key === 'function' && typeof storage.length === 'number') {",
+    to: '  if (false) {',
+    why: 'listStateKeys 只认 storage.keys()：真实 localStorage 没有 keys()，只有 length + key(i)，浏览器里永远列不出存档（测试注入的 Map 型假对象却有 keys()）',
+    cmd: 'node test_state.mjs',
+    expectMustFail: /D\.8/,
+  },
+  {
+    id: 'M23',
+    file: 'src/backup-plan.mjs',
+    from: '      corrupt.push(entry.key);',
+    to: '      void entry;',
+    why: '存档汇总把读不出来的键悄悄丢掉：用户看到"没有存档"，实际有一堆坏数据占着配额，也没法清理',
+    cmd: 'node test_backup_plan.mjs',
+    expectMustFail: /L\.5/,
+  },
+  {
+    id: 'M24',
+    file: 'src/userscript-entry.js',
+    from: '        keys = listStateKeys(storage);',
+    to: '        keys = [];',
+    why: '面板不再枚举存档（collectArchiveEntries 直接给空表）：必须跑真实 bundle 才能发现的接线缺陷',
+    cmd: 'node test_e2e.mjs',
+    needsBuild: true,
+    slow: true,
+    expectMustFail: /E2E\.66/,
+  },
 ];
 
 function run(cmd, opts = {}) {

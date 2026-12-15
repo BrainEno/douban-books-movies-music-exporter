@@ -20,6 +20,7 @@ import {
   persistState,
   removeState,
   listStateKeys,
+  enumerateStorageKeys,
   getPreferenceKey,
   createCheckpointPolicy,
   createSerializedTask,
@@ -379,7 +380,26 @@ await test('D.8 listStateKeys 只列出本脚本的存档', () => {
   const keys = listStateKeys(storage);
   assert.deepEqual(keys, [getStorageKey('a', 'book', 'collect')], JSON.stringify(keys));
   assert.ok(keys.every((k) => k.startsWith(`${STORAGE_PREFIX}:`)));
-  assert.deepEqual(listStateKeys({ getItem() {} }), [], '没有 keys() 时退化为空数组');
+  // I.8 真实 localStorage 的形状：只有 length + key(i)，**没有 keys()**
+  const asRealLocalStorage = {
+    store: new Map([
+      ['douban_media_export_state:u:book:collect', '{}'],
+      ['douban_media_export_pref:formats', '{}'],
+      ['unrelated:key', '1'],
+    ]),
+    getItem(k) {
+      return this.store.has(k) ? this.store.get(k) : null;
+    },
+    key(i) {
+      return [...this.store.keys()][i] ?? null;
+    },
+    get length() {
+      return this.store.size;
+    },
+  };
+  assert.deepEqual(listStateKeys(asRealLocalStorage), ['douban_media_export_state:u:book:collect'], '真实 localStorage 没有 keys()，必须退到 length + key(i) 枚举');
+  assert.deepEqual(enumerateStorageKeys(asRealLocalStorage).length, 3);
+  assert.deepEqual(enumerateStorageKeys({ getItem() {} }), [], '既没有 keys() 也没有 length 时退化为空数组');
 });
 
 // ============================================================

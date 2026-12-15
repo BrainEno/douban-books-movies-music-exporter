@@ -2603,6 +2603,81 @@ await test('E2E.64 范围对话框点取消：不发请求、不清存档、不�
 });
 
 // ============================================================
+// 第 6 轮补充：本地断点存档的可见性 E2E.66
+//
+// 面板必须让用户看见"脚本在我浏览器里留了多少东西"并能一键清掉，
+// 否则"断点续抓"只是个看不见的负债（一键备份一次就能塞进几十 MB）。
+// ============================================================
+
+let sBkPanel;
+try {
+  sBkPanel = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 2600,
+    autoDriveModals: false,
+    seedStorage: {
+      // 一份正常存档（1 条已完成 + 1 条待补抓）与一份被截断的坏数据
+      'douban_media_export_state:braineno:book:collect': JSON.stringify({
+        sourceId: 'braineno', media: 'book', mode: 'collect',
+        items: [{ fetchStatus: 'completed' }, { fetchStatus: 'pending' }],
+        visitedStarts: [0], persistLevel: 'full', updatedAt: '2026-12-13T00:00:00.000Z',
+      }),
+      'douban_media_export_state:braineno:note:note': '{"items":[ 坏掉的',
+      'douban_media_export_pref:formats': '{"v":2,"values":{}}',
+    },
+    probe: (w, ctx) => {
+      const panelBody = w.document.getElementById('douban-media-export-panel-body');
+      const dialog = w.document.querySelector('[role="dialog"]');
+      if (!dialog) {
+        if (ctx.buttons.some((b) => b.textContent.trim() === '清掉读不出来的')) {
+          const b = ctx.buttons.find((x) => x.textContent.trim() === '清掉读不出来的');
+          const text = panelBody ? panelBody.textContent.replace(/\s+/g, ' ') : '';
+          b.click();
+          return { kind: 'clean-corrupt', text };
+        }
+        const clean = ctx.buttons.find((b) => b.textContent.trim() === '清理');
+        if (clean) {
+          const text = panelBody ? panelBody.textContent.replace(/\s+/g, ' ') : '';
+          clean.click();
+          return { kind: 'panel-clean', text };
+        }
+        return null;
+      }
+      const confirm = [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '清理');
+      if (confirm) {
+        confirm.click();
+        return { kind: 'dialog-confirm' };
+      }
+      return null;
+    },
+  });
+} catch (err) {
+  console.log(`  [基础设施] 存档面板场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.66 面板列出本地断点存档，并能一键清掉（含读不出来的那份）', () => {
+  assert.ok(sBkPanel, '存档面板场景应完成');
+  const hits = sBkPanel.probeHits.filter(Boolean);
+  const kinds = hits.map((h) => h.kind);
+  assert.ok(kinds.includes('panel-clean'), `面板应出现「清理」按钮，实际探针：${JSON.stringify(kinds)}`);
+  assert.ok(kinds.includes('dialog-confirm'), '清理必须二次确认（误点等于把几小时的抓取清零）');
+  assert.ok(kinds.includes('clean-corrupt'), `读不出来的存档应给出单独的清理事件，实际：${JSON.stringify(kinds)}`);
+  const text = (hits.find((h) => h.text) || {}).text || '';
+  assert.match(text, /本地断点存档/);
+  assert.match(text, /共 1 份存档 · 2 条目/, `汇总行不对：${text}`);
+  assert.match(text, /书籍 · 已标记/, `类别名要给人看得懂：${text}`);
+  assert.match(text, /1 条待补抓/, `待补抓条数要看得见：${text}`);
+  assert.match(text, /另有 1 份存档读不出来/, `坏数据必须单独报出，而不是当成"没有存档"：${text}`);
+  assert.equal(text.includes('douban_media_export_pref'), false, '偏好键不能被当成存档列出来');
+  const left = sBkPanel.states.map((x) => x.key);
+  assert.deepEqual(left, [], `两份存档都应被清掉，实际残留：${left.join(', ')}`);
+  assert.equal(sBkPanel.requests.length, 0, '看/清存档不该发任何网络请求');
+});
+
+// ============================================================
 // 汇总
 // ============================================================
 

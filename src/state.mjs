@@ -378,12 +378,40 @@ export function removeState(storage, key, { logger = null } = {}) {
 
 /**
  * 列出同一站点残留的断点存档（用于清理入口 / 排查"为什么一直弹恢复框"）。
- * storage 需要提供 keys() 时才可用；没有则退化为 []。
+ * storage 可以是真实 localStorage（只有 length + key(i)）或测试里的 Map 型假对象（有 keys()）。
  */
+
+/**
+ * 枚举存储里所有键。
+ *
+ * 真实 `localStorage` **没有** `keys()` 方法——它只有 `length` 和 `key(i)`。
+ * 早先这里只认 `keys()`，于是 listStateKeys() 在浏览器里**永远返回空数组**，
+ * 只在测试假对象上"能跑"：注入式 Map 型 storage 有 keys()，真环境没有。
+ * 这是"测试替身 ≠ 真实依赖"的典型缺陷，靠读代码看不出来，只有拿 localStorage 形状的
+ * 假对象去跑才会暴露。
+ */
+export function enumerateStorageKeys(storage) {
+  if (!storage) return [];
+  if (typeof storage.keys === 'function') {
+    try {
+      return Array.from(storage.keys() || []).map(String);
+    } catch (_) {
+      /* 落到 Web Storage 的枚举方式 */
+    }
+  }
+  if (typeof storage.key === 'function' && typeof storage.length === 'number') {
+    const out = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (k != null) out.push(String(k));
+    }
+    return out;
+  }
+  return [];
+}
+
 export function listStateKeys(storage) {
-  if (!storage || typeof storage.keys !== 'function') return [];
-  return storage
-    .keys()
+  return enumerateStorageKeys(storage)
     .filter((k) => String(k).startsWith(`${STORAGE_PREFIX}:`))
     // 双重保险：即使有历史版本把偏好写进了 state 前缀，也不把它当存档
     .filter((k) => !PREF_BLACKLIST.includes(String(k).slice(STORAGE_PREFIX.length + 1)));

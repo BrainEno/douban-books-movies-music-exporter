@@ -83,6 +83,8 @@ import {
   buildBackupManifest,
   buildBackupReadme,
   assembleBackupEntries,
+  describeArchives,
+  archiveRowSummary,
   stabilizeManifestFiles,
   backupEntriesFromDownloads,
   backupTaskDefinitions,
@@ -117,6 +119,7 @@ import {
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
+  listStateKeys,
   getStorageKey,
   readState as readStateFromStorage,
   persistState,
@@ -962,6 +965,13 @@ import {
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
       buttonsWrap.appendChild(broadcastBtn);
+      // 存档可见性挂在个人主页面板底部（必须在上面那段 innerHTML 之后，否则会被整体覆盖掉）：
+      // 这里是一键备份的入口，用户点之前最该看到"上次还剩多少没抓完、占了我多大存储"。
+      try {
+        renderArchiveSection(panelBody);
+      } catch (error) {
+        console.warn("[\u8C46\u74E3\u5907\u4EFD] archive-section-failed: " + String((error && error.message) || error));
+      }
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -2894,6 +2904,116 @@ import {
       } catch (_) {
         return 0;
       }
+    }
+    // ---------- 本地断点存档的可见性（闭环的最后一环） ----------
+    // 脚本承诺"中途关掉浏览器也能继续"，那就必须让用户看得见这些断点：
+    // 存在哪几类、各多少条、占多大、哪份是七天前留下的。否则等于把用户的浏览器存储
+    // 变成看不见的负债——一键备份一次就能塞进去几十 MB，而用户唯一的查看方式是开控制台。
+    function collectArchiveEntries() {
+      const storage = prefStorage();
+      if (!storage) return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      let keys = [];
+      try {
+        keys = listStateKeys(storage);
+      } catch (error) {
+        return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      }
+      const entries = keys.map((key) => {
+        let raw = null;
+        let bytes = 0;
+        try {
+          raw = storage.getItem(key);
+          // localStorage 的配额按 UTF-16 码元计，不是按字符数
+          bytes = raw ? raw.length * 2 : 0;
+        } catch (_) {
+          raw = null;
+        }
+        return { key, raw, bytes };
+      });
+      return describeArchives(entries, { now: new Date() });
+    }
+    function renderArchiveSection(panelBody) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "border-top:1px solid #eee;margin-top:12px;padding-top:10px;";
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;margin-bottom:6px;";
+      title.textContent = "\u672C\u5730\u65AD\u70B9\u5B58\u6863";
+      wrap.appendChild(title);
+      const body = document.createElement("div");
+      body.style.cssText = "font-size:12px;color:#666;";
+      wrap.appendChild(body);
+      const makeButton = (label, color) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.style.cssText = `border:1px solid #ddd;background:#fff;color:${color};border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;`;
+        return b;
+      };
+      const refresh = () => {
+        const info = collectArchiveEntries();
+        body.textContent = "";
+        if (info.storageUnavailable) {
+          const line = document.createElement("div");
+          line.textContent = "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u65E0\u6CD5\u65AD\u70B9\u7EED\u6293\u3002";
+          body.appendChild(line);
+          return;
+        }
+        if (!info.rows.length && !info.corrupt.length) {
+          const line = document.createElement("div");
+          line.textContent = "\u76EE\u524D\u6CA1\u6709\u672A\u5B8C\u6210\u7684\u5B58\u6863\uFF1B\u5907\u4EFD\u5168\u90E8\u5B8C\u6210\u540E\u4F1A\u81EA\u52A8\u6E05\u7A7A\u3002";
+          body.appendChild(line);
+          return;
+        }
+        const sum = document.createElement("div");
+        sum.style.cssText = "margin-bottom:6px;";
+        sum.textContent = `\u5171 ${info.totals.count} \u4EFD\u5B58\u6863 \u00b7 ${info.totals.items} \u6761\u76EE \u00b7 \u7ea6 ${(info.totals.bytes / 1024 / 1024).toFixed(2)} MB`;
+        body.appendChild(sum);
+        for (const row of info.rows) {
+          const line = document.createElement("div");
+          line.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:4px;";
+          const text = document.createElement("span");
+          text.style.cssText = "flex:1;";
+          text.textContent = archiveRowSummary(row);
+          const del = makeButton("\u6E05\u7406", "#666");
+          del.addEventListener("click", () => {
+            const key = `${STORAGE_PREFIX}:${row.sourceId}:${row.media}:${row.mode}`;
+            openDialog(document, {
+              title: "\u6E05\u7406\u8FD9\u4EFD\u5B58\u6863\uFF1F",
+              description: `${archiveRowSummary(row)}\n\u6E05\u6389\u4E4B\u540E\u8FD9\u4E00\u7C7B\u7684\u6293\u53D6\u8FDB\u5EA6\u5C31\u6CA1\u4E86\uFF0C\u53EA\u80FD\u4ECE\u5934\u518D\u6293\u3002\u5DF2\u4E0B\u8F7D\u7684\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\u3002`,
+              contentNodes: [],
+              backdrop: "none",
+              actions: [
+                { value: "cancel", label: "\u4FDD\u7559", kind: "secondary" },
+                { value: "ok", label: "\u6E05\u7406", kind: "primary" }
+              ],
+              onClose: (reason, action) => {
+                if (!action || action.value !== "ok") return;
+                removeState(localStorage, key, {
+                  logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] ${kind}: ${detail}`)
+                });
+                refresh();
+              }
+            });
+          });
+          line.appendChild(text);
+          line.appendChild(del);
+          body.appendChild(line);
+        }
+        if (info.corrupt.length) {
+          const bad = document.createElement("div");
+          bad.style.cssText = "color:#c0392b;margin-top:6px;";
+          bad.textContent = `\u53E6\u6709 ${info.corrupt.length} \u4EFD\u5B58\u6863\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u662F\u5199\u5165\u65f6\u88AB\u6D4F\u89C8\u5668\u622A\u65AD\uFF09\u3002`;
+          const cleanBad = makeButton("\u6E05\u6389\u8BFB\u4E0D\u51FA\u6765\u7684", "#c0392b");
+          cleanBad.addEventListener("click", () => {
+            for (const key of info.corrupt) removeState(localStorage, key);
+            refresh();
+          });
+          bad.appendChild(cleanBad);
+          body.appendChild(bad);
+        }
+      };
+      refresh();
+      panelBody.appendChild(wrap);
     }
     async function runBackupFlow(payload) {
       const people = backupPeopleOf(payload);

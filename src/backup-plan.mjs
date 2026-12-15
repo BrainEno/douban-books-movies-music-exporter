@@ -480,3 +480,129 @@ export const BACKUP_GROUP_DIRS = Object.freeze([
   ['note', 'notes'],
   ['broadcast', 'broadcasts'],
 ]);
+
+// ============================================================
+// 本地断点存档的可见性（第 6 轮补的闭环缺口）
+//
+// 脚本对用户承诺"中途关掉浏览器也能从断点继续"，但此前**没有任何地方能看到这些断点**：
+// 它们躺在 localStorage 里，用户想知道"上次备份存了多少、占多大、要不要清掉"只能开控制台。
+// 承诺了机制却不给出口，等于把用户的浏览器存储变成看不见的负债——
+// 尤其是一键备份这种一次能塞进几十 MB 的场景。
+// 本层是纯计算：给它 (key → 原始字符串) 的条目，它给出可展示的表格行。
+// ============================================================
+
+const ARCHIVE_PREFIX = 'douban_media_export_state:';
+
+/** 存档键 → {sourceId, media, mode}；不是存档键就返回 null */
+export function parseArchiveKey(key) {
+  const raw = String(key || '');
+  if (!raw.startsWith(ARCHIVE_PREFIX)) return null;
+  const parts = raw.slice(ARCHIVE_PREFIX.length).split(':');
+  if (parts.length < 3) return null;
+  const mode = parts.pop();
+  const media = parts.pop();
+  const sourceId = parts.join(':'); // sourceId 自身可能含冒号（历史格式），不能按段切丢
+  if (!sourceId || !media || !mode) return null;
+  return { sourceId, media, mode };
+}
+
+const MEDIA_LABEL = {
+  book: '书籍',
+  movie: '电影',
+  music: '音乐',
+  note: '日记',
+  broadcast: '广播',
+  mixed: '混合（豆列）',
+  backup: '一键备份',
+  unknown: '未知',
+};
+const MODE_LABEL = {
+  collect: '已标记',
+  wish: '想标',
+  note: '日记',
+  broadcast: '广播',
+  doulist: '豆列',
+  full: '全量',
+};
+
+/** 给用户看的类别名（认不出的原样显示，绝不显示成"未知"骗人） */
+export function archiveTypeLabel(media, mode) {
+  const m = MEDIA_LABEL[media] || media;
+  const d = MODE_LABEL[mode];
+  return d ? `${m} · ${d}` : String(m);
+}
+
+/**
+ * 把 localStorage 里的条目汇总成可展示的存档表。
+ *
+ * @param {Array<{key:string, raw:string|null}>} entries 只传存档键即可；raw 为原始字符串
+ * @returns {{rows:object[], totals:{count:number, items:number, bytes:number}, skipped:number, corrupt:string[]}}
+ *   解析失败的键**列出来但不计入 rows**（不能因为一条坏数据就报"没有存档"，
+ *   也不能把它当成 0 条——用户会以为没东西可清）
+ */
+export function describeArchives(entries, opts = {}) {
+  const nowMs = opts.now instanceof Date ? opts.now.getTime() : Date.now();
+  const rows = [];
+  const corrupt = [];
+  let skipped = 0;
+  for (const entry of entries || []) {
+    const parsed = parseArchiveKey(entry && entry.key);
+    if (!parsed) {
+      skipped += 1;
+      continue;
+    }
+    let state = null;
+    if (entry.raw) {
+      try {
+        state = JSON.parse(entry.raw);
+      } catch (_) {
+        state = null;
+      }
+    }
+    if (!state || !Array.isArray(state.items)) {
+      corrupt.push(entry.key);
+      continue;
+    }
+    const items = state.items.length;
+    const pending = state.items.filter((i) => i && i.fetchStatus && i.fetchStatus !== 'completed').length;
+    const bytes = Number(entry.bytes != null ? entry.bytes : (entry.raw ? entry.raw.length : 0)) || 0;
+    const updatedAt = String(state.updatedAt || state.createdAt || '');
+    const ageMs = Date.parse(updatedAt) ? nowMs - Date.parse(updatedAt) : null;
+    rows.push({
+      ...parsed,
+      label: archiveTypeLabel(parsed.media, parsed.mode),
+      items,
+      pending,
+      pages: Array.isArray(state.visitedStarts) ? state.visitedStarts.length : 0,
+      backupTasks: state.backup && Array.isArray(state.backup.tasks) ? state.backup.tasks.filter((t) => t && t.status !== 'done' && t.status !== 'skipped').length : 0,
+      persistLevel: state.persistLevel || 'full',
+      updatedAt: updatedAt || '(无时间戳)',
+      ageMs,
+      stale: ageMs != null && ageMs > 7 * 24 * 3600 * 1000,
+      bytes,
+    });
+  }
+  rows.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+  return {
+    rows,
+    skipped,
+    corrupt,
+    totals: {
+      count: rows.length,
+      items: rows.reduce((n, r) => n + r.items, 0),
+      bytes: rows.reduce((n, r) => n + r.bytes, 0),
+    },
+  };
+}
+
+/** 存档表的一行摘要（面板与对话框共用，避免两处各写一套措辞） */
+export function archiveRowSummary(row) {
+  const mb = (row.bytes / 1024 / 1024).toFixed(row.bytes > 1024 * 1024 ? 2 : 0);
+  const bits = [`${row.label}`, `${row.items} 条`];
+  if (row.pending) bits.push(`${row.pending} 条待补抓`);
+  if (row.backupTasks) bits.push(`${row.backupTasks} 个备份任务未完成`);
+  if (row.persistLevel && row.persistLevel !== 'full') bits.push(`存档档位 ${row.persistLevel}`);
+  if (row.stale) bits.push('超过 7 天');
+  bits.push(`${mb} KB`);
+  return bits.join(' · ');
+}

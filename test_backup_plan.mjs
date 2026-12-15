@@ -32,6 +32,10 @@ import {
   backupEntriesFromDownloads,
   backupTaskDefinitions,
   defaultBackupInclude,
+  parseArchiveKey,
+  archiveTypeLabel,
+  describeArchives,
+  archiveRowSummary,
 } from './src/backup-plan.mjs';
 import { utf8Bytes } from './src/zip-builder.mjs';
 
@@ -703,6 +707,95 @@ await test('K.3 BACKUP_TASKS 冻结：拼错键名会在写的时候报错而不
   assert.throws(() => {
     BACKUP_TASKS.BOOK_COLLECT = 'oops';
   }, TypeError);
+});
+
+console.log('\n--- L. 本地断点存档的可见性 ---');
+
+function st(items, over = {}) {
+  return JSON.stringify({ items, visitedStarts: [], updatedAt: '2026-12-13T00:00:00.000Z', persistLevel: 'full', ...over });
+}
+
+await test('L.1 存档键解析出 sourceId / media / mode', () => {
+  assert.deepEqual(parseArchiveKey('douban_media_export_state:braineno:book:collect'), { sourceId: 'braineno', media: 'book', mode: 'collect' });
+  assert.deepEqual(parseArchiveKey('douban_media_export_state:backup-braineno:backup:full'), { sourceId: 'backup-braineno', media: 'backup', mode: 'full' });
+});
+
+await test('L.2 sourceId 自身含冒号时不能切错（历史格式），非存档键返回 null', () => {
+  assert.deepEqual(parseArchiveKey('douban_media_export_state:doulist:12345:mixed:doulist'), { sourceId: 'doulist:12345', media: 'mixed', mode: 'doulist' });
+  assert.equal(parseArchiveKey('douban_media_export_pref:field-prefs'), null);
+  assert.equal(parseArchiveKey('douban_media_export_state:onlyid:book'), null);
+  assert.equal(parseArchiveKey(''), null);
+});
+
+await test('L.3 类别名给人看得懂的话（而不是 backup / collect 这种内部标识）', () => {
+  assert.equal(archiveTypeLabel('book', 'collect'), '书籍 · 已标记');
+  assert.equal(archiveTypeLabel('backup', 'full'), '一键备份 · 全量');
+  assert.equal(archiveTypeLabel('note', 'note'), '日记 · 日记');
+  assert.equal(archiveTypeLabel('weird', 'x'), 'weird', '认不出的类别原样显示，不许冒充"未知"');
+});
+
+await test('L.4 汇总表给出条数/待补抓/未完成备份任务/体积', () => {
+  const out = describeArchives([
+    { key: 'douban_media_export_state:braineno:book:collect', raw: st([{ fetchStatus: 'completed' }, { fetchStatus: 'pending' }]), bytes: 2048 },
+    { key: 'douban_media_export_state:backup-braineno:backup:full', raw: st([{ fetchStatus: 'completed' }], { backup: { tasks: [{ key: 'notes', status: 'partial' }, { key: 'broadcasts', status: 'done' }, { key: 'movies', status: 'skipped' }] } }), bytes: 4096 },
+  ], { now: new Date(Date.UTC(2026, 11, 14, 0, 0, 0)) });
+  assert.equal(out.rows.length, 2);
+  assert.deepEqual(out.totals, { count: 2, items: 3, bytes: 6144 });
+  const bk = out.rows.find((r) => r.media === 'book');
+  assert.equal(bk.pending, 1);
+  assert.equal(bk.ageMs, 86400000, '按传入 now 计算年龄（可重复，不看机器时间）');
+  assert.equal(bk.stale, false);
+  const backup = out.rows.find((r) => r.media === 'backup');
+  assert.equal(backup.backupTasks, 1, '只数没跑完的任务（done/skipped 不算欠账）');
+});
+
+await test('L.5 坏数据列出来但不计入 rows（不能报"没有存档"）', () => {
+  const out = describeArchives([
+    { key: 'douban_media_export_state:braineno:book:collect', raw: '{ 坏掉的 JSON' },
+    { key: 'douban_media_export_state:braineno:music:wish', raw: JSON.stringify({ items: '不是数组' }) },
+    { key: 'douban_media_export_state:braineno:note:note', raw: st([{ fetchStatus: 'completed' }]) },
+    { key: 'douban_media_export_pref:formats', raw: '{}' },
+  ]);
+  assert.equal(out.rows.length, 1);
+  assert.deepEqual(out.corrupt, ['douban_media_export_state:braineno:book:collect', 'douban_media_export_state:braineno:music:wish']);
+  assert.equal(out.skipped, 1, '非存档键被跳过（不计为坏数据）');
+  assert.equal(out.totals.count, 1);
+});
+
+await test('L.6 空 raw / 缺时间戳也不炸，并按更新时间倒序', () => {
+  const out = describeArchives([
+    { key: 'douban_media_export_state:a:book:collect', raw: JSON.stringify({ items: [], updatedAt: '2026-01-01T00:00:00.000Z' }) },
+    { key: 'douban_media_export_state:b:book:collect', raw: JSON.stringify({ items: [] }) },
+    { key: 'douban_media_export_state:c:book:wish', raw: null },
+  ]);
+  assert.equal(out.rows.length, 2, 'raw 为 null 的存档算坏数据，不算 0 条的正常存档');
+  // 排序：有时间的按新→旧，没时间戳的排最后（面板一眼就能看到"上次是哪次"）
+  assert.deepEqual(out.rows.map((r) => r.sourceId), ['a', 'b']);
+  assert.equal(out.rows[1].updatedAt, '(无时间戳)');
+  assert.equal(out.rows[1].stale, false, '没时间戳就不许判定为过期');
+  assert.equal(out.rows[1].items, 0);
+});
+
+await test('L.7 一行摘要包含体积与欠账，超过 7 天要标出来', () => {
+  const row = describeArchives([
+    { key: 'douban_media_export_state:x:backup:full', raw: st(new Array(3).fill({ fetchStatus: 'pending' }), { persistLevel: 'lite', updatedAt: '2020-01-01T00:00:00.000Z' }) },
+  ], { now: new Date(Date.UTC(2026, 11, 14)) }).rows[0];
+  assert.equal(row.stale, true);
+  const text = archiveRowSummary(row);
+  assert.match(text, /一键备份 · 全量/);
+  assert.match(text, /3 条待补抓/);
+  assert.match(text, /存档档位 lite/);
+  assert.match(text, /超过 7 天/);
+  assert.match(text, /KB/);
+});
+
+await test('L.8 清理存档的候选集合：只挑得出真实存在的存档键', () => {
+  const out = describeArchives([
+    { key: 'douban_media_export_state:x:book:collect', raw: st([{ fetchStatus: 'completed' }]) },
+    { key: 'douban_media_export_pref:formats', raw: '{}' },
+  ]);
+  const keys = out.rows.map((r) => `douban_media_export_state:${r.sourceId}:${r.media}:${r.mode}`);
+  assert.deepEqual(keys, ['douban_media_export_state:x:book:collect'], '拼回去必须等于原键，否则删除会删错对象');
 });
 
 console.log('\n===== 一键备份逻辑测试结果: ' + passed + ' 通过, ' + failed + ' 失败 =====\n');
