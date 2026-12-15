@@ -594,3 +594,17 @@ Obsidian 的导入观感，以及"上架"本身（出网被限制）。
    `docs/PUBLISHING.md` 的逐项文案继续作为用户侧粘贴材料。
 5. **跨版本方案迁移**：只实现了"版本不符 ⇒ 受限项回退不限、名字与列名保留"这一条兜底策略，
    真正的迁移脚本还没写（本轮没有需要迁移的版本，属未来风险项）。
+
+### 17.6 发布这一步实际做到了哪里（2026-12-15 执行）
+
+| 检查 | 结果 |
+| --- | --- |
+| PR #11 合并 | `gh pr view 11` → `state:MERGED`，merge commit `9cc97569b1289c049d103637cda8bcd9906b0f99` |
+| 合并后 main CI | run `49504617419` → `status:completed, conclusion:success`（构建 + lint + 736 条断言） |
+| 发布 Release | `gh release create v2.3.0 --target main --notes-file …` → <https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.3.0> |
+| 发布状态 | `gh api .../releases/latest` → `{"tag":"v2.3.0","draft":false,"live":"2026-12-15T09:18:17Z","target":"main"}` |
+| 标签指向 | `gh api .../git/ref/tags/v2.3.0` → `9cc97569b128…`（与 `origin/main` 同一提交） |
+| 用户拿到的产物 == 被验过的产物 | `gh api "contents/script.js?ref=v2.3.0"` → blob `24a64cf40fdebaf229e798dcca46a28657d13f45` / 392,903 字节；本地 `git hash-object script.js` → 同一个 blob。**736 条断言验的就是这份字节** |
+| 固定版本安装链接 | `…/raw/v2.3.0/script.js`。跳转终点 `raw.githubusercontent.com` 不在本环境出网白名单内（`curl` → `SSL_ERROR_SYSCALL`，v2.2.0 时同样如此），因此**没有**由本环境实访；上表的 API blob 一致是现有最强证据 |
+| Release 附件 | 仍未上传：`uploads.github.com` 在本环境 `EOF`（第 6 轮已记录），安装一律走 raw 链接 |
+| GreasyFork / OpenUserJS 上架 | 仍未完成：出网 `000`，需作者账号在浏览器里按 `docs/PUBLISHING.md` §2 粘贴提交 |
