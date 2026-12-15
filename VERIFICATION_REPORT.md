@@ -401,3 +401,70 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 于是出现"打印全绿 → 进程 exit 1 → `&&` 链把后面的套件整批跳过"。
 直接后果是 `test_docx`（50 条）与 `test_zip_builder` 尾部几条长期没有真正参与门控。
 已修：补 `await` + 新增 `tools/check-test-await.mjs` 接进 `npm run lint` 与 CI。
+
+---
+
+## 16. 第 6 轮（一键全量备份 + 发布就绪）验证记录 · 2026-12-13
+
+基线：分支 `arena/06123267-douban-books-movies-music-expo` 的第 5 轮末端 `a72936b`。
+本轮提交：`2365dd9`（已推送）。PR：**#8**（同一 PR 内含第 5 轮与本轮）。
+
+### 16.1 本轮跑过的命令与实测结果
+
+| 命令 | 实测结果 |
+| --- | --- |
+| `npm ci` | 成功（沙箱 `node_modules` 初始为空，先装再测） |
+| `npm run build` | `script.js` 318.29 KB / 325,932 字节；`验证通过：构建产物不包含 ESM import 语句` |
+| 连续两次构建 | `sha256` 一致（`ff0a2dde67d882ce…`）→ **可复现构建** |
+| `npm test` | **exit 0**：19 个单元套件 **573 通过 / 0 失败** + 端到端 **64 通过 / 0 失败** = **637 条断言**，`✗` 行 0 |
+| `npm run lint` | exit 0，5 项全过（`node --check` / `lint-src` 21 文件 / `check-test-await` 20 套件 630 处调用 / `check-bundle-esm` / `check-bundle-modules` 16 项接线 + 15 项产物符号） |
+| `node tools/mutation-check.mjs --fast` | 16 条变异全部被预期断言抓住 |
+| `--only=M9` / `M10` / `M19` / `M20` / `M21` | 5 条端到端级变异（需重建产物）也全部被抓住 → 合计 **21/21，0 逃逸** |
+| `git diff --shortstat a72936b HEAD` | **21 files changed, 3645 insertions(+), 46 deletions(-)** |
+| 手写行数分布（同一 diff 内除 `script.js` 855 行为构建产物） | `src/` 1083（其中新增 `src/backup-plan.mjs`）、测试 1194、夹具 258、`tools/` 82、文档 152、其它 21 → **手写 ≈2790 行** |
+| `gh api repos/.../releases` | `{"draft":true,"tag_name":"v2.2.0","name":"v2.2.0 一键全量备份"}` |
+| `gh api repos/.../tags` | `0`（草稿发布不生成标签，公开前不污染标签列表） |
+| `gh release create v0.0.0-verify ... asset.txt` | 释放创建成功、**资产上传失败**：`Post https://uploads.github.com/... EOF` → 该自检草稿已删除 |
+| `curl https://greasyfork.org/`、`update.greasyfork.org`、`openuserjs.org` | 全部 `000`（连接失败）→ **上架无法由本环境完成** |
+
+### 16.2 本轮的"闭环"判定：改了什么，为什么这才算闭环
+
+改前：备份自己的豆瓣 = 点 8 个按钮、收 8 个文件、自己记住哪个是什么。
+改后（E2E.57 为证）：**一次点击 → 11 次抓取（8 类 + 3 个第 2 页）→ 1 个 zip**。
+
+| 闭环缺口 | 本轮做法 | 证据 |
+| --- | --- | --- |
+| 没有"全量"入口 | 个人主页浮窗顶部「一键全量备份」+ 页内跨 3 站点抓取（不跳页） | E2E.57（`navigations.length === 0`、hosts = book/movie/music/www） |
+| 交付物是一堆文件 | 按类别分目录打包成单 zip，附 `MANIFEST.json` + `README.txt` | E2E.58、E2E.60 |
+| 失败会把整轮带走 | 单类别失败隔离 + 登录墙熔断 + 断点保留 | E2E.61、E2E.62、M20 |
+| 说不清"备全了没有" | `incomplete` 分任务级 / 条目级；`byMedia` 与 `byDir` 对得上包内目录 | E2E.58 |
+| 重跑等于从头再抓 | 任务表落盘 + 续跑/直接打包/清零三选 | E2E.63、M14 |
+| 无发布元数据 | `package.json` 为版本唯一真源、构建期校验 `@version` 一致、`CHANGELOG.md`、`docs/PUBLISHING.md` | `npm run build`（不一致即失败） |
+
+### 16.3 明确"未验证"的部分（不写进已验证）
+
+1. **上架未完成**：GreasyFork / OpenUserJS 的出网在本环境全部失败，且 GreasyFork 无公开提交 API。
+   本轮交付到"可提交"状态：`docs/PUBLISHING.md` 里有逐项字段与可直接粘贴的中英文描述文案。
+2. **GitHub Release 只有草稿**：附件上传被网络边界挡住（实测 `uploads.github.com` EOF），
+   故安装路径用 raw 链接而非 Release 资产；发布动作留给合并后的一次 `gh release edit --draft=false`。
+3. **豆瓣线上真实 DOM 未验证**：出网到 `*.douban.com` 失败；备份与广播的列表结构夹具是**手工构造**的
+   （每个夹具头部注明），E2E 证明的是编排/失败隔离/熔断/续跑/单包交付这些行为成立。
+4. **真实脚本管理器安装未执行**：`GM_xmlhttpRequest` 跨域、`@connect` 放行、自动更新提示，都需在
+   Chrome+Tampermonkey / Firefox+Violentmonkey 上各跑一次（清单见 `docs/PUBLISHING.md` §5）。
+5. **导入观感未验证**：Notion / Excel / Word / Obsidian 的实际渲染仍属人工环节
+   （自动化只做字节级与独立解析器回读）。
+
+### 16.4 一个必须记进报告的工程事故
+
+本轮开工时发现**沙箱的 git 历史被回退到了 `9ea589a`**（第 5 轮末端 `a72936b` 只剩工作区文件、
+不在提交里，`git status` 把 `src/state.mjs` 等一片文件显示成未跟踪）。处理过程与结论：
+
+- 先取回真实历史：`git fetch --deepen=20 origin arena/…` → 拿到 `a72936b`；
+- 确认 `9ea589a` 是其祖先（可快进）、且工作区内容 = 第 5 轮成果 + 本轮改动；
+- 用 **`git reset --mixed origin/arena/…`** 把分支指针与索引对齐到远端末端，
+  **不动工作区文件**（不用 `--hard`，不用 `--soft`：`--soft` 会把索引停在旧树上，状态全是假修改）；
+- 复位后 `git status` 只剩本轮真实改动（8 个 M + 新增文件），说明第 5 轮内容一行没丢。
+
+教训与本轮的另一条同类事故（R6-8：`state.backup` 不落盘）是同一件事的两面：
+**"东西还在"和"系统认为它在"是两回事**——工作区文件在但不在提交里，等于没在；
+对象字段在内存里但不在持久化白名单里，也等于没在。两者都要靠断言/命令去证，不能靠眼看。
