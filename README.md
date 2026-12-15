@@ -146,16 +146,20 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ### 方式 A：从脚本托管平台安装（推荐，可自动更新）
 
-在 [GreasyFork](https://greasyfork.org/) 搜索「豆瓣个人资料备份」，点「安装」即可。
-Violentmonkey / Tampermonkey 会接管安装，之后有新版本会自动提示更新。
+**当前状态：尚未上架。** 本仓库的开发环境访问不到 GreasyFork / OpenUserJS（出网被限制），
+所以"点提交"这一步必须由脚本作者或你在浏览器里完成一次。已发布的是 GitHub 侧：
+**v2.2.0 正式版**（<https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.2.0>）。
 
-> 列出的上架状态与本仓库的发布流程见 [`docs/PUBLISHING.md`](docs/PUBLISHING.md)。
+上架后这里会写成"在 GreasyFork 搜索「豆瓣个人资料备份」→ 点安装"。逐项字段、可直接粘贴的
+中英文描述、以及上架后要做的更新流程见 [`docs/PUBLISHING.md`](docs/PUBLISHING.md)。
 
 ### 方式 B：从本仓库安装
 
 1. 浏览器先装好任意一种 Userscript 管理器：**Tampermonkey**、**Violentmonkey**（建议 Chrome / Firefox / Edge；
    Safari 上 Violentmonkey 也可用）。
-2. 打开 <https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.js>。
+2. 打开脚本直链（二选一，内容同一份）：
+   - 跟随最新：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.js`
+   - 固定版本（想留在 v2.2.0 不自动跟进）：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.2.0/script.js`
 3. 管理器识别到脚本头部后会弹出安装页，点「安装」。
    - 如果没弹安装页（部分管理器只认 `.user.js` 后缀）：先把文件另存为 `douban-exporter.user.js`，
      再拖进管理器面板新建的脚本里覆盖保存。

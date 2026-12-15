@@ -507,3 +507,20 @@ Userscript 生产代码和测试共同调用相同的生产模块，不复制业
 
 仍未验证的部分与 16.3 相同：真实豆瓣页面、真实脚本管理器的安装/更新、Notion / Excel / Word /
 Obsidian 的导入观感，以及"上架"本身（出网被限制）。
+
+### 16.6 发布这一步实际做到了哪里（2026-12-15 执行）
+
+第 6 轮主体合并后，把 GitHub 侧真的推完了。每条都是本环境执行并回读确认的命令：
+
+| 动作 | 命令 | 实测结果 |
+| --- | --- | --- |
+| 合并 PR #9 | `gh pr merge 9 --merge` | `gh pr view 9` → `state:MERGED`，`mergedAt:2026-12-15T05:17:08Z`，合并提交 `dd4520c`；`git fetch origin main` → `371a104..dd4520c` |
+| 公开 v2.2.0 | `gh release edit v2.2.0 --draft=false --target main --latest` | <https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.2.0>；`releases/latest` → `draft:false, published_at:2026-12-15T05:17:17Z, target_commitish:main` |
+| 标签存在且指对地方 | `gh api .../tags`、`gh api .../git/ref/tags/v2.2.0` | `v2.2.0` → `dd4520c4013ead3c8c5f064c866baf04a5045c15`（就是合并提交，不是 PR ref 上的孤儿） |
+| 标签上的产物 == 本地构建 | `gh api "contents/script.js?ref=v2.2.0"` vs `git hash-object script.js` | 两边 blob 都是 `85c0d0b3bdb82f71d4471015c917ae885295687c`（335,789 字节）⇒ 用户从标签装到的就是被这 646 条断言验过的那一份 |
+| 标签上的版本自洽 | 读 `package.json?ref=v2.2.0` 与 `script.js?ref=v2.2.0` 头部 | `"version": "2.2.0"` 与 `// @version 2.2.0` 一致；`@name` / 单条 `@description` 正常 |
+
+**没做到的**：GreasyFork / OpenUserJS / Tampermonkey 目录的上架。本环境到这些域名的出网全部返回
+`000`（见 16.3 第 1 条），且 GreasyFork 无公开提交 API ⇒ 必须由作者账号在浏览器里点一次提交。
+`docs/PUBLISHING.md` 第 2 节给了逐项字段与可直接粘贴的中英文描述，README 的「方式 A」也如实写明
+"尚未上架"，没有假装已经上线。

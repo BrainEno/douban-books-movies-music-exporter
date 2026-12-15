@@ -4,7 +4,10 @@
 `npm run build` 会在校验不通过时直接失败（GreasyFork / Tampermonkey 靠 `@version` 判断要不要更新，
 两边不一致时脚本管理器以为自己是最新的）。
 
-## v2.2.0
+## v2.2.0（2026-12-15 已发布）
+
+发布物：<https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.2.0>
+（标签 `v2.2.0` 指向 PR #9 的合并提交 `dd4520c`）
 
 ### 新增
 

@@ -9,13 +9,16 @@
 
 | 通道 | 状态 | 依据 |
 | --- | --- | --- |
-| GitHub 草稿发布 | **已创建**（draft，标签尚未生成） | `gh api repos/BrainEno/douban-books-movies-music-exporter/releases` → `{"draft":true,"tag_name":"v2.2.0","name":"v2.2.0 一键全量备份"}` |
+| **GitHub Release v2.2.0** | **已公开发布**（2026-12-15） | `gh api .../releases/latest` → `{"draft":false,"tag_name":"v2.2.0","published_at":"2026-12-15T05:17:17Z","target_commitish":"main"}`；`gh api .../tags` → `v2.2.0` |
+| 标签指向 | PR #9 的合并提交 | `gh api .../git/ref/tags/v2.2.0` → `dd4520c4013ead3c8c5f064c866baf04a5045c15`（`origin/main` 同一提交） |
+| 标签上的产物 == 本地产物 | 一致 | `gh api "contents/script.js?ref=v2.2.0"` → blob `85c0d0b3bdb82f71d4471015c917ae885295687c` / 335,789 字节；本地 `git hash-object script.js` → `85c0d0b3bdb8…` |
 | GitHub Release 附件上传 | **不可用** | `gh release create ... asset` → `Post https://uploads.github.com/... EOF`（沙箱出口只放行 github.com / api.github.com / codeload / npm / pypi） |
 | GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
 | OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
 
-所以本环境能交付的是：**发布物本身（版本号、变更说明、清单化的安装说明、可直接粘贴的平台文案）**，
-以及一条不需要附件的 GitHub 安装路径（raw 链接）。真正点「提交」按钮需要你在浏览器里做一次。
+**GitHub 侧已发布完毕**（PR #9 合并 + v2.2.0 标签 + Release 公开，证据见上表）。
+剩下的只有脚本托管平台：GreasyFork / OpenUserJS 的出网在本环境返回 `000`，且 GreasyFork 没有
+公开提交 API，所以「点提交」这一步必须由你在浏览器里做一次（第 2 节给了逐项字段与可直接粘贴的文案）。
 
 ---
 
@@ -175,10 +178,11 @@ douban-exporter.user.js 再拖进管理器新建的脚本里保存。
 
 ## 4. GitHub Release 流程
 
-> 事实来源：下列每一行都在本轮（2026-12-13）实际执行过。第 5 轮的 PR #8 已合并为 `371a104`，
-> 第 6 轮走 **PR #9**。<https://github.com/BrainEno/douban-books-movies-music-exporter/pull/9>
+> 事实来源：本节每一条命令都在本环境里真实执行过，并把输出摘要贴在旁边。
+> 第 5 轮的 PR #8 已合并为 `371a104`；第 6 轮走 **PR #9**，已合并为 `dd4520c`。
+> <https://github.com/BrainEno/douban-books-movies-music-exporter/pull/9>
 
-已完成的（本轮实测）：
+已完成的（PR #9 合并之前）：
 
 ```bash
 gh release create v2.2.0 --draft \
@@ -189,17 +193,35 @@ gh release create v2.2.0 --draft \
 #    `gh api .../tags` 确认为空，所以公开发布前不会污染标签列表）
 ```
 
-`[待人工执行]` PR #9（第 6 轮）合并后：
+PR #9 合并后已完成（本环境执行，2026-12-15）：
 
-1. 打开 <https://github.com/BrainEno/douban-books-movies-music-exporter/releases> → 编辑草稿 → **Publish release**。
-   - 发布时 GitHub 会在 `target_commitish` 上创建 `v2.2.0` 标签。
-   - 若 PR 是以 **squash** 方式合并的，请把 `target_commitish` 改成 `main` 再发布
-     （否则标签会指到一个只存在于 PR ref 上的提交）。本仓库历史用的是 merge commit
-     （见 `371a104 Merge pull request #8`），标签落在合并后的可达历史里。
-2. 命令行等价操作：
-   ```bash
-   gh release edit v2.2.0 --draft=false --target main
-   ```
+```bash
+gh pr merge 9 --merge
+# → MERGED，合并提交 dd4520c（origin/main 同点）
+gh release edit v2.2.0 --draft=false --target main --latest
+# → https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.2.0
+```
+
+发布后的自检（都跑过，都通过）：
+
+```bash
+gh api repos/BrainEno/douban-books-movies-music-exporter/releases/latest \
+  --jq '{tag_name,draft,published_at,target_commitish}'
+# → {"tag_name":"v2.2.0","draft":false,"published_at":"2026-12-15T05:17:17Z","target_commitish":"main"}
+gh api repos/BrainEno/douban-books-movies-music-exporter/tags --jq '.[].name'      # → v2.2.0
+gh api repos/BrainEno/douban-books-movies-music-exporter/git/ref/tags/v2.2.0 \
+  --jq .object.sha                                                                  # → dd4520c4013…
+gh api "repos/BrainEno/douban-books-movies-music-exporter/contents/script.js?ref=v2.2.0" \
+  --jq '{sha:.sha,size}'                                                            # → 85c0d0b3bdb8… / 335789
+git hash-object script.js                                                           # → 85c0d0b3bdb8…（与标签上一致）
+```
+
+> 为什么标签要 `--target main`：草稿阶段 `--target` 只能填分支名（填 commit sha 会返回
+> `HTTP 422 Release.target_commitish is invalid`，实测过）。若某天改用 squash 合并，
+> 记得先把 `target_commitish` 指到合并后的 `main`，否则标签会落在只存在于 PR ref 的提交上。
+
+**Release 附件**仍然不可用（`uploads.github.com` EOF），所以安装路径统一走 raw 链接：
+`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.2.0/script.js`。
 
 发新版（v2.3 起）的固定顺序：
 
