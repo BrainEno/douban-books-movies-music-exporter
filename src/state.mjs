@@ -151,6 +151,10 @@ export function readState(storage, key, { onCorrupted } = {}) {
   if (result.state.broadcast && typeof result.state.broadcast === 'object') {
     if (!Array.isArray(result.state.broadcast.pages)) result.state.broadcast.pages = [];
   }
+  // 一键备份任务表同理：缺 tasks 数组时给空壳，normalizeBackupTasks 会按当前定义补齐
+  if (result.state.backup && typeof result.state.backup === 'object') {
+    if (!Array.isArray(result.state.backup.tasks)) result.state.backup.tasks = [];
+  }
   return result.state;
 }
 
@@ -238,9 +242,45 @@ export function toPersistedFlow(flow, level = 'full') {
   return out;
 }
 
+/** 备份任务表要落盘的字段（进度语义全在这里，条目本体另有 items 存） */
+const BACKUP_TASK_FIELDS = ['key', 'label', 'kind', 'media', 'mode', 'host', 'path', 'people', 'url', 'status', 'pages', 'items', 'added', 'duplicates', 'failedPages', 'error', 'stoppedBy', 'startedAt', 'finishedAt'];
+/** 存储吃紧时只留续跑必需的字段（label/host/path 能从任务定义重建） */
+const BACKUP_TASK_FIELDS_SLIM = ['key', 'media', 'mode', 'url', 'status', 'pages', 'items', 'added', 'duplicates', 'failedPages', 'error', 'stoppedBy'];
+
+/**
+ * 一键备份任务表的降级视图。
+ *
+ * 为什么必须显式写进持久化白名单（R5-3 是同一类缺陷，不该在同一个坑里摔两次）：
+ * toPersistedState 是**重新组对象**而不是浅拷贝 state，没列出的字段落盘时凭空消失。
+ * 备份的断点信息（哪一类抓到第几页）一丢，"下次从断点继续"就退化成"下次从头再抓"，
+ * 而单轮内存测试永远看不见这件事——只在用户关掉标签页再回来时才炸。
+ *
+ * lite/minimal 保留**全部任务键**：少一个键等于告诉续跑逻辑"这类从没跑过"，
+ * 于是整类重抓；裁掉的只是可重建的展示字段。
+ */
+export function toPersistedBackup(backup, level = 'full') {
+  if (!backup || typeof backup !== 'object') return null;
+  if (!Array.isArray(backup.tasks)) return null;
+  const fields = level === 'full' ? BACKUP_TASK_FIELDS : BACKUP_TASK_FIELDS_SLIM;
+  const tasks = backup.tasks.map((t) => {
+    if (!t || typeof t !== 'object') return null;
+    const out = {};
+    for (const field of fields) if (t[field] !== undefined) out[field] = t[field];
+    return out;
+  }).filter(Boolean);
+  const out = { tasks };
+  if (backup.scope && typeof backup.scope === 'object') out.scope = backup.scope;
+  if (backup.filter) out.filter = backup.filter;
+  if (backup.filterLabel) out.filterLabel = backup.filterLabel;
+  if (backup.startedAt) out.startedAt = backup.startedAt;
+  if (backup.skippedByFilter) out.skippedByFilter = Number(backup.skippedByFilter) || 0;
+  return out;
+}
+
 export function toPersistedState(state, level = 'full') {
   const items = (state.items || []).map((item) => slimItem(item, level));
   const flow = toPersistedFlow(state.broadcast, level);
+  const backup = toPersistedBackup(state.backup, level);
   return {
     runId: state.runId,
     sourceId: state.sourceId,
@@ -254,6 +294,8 @@ export function toPersistedState(state, level = 'full') {
     storageWarning: state.storageWarning || '',
     // 广播流程专用（时间筛选 + 早停证据）；其它流程这里是 undefined，字段直接不写
     ...(flow ? { broadcast: flow } : {}),
+    // 一键备份专用（任务表 + 范围 + 时间筛选）；其它流程是 null → 不写字段，旧存档形状不变
+    ...(backup ? { backup } : {}),
   };
 }
 

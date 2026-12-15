@@ -16,6 +16,21 @@ async function build() {
 
   const header = userScriptMatch[0];
 
+  // 版本号唯一真源 = package.json。GreasyFork / Tampermonkey 都靠 @version 判断
+  // "要不要更新"，头部与 package.json 不一致时：脚本管理器以为最新，而清单里的
+  // scriptVersion 说的是另一套 —— 出问题时用户报的版本号会指错。所以这里直接失败。
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
+  const headerVersion = (header.match(/^\/\/\s*@version\s+(.+)$/m) || [])[1];
+  if (!headerVersion) {
+    console.error('错误：UserScript 头部缺少 @version');
+    process.exit(1);
+  }
+  if (headerVersion.trim() !== pkg.version) {
+    console.error(`错误：@version (${headerVersion.trim()}) 与 package.json version (${pkg.version}) 不一致`);
+    console.error('      发布前请把两者对齐（GreasyFork 以 @version 判断是否有更新）。');
+    process.exit(1);
+  }
+
   // 临时创建一个不含 UserScript 头部的文件供 esbuild 处理
   const bodyStart = userScriptMatch.index + userScriptMatch[0].length;
   const bodyContent = sourceContent.slice(bodyStart);
@@ -36,6 +51,7 @@ async function build() {
       sourcemap: false,
       define: {
         'process.env.NODE_ENV': '"production"',
+        '__DBX_VERSION__': JSON.stringify(pkg.version),
       },
     });
 

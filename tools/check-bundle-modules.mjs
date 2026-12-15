@@ -37,6 +37,7 @@ const REQUIRED_IMPORTS = {
     'time-filter',
     'broadcast-parser',
     'broadcast-flow',
+    'backup-plan',
   ],
   'src/export-builder.mjs': [
     'xlsx-builder',
@@ -62,6 +63,7 @@ const BUNDLE_SYMBOLS = {
   'time-filter': 'decideStopPaging',
   'broadcast-parser': 'parseBroadcastItems',
   'broadcast-flow': 'mergeBroadcastPage',
+  'backup-plan': 'stabilizeManifestFiles',
   'build-guard': null, // 只在构建期使用，**不该**进产物
 };
 

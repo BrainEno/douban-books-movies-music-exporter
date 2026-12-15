@@ -249,6 +249,7 @@ async function runBrowserExport({
   probe = null, // (w, ctx) => {...}：每个 tick 调用一次，供 a11y 断言记录对话框状态（E2E.22）
   seedStorage = null, // {'douban_media_export_pref:formats': '...'}：预置偏好（历史/旧版存档）
   timerClampMs = null, // 把 >timerClampMs 的 setTimeout 延迟压到 1ms：让 100 篇这类大负载跑得动
+  dialogPlan = [], // [{key, heading:/…/, label:/…/, uncheck:/…/}]：一键备份这类新增弹窗的推进步骤
   dispatchBeforeUnload = false, // 收尾时派发 beforeunload，用于验证 Blob URL 是否被可靠释放
 }) {
   const virtualConsole = new VirtualConsole(); // 静默 jsdom 的 "Not implemented: navigation" 等噪音
@@ -361,6 +362,9 @@ async function runBrowserExport({
 
   // 自动操作弹窗：恢复/重新开始 → 字段预选 → 格式预选
   const clicked = { resume: false, fields: false, formats: false };
+  // dialogPlan 的推进记录：既证明"确实弹出了这一层"，也证明"只点了一次"
+  const dialogClicked = {};
+  const dialogSteps = [];
   const deadline = Date.now() + budgetMs;
   const t0 = Date.now();
   const timeline = [];
@@ -386,11 +390,15 @@ async function runBrowserExport({
       /未识别到广播列表结构/.test(text) ||
       /目前没有可导出的广播/.test(text) ||
       /所选时间范围内没有可导出的广播/.test(text) ||
-      /时间范围无效/.test(text)
+      /时间范围无效/.test(text) ||
+      // 第 6 轮一键备份的终止提示（同样逐字来自 src/userscript-entry.js）
+      /没有抓到任何条目/.test(text) ||
+      /打包失败/.test(text) ||
+      /无法确定要备份哪个用户/.test(text)
     ) {
       return 'stopped';
     }
-    if (/导出完成/.test(text)) return 'done';
+    if (/导出完成|一键备份完成/.test(text)) return 'done';
     // 阶段 3：取消 / 部分导出也是**终止态**（这两句是生产代码里逐字打出的提示，
     // 见 src/userscript-entry.js 的 exportAll({keepState:true}) 与 promptResumeOrRestart 分支）。
     // 不把它们算作终态的话，驱动器会白等到预算耗尽，把"取消功能正常"报成基础设施故障。
@@ -446,6 +454,28 @@ async function runBrowserExport({
       await sleep(20);
       continue;
     }
+    let stepped = false;
+    for (const step of dialogPlan) {
+      const key = step.key || String(step.heading);
+      if (dialogClicked[key]) continue;
+      if (!step.heading.test(headings)) continue;
+      const btn = buttons.find((b) => step.label.test(b.textContent) && !b.disabled);
+      if (!btn) continue;
+      if (step.uncheck) {
+        // 「补全书影音详情页」默认勾选：E2E 里不勾它，否则每个条目都要多一次详情请求，
+        // 场景耗时会从秒级涨到分钟级（详情页链路已有独立场景覆盖）
+        [...w.document.querySelectorAll('input[type=checkbox]')].forEach((cb) => {
+          if (step.uncheck.test((cb.parentElement?.textContent || '') + (cb.getAttribute('aria-label') || ''))) cb.checked = false;
+        });
+      }
+      btn.click();
+      dialogClicked[key] = true;
+      dialogSteps.push(key);
+      stepped = true;
+      await sleep(20);
+      break;
+    }
+    if (stepped) continue;
     const okBtn = buttons.find((b) => b.textContent.trim() === '确认导出' && !b.disabled);
     if (okBtn) {
       if (!clicked.fields && /字段/.test(headings)) {
@@ -517,6 +547,7 @@ async function runBrowserExport({
     downloads,
     storage,
     clicked,
+    dialogSteps,
     statusText: readStatus(),
     actionsHtml: (w.document.getElementById('douban-media-export-actions') || {}).innerHTML || '',
     // 面板"导出格式"下拉的声明（P1-2：README 承诺可以只导出 Excel XLSX，需与实际选项一致）
@@ -2211,6 +2242,364 @@ await test('E2E.56 广播字段对话框给出可勾的广播列（否则新列�
   assert.ok(csv, `应产出 CSV，实际下载：${sBcDialog.downloads.map((d) => d.fileName).join(', ')}`);
   assert.ok(/广播内容 \/ Body|正文 \/ Body/.test(csv.content), csv.content.split('\r\n')[0]);
   assert.ok(csv.content.includes('动态类型 / Activity'), '活动类型列必须来自对话框里勾上的 id');
+});
+
+// ============================================================
+// 第 6 轮：一键全量备份 E2E.57 ~ E2E.63
+//
+// 为什么单独一组：这一轮的功能不是"再多一个导出按钮"，而是**跨站点的多类别编排**。
+// 它的风险点全在装配层（翻页游标、失败隔离、风控熔断、断点续跑、单包交付），
+// 纯函数单测看不到这些，所以必须用真实 bundle 在 jsdom 里跑整轮。
+//
+// 夹具同样是手工构造（本环境访问不了 douban.com，见 tests/fixtures/e2e/backup-*.html 顶部注释）。
+// 详情页补抓在场景里一律取消勾选（每个条目多一次请求，会把秒级场景拖成分钟级；
+// 详情页链路本身已由 E2E.1~E2E.20 覆盖）。
+// ============================================================
+
+const BK = {
+  bookP1: loadFixture('backup-book-p1.html'),
+  bookP2: loadFixture('backup-book-p2.html'),
+  bookWish: loadFixture('backup-book-wish.html'),
+  movieP1: loadFixture('backup-movie-p1.html'),
+  movieP2: loadFixture('backup-movie-p2.html'),
+  movieWish: loadFixture('backup-movie-wish.html'),
+  musicP1: loadFixture('backup-music-p1.html'),
+  musicWish: loadFixture('backup-music-wish.html'),
+  notes: loadFixture('note-list.html'),
+  // 广播夹具（第 5 轮建的）原本挂在 people/test 名下。这里把用户名换成 braineno，
+  // 分页链接才与本次备份的用户一致 —— 那条"下一页指向其它用户就不跟"的守卫
+  // 由 E2E.65 与单测 C.9 单独覆盖，不该顺带把本场景的翻页掐掉。
+  bcP1: BC_LIST.replace(/people\/test\//g, 'people/braineno/'),
+  bcP2: BC_PAGE2.replace(/people\/test\//g, 'people/braineno/'),
+};
+// 注意：needle 用 Object.keys().find() 命中，**更具体的（?start=30）必须排在前面**
+const BK_ROUTES_FULL = {
+  'book.douban.com/people/braineno/collect?start=30': BK.bookP2,
+  'book.douban.com/people/braineno/collect': BK.bookP1,
+  'book.douban.com/people/braineno/wish': BK.bookWish,
+  'movie.douban.com/people/braineno/collect?start=30': BK.movieP2,
+  'movie.douban.com/people/braineno/collect': BK.movieP1,
+  'movie.douban.com/people/braineno/wish': BK.movieWish,
+  'music.douban.com/people/braineno/collect': BK.musicP1,
+  'music.douban.com/people/braineno/wish': BK.musicWish,
+  'www.douban.com/people/braineno/notes?start=20': BK.notes,
+  'www.douban.com/people/braineno/notes': BK.notes,
+  'www.douban.com/people/braineno/statuses?start=30': BK.bcP2,
+  'www.douban.com/people/braineno/statuses': BK.bcP1,
+};
+const BK_ROUTES_NO_MUSIC = Object.fromEntries(Object.entries(BK_ROUTES_FULL).filter(([k]) => !k.startsWith('music.')));
+/** 分页链接指向别人的主页（原样夹具）：备份必须停在这个类别，不许顺着链接去抓别人 */
+const BK_ROUTES_FOREIGN_PAGER = Object.fromEntries(
+  Object.entries(BK_ROUTES_FULL).map(([k, v]) => [k === 'www.douban.com/people/braineno/statuses' ? 'www.douban.com/people/braineno/statuses' : k, v])
+);
+BK_ROUTES_FOREIGN_PAGER['www.douban.com/people/braineno/statuses'] = BC_LIST;
+
+const BK_ROUTES_MOVIE_LOGIN = Object.fromEntries(
+  Object.entries(BK_ROUTES_FULL).map(([k, v]) => [k, k.startsWith('movie.douban.com/people/braineno/collect') ? BC_LOGIN : v])
+);
+
+const PEOPLE_HOME = `<!DOCTYPE html>
+<!-- 合成夹具：豆瓣个人主页外壳，只提供脚本判定 people ID 所需的最小 DOM -->
+<html lang="zh-CN"><head><meta charset="utf-8"><title>braineno 的个人主页</title></head>
+<body>
+<div id="wrapper"><div id="content">
+<h1><a href="https://www.douban.com/people/braineno/">braineno</a></h1>
+<div class="nav-aside"><a href="https://book.douban.com/people/braineno/collect">书籍</a></div>
+</div></div>
+</body></html>`;
+
+function backupUrl(extra = '') {
+  return (
+    'https://www.douban.com/people/braineno/?' + EXPORT_FLAG_PARAM +
+    '&start=0&media=backup&export_mode=full&source_id=braineno&format=all' + extra
+  );
+}
+const BK_BACKUP_KEY = 'douban_media_export_state:backup-braineno:backup:full';
+const BK_PLAN_RESUME_CONTINUE = [
+  { key: 'resume', heading: /检测到上一次备份的进展/, label: /继续抓取未完成部分/ },
+  { key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ },
+];
+const BK_PLAN_SCOPE = [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ }];
+
+/** 从下载的 zip 里取出 MANIFEST 对象 + 解析器报错列表（一次解析多处断言用） */
+function backupZipArtifacts(run) {
+  const zip = run.byName('.zip')[0];
+  assert.ok(zip, `应交付一个 zip，实际下载：${run.downloads.map((d) => d.fileName).join(', ') || '（无）'}`);
+  assert.ok(zip.bytes, 'zip 必须能拿到原始字节（不能是 base64 文本）');
+  const parsed = parseZip(zip.bytes);
+  return {
+    zip,
+    parsed,
+    names: parsed.entries.map((e) => e.name),
+    manifest: JSON.parse(zipEntryText(parsed, 'MANIFEST.json') ?? 'null'),
+    readme: zipEntryText(parsed, 'README.txt') ?? '',
+  };
+}
+
+/** 一个可用的最小备份存档（供续跑 / 只重新打包场景预置） */
+function backupSeedState(doneTasks) {
+  const defs = [
+    ['book-collect', '书籍 · 读过', 'subject', 'book', 'collect', 'book.douban.com', 'collect', 2, 3],
+    ['book-wish', '书籍 · 想读', 'subject', 'book', 'wish', 'book.douban.com', 'wish', 1, 1],
+    ['movie-collect', '电影 · 看过', 'subject', 'movie', 'collect', 'movie.douban.com', 'collect', 2, 3],
+    ['movie-wish', '电影 · 想看', 'subject', 'movie', 'wish', 'movie.douban.com', 'wish', 1, 1],
+    ['music-collect', '音乐 · 听过', 'subject', 'music', 'collect', 'music.douban.com', 'collect', 1, 2],
+    ['music-wish', '音乐 · 想听', 'subject', 'music', 'wish', 'music.douban.com', 'wish', 1, 1],
+    ['notes', '日记', 'note', 'note', 'note', 'www.douban.com', 'notes', 1, 2],
+    ['broadcasts', '广播', 'broadcast', 'broadcast', 'broadcast', 'www.douban.com', 'statuses', 2, 11],
+  ];
+  const tasks = defs.map(([key, label, kind, media, mode, host, path, pages, items]) => ({
+    key, label, kind, media, mode, host, path, people: 'braineno',
+    url: `https://${host}/people/braineno/${path}?start=0`,
+    status: doneTasks.includes(key) ? 'done' : 'pending',
+    pages: doneTasks.includes(key) ? pages : 0,
+    items: doneTasks.includes(key) ? items : 0,
+    added: doneTasks.includes(key) ? items : 0,
+    duplicates: 0,
+    failedPages: 0,
+    error: '',
+    stoppedBy: doneTasks.includes(key) ? '没有下一页链接（已到末页）' : '',
+    startedAt: doneTasks.includes(key) ? '2026-12-12T00:00:00.000Z' : null,
+    finishedAt: doneTasks.includes(key) ? '2026-12-12T00:05:00.000Z' : null,
+  }));
+  return {
+    runId: 'seed_run',
+    sourceId: 'backup-braineno',
+    media: 'backup',
+    mode: 'full',
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-12T00:05:00.000Z',
+    persistLevel: 'full',
+    visitedStarts: [],
+    items: tasks
+      .filter((t) => t.status === 'done')
+      .flatMap((t) =>
+        Array.from({ length: t.items }, (_, i) => ({
+          media: t.media,
+          mediaType: t.media,
+          subjectId: t.media === 'book' ? `10000${i + 1}` : t.media === 'movie' ? `30000${i + 1}` : `s-${t.key}-${i + 1}`,
+          title: `${t.label} 条目 ${i + 1}`,
+          link: t.media === 'book' ? `https://book.douban.com/subject/10000${i + 1}/` : `https://www.douban.com/people/braineno/x`,
+          status: '已标记',
+          fetchStatus: 'completed',
+          publishedAt: '2024-01-01T00:00:00.000Z',
+        }))
+      ),
+    backup: {
+      startedAt: '2026-12-12T00:00:00.000Z',
+      scope: Object.fromEntries(tasks.map((t) => [t.key, true])),
+      filter: { mode: 'all' },
+      filterLabel: '全部时间',
+      tasks,
+    },
+  };
+}
+
+let sBk1, sBkNoMusic, sBkLoginWall, sBkScopeCancel, sBkResume, sBkRepack, sBkForeign;
+try {
+  sBk1 = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkNoMusic = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_NO_MUSIC,
+    formats: ['spreadsheet'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkLoginWall = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_MOVIE_LOGIN,
+    formats: ['spreadsheet'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkScopeCancel = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'],
+    // 范围对话框里点「取消」：必须一个请求都不发，也不能清掉既有存档
+    dialogPlan: [{ key: 'scope', heading: /选择范围/, label: /取消/ }],
+    budgetMs: 20000,
+    timerClampMs: 30,
+  });
+  sBkResume = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json'],
+    dialogPlan: BK_PLAN_RESUME_CONTINUE,
+    seedState: { key: BK_BACKUP_KEY, value: backupSeedState(['book-collect', 'book-wish', 'movie-collect', 'movie-wish']) },
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkForeign = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FOREIGN_PAGER,
+    formats: ['spreadsheet'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkRepack = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json'],
+    dialogPlan: [{ key: 'resume', heading: /检测到上一次备份的进展/, label: /直接打包上次的结果/ }],
+    seedState: { key: BK_BACKUP_KEY, value: backupSeedState(['book-collect', 'book-wish', 'notes', 'broadcasts']) },
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+} catch (err) {
+  console.log(`  [基础设施] 一键备份场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.57 一次点击跑完 8 类：只交付一个 zip，且确实跨了 3 个站点', () => {
+  assertDriven(sBk1, '一键备份全量成功');
+  assert.equal(sBk1.navigations.length, 0, '一键备份应在当前页内抓取，不该靠跳页');
+  const hosts = new Set(sBk1.requests.map((u) => new URL(u).host));
+  assert.deepEqual([...hosts].sort(), ['book.douban.com', 'movie.douban.com', 'music.douban.com', 'www.douban.com']);
+  // 8 个任务：书/影各有第 2 页 + 广播第 2 页 = 11 次请求；多出来就是重复抓取
+  assert.equal(sBk1.requests.length, 11, `抓取请求数应为 11，实际 ${sBk1.requests.length}：${sBk1.requests.join(' ')}`);
+  assert.equal(sBk1.downloads.length, 1, '一键备份必须只下载一个文件，而不是 8 个');
+  assert.match(sBk1.downloads[0].fileName, /^douban-backup-\d{4}-\d{2}-\d{2}\.zip$/);
+});
+
+await test('E2E.58 zip 内部是分类别的目录树，且含 MANIFEST.json / README.txt', () => {
+  const { names, manifest } = backupZipArtifacts(sBk1);
+  for (const dir of ['books', 'movies', 'music', 'notes', 'broadcasts']) {
+    assert.ok(names.some((n) => n.includes(`/tables/`) && n.includes(`/${dir}/`)), `缺 ${dir} 的表格目录：${names.join(', ')}`);
+  }
+  assert.ok(names.includes('MANIFEST.json') && names.includes('README.txt'));
+  assert.equal(manifest.kind, 'douban-personal-export');
+  assert.equal(manifest.manifestVersion, 1);
+  // 8 个任务全部 done，但广播夹具里刻意含一条"已删除/不可见"（4008）：
+  // 那一格的 fetchStatus=failed → 清单必须仍然承认 incomplete=true（内容读不到 = 没备全），
+  // 同时任务级记账要干净。两个层次混成一个数字，用户就没法判断该重跑还是该手工补。
+  assert.deepEqual(manifest.tasks.map((t) => t.status), ['done', 'done', 'done', 'done', 'done', 'done', 'done', 'done']);
+  assert.equal(manifest.totals.fetchFailed, 1, `应识别出那条读不到的广播：${JSON.stringify(manifest.totals)}`);
+  assert.equal(manifest.incomplete, true, '有条目内容不可读时不能声称"完整备份"');
+  assert.deepEqual(Object.keys(manifest.totals.byMedia).sort(), ['book', 'broadcast', 'movie', 'music', 'note']);
+  assert.equal(manifest.totals.byMedia.book, 4, `书 = 读过 3 条（翻页后）+ 想读 1 条，实际 ${JSON.stringify(manifest.totals.byMedia)}`);
+  assert.equal(manifest.totals.byMedia.broadcast, 11, '广播 = 第 1 页 9 条 + 第 2 页去重后新增 2 条');
+  assert.deepEqual(manifest.totals.byDir, { books: 4, movies: 4, music: 3, notes: 2, broadcasts: 11 });
+});
+
+await test('E2E.59 每类各出一套所选格式，列不互相污染（书的表里没有广播正文列）', () => {
+  const { parsed, names } = backupZipArtifacts(sBk1);
+  const bookCsv = names.find((n) => /\/books\/tables\/.*\.csv$/.test(n) && !n.includes('notion'));
+  const bcCsv = names.find((n) => /\/broadcasts\/tables\/.*\.csv$/.test(n) && !n.includes('notion'));
+  assert.ok(bookCsv && bcCsv, `应同时有书与广播的 CSV：${names.join(', ')}`);
+  const bookHeader = zipEntryText(parsed, bookCsv).split('\r\n')[0];
+  const bcHeader = zipEntryText(parsed, bcCsv).split('\r\n')[0];
+  assert.equal(/广播|Broadcast|正文 \/ Body/.test(bookHeader), false, `书的表头混进了广播列：${bookHeader}`);
+  assert.match(bcHeader, /广播|Broadcast/, `广播 CSV 表头应含广播列，实际：${bcHeader}`);
+  assert.ok(names.some((n) => n.endsWith('.json')), '选了 JSON 就该有 JSON');
+  assert.equal(names.some((n) => n.endsWith('.docx')), false, '没选 Word 就不该生成文件');
+});
+
+await test('E2E.60 MANIFEST 自报的体积与 zip 里的真实大小一致', () => {
+  const { parsed, manifest, zip } = backupZipArtifacts(sBk1);
+  assert.equal(manifest.files.length, parsed.entries.length, `清单文件数与包内条目数不符：${manifest.files.length} vs ${parsed.entries.length}`);
+  assert.deepEqual(parsed.errors, [], `zip 结构自检应无错：${parsed.errors.join(';')}`);
+  for (const f of manifest.files) {
+    const entry = parsed.entries.find((e) => e.name === f.name);
+    assert.ok(entry, `清单里的 ${f.name} 不在包内`);
+    assert.equal(f.bytes, entry.uncompressedSize, `${f.name} 清单声称 ${f.bytes}B，实际 ${entry.uncompressedSize}B`);
+  }
+  const self = manifest.files.find((f) => f.self);
+  assert.ok(self, '清单应标出 MANIFEST.json 自身');
+  assert.ok(zip.bytes.length > self.bytes, '整包体积应大于清单自身');
+});
+
+await test('E2E.61 音乐站点取不到：其它 6 类照常交付，清单承认不完整', () => {
+  assertDriven(sBkNoMusic, '音乐任务失败隔离');
+  const { manifest, names } = backupZipArtifacts(sBkNoMusic);
+  assert.equal(manifest.incomplete, true, '有任务失败时必须标记不完整');
+  const music = manifest.tasks.filter((t) => t.media === 'music');
+  assert.ok(music.every((t) => t.mode), '清单每行都要写 media/mode（核对目录时不用去猜）');
+  assert.equal(music.length, 2, `清单里应有两个音乐任务，实际 ${JSON.stringify(manifest.tasks.map((t) => [t.key, t.status]))}`);
+  for (const t of music) {
+    assert.equal(t.status, 'failed', `一个条目都没抓到、且每页都失败的类别必须是 failed（不能粉饰成 partial）：${t.key}=${t.status} error=${t.error}`);
+    assert.match(t.error, /夹具|失败|Error|http/i, `失败原因要留在清单里：${t.error}`);
+  }
+  for (const dir of ['books', 'movies', 'notes', 'broadcasts']) {
+    assert.ok(names.some((n) => n.includes(`/${dir}/`)), `一个类别失败不该带走 ${dir}`);
+  }
+  assert.match(sBkNoMusic.statusText, /部分完成/);
+  assert.match(sBkNoMusic.statusText, /一键备份完成/);
+});
+
+await test('E2E.62 撞上登录墙：立刻熔断后续类别，已抓部分照常交付并保留断点', () => {
+  assertDriven(sBkLoginWall, '一键备份风控熔断');
+  const musicOrLater = sBkLoginWall.requests.filter((u) => /music\.douban\.com|notes|statuses/.test(u));
+  assert.equal(musicOrLater.length, 0, `熔断后不该继续抓后面的类别，实际又发了 ${musicOrLater.length} 个请求`);
+  const { manifest, zip } = backupZipArtifacts(sBkLoginWall);
+  assert.equal(manifest.incomplete, true);
+  assert.ok(manifest.warnings.some((w) => /登录|验证/.test(w)), `清单要写出熔断原因：${JSON.stringify(manifest.warnings)}`);
+  const done = manifest.tasks.filter((t) => t.status === 'done');
+  assert.ok(done.length >= 2, '书的两类应在熔断前完成');
+  for (const t of manifest.tasks.filter((x) => x.media === 'movie' || ['music', 'notes', 'broadcasts'].includes(x.media))) {
+    assert.ok(t.status === 'pending' || t.status === 'partial' || t.status === 'failed', `被熔断的类别不能算完成：${t.key}=${t.status}`);
+  }
+  const kept = sBkLoginWall.states.find((x) => x.key === BK_BACKUP_KEY);
+  assert.ok(kept, '不完整时绝不能清存档，否则下次从头再抓');
+  assert.ok(kept.state.backup.tasks.some((t) => t.status === 'done'), '已完成类别的记账要留住');
+  assert.match(sBkLoginWall.statusText, /再点一次|从断点继续|部分完成/);
+});
+
+await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接打包上次结果且不再发请求', () => {
+  assertDriven(sBkResume, '一键备份断点续跑');
+  const refetched = sBkResume.requests.filter((u) => /book\.douban\.com|movie\.douban\.com/.test(u));
+  assert.deepEqual(refetched, [], `已完成的类别不该重抓，实际重抓：${refetched.join(' ')}`);
+  assert.equal(sBkResume.dialogSteps.includes('resume'), true, '应先问「继续/重新/直接打包」');
+  const rManifest = backupZipArtifacts(sBkResume).manifest;
+  const bookRow = rManifest.tasks.find((t) => t.key === 'book-collect');
+  assert.equal(bookRow.status, 'done');
+  assert.equal(bookRow.pages, 2, '续跑要沿用存档里的第 2 页记账，而不是从零重算');
+  assert.equal(rManifest.totals.byDir.books, 4, '已存档的书条目仍要进包');
+  assert.equal(backupZipArtifacts(sBkResume).names.some((n) => n.includes('/books/')), true);
+
+  assertDriven(sBkRepack, '一键备份直接打包');
+  assert.equal(sBkRepack.requests.length, 0, `选「直接打包上次的结果」就不能再发任何请求，实际 ${sBkRepack.requests.length} 个`);
+  assert.equal(sBkRepack.downloads.length, 1);
+  const pManifest = backupZipArtifacts(sBkRepack).manifest;
+  assert.equal(pManifest.incomplete, false, '四类都已完成的存档，重新打包不该被标成不完整');
+  assert.deepEqual(Object.keys(pManifest.totals.byDir).sort(), ['books', 'broadcasts', 'notes'], `打包目录应与存档里真有条目的类别一致：${JSON.stringify(pManifest.totals.byDir)}`);
+  assert.equal(sBkRepack.dialogSteps.includes('resume'), true, '有存档时要先问用户怎么处理，不能直接开抓');
+});
+
+await test('E2E.65 分页链接指向别的用户：停在本类别，不顺着链接去抓别人的资料', () => {
+  assertDriven(sBkForeign, '跨用户分页守卫');
+  const bc = sBkForeign.requests.filter((u) => /\/statuses/.test(u));
+  assert.equal(bc.length, 1, `下一页指向 people/test 时不该继续抓，实际发了 ${bc.length} 个：${bc.join(' ')}`);
+  const { manifest } = backupZipArtifacts(sBkForeign);
+  const row = manifest.tasks.find((t) => t.key === 'broadcasts');
+  assert.equal(row.status, 'done');
+  assert.match(row.stoppedBy, /其它用户|people\/test/, `停止原因要写清楚：${row.stoppedBy}`);
+  assert.equal(manifest.totals.byMedia.broadcast, 9, '广播只备第 1 页，其余类别不受影响');
+  assert.ok(manifest.totals.byMedia.book >= 3, '其它类别照常抓完');
+});
+
+await test('E2E.64 范围对话框点取消：不发请求、不清存档、不假装成功', () => {
+  assertDriven(sBkScopeCancel, '一键备份取消范围');
+  assert.equal(sBkScopeCancel.requests.length, 0, '取消后不能有任何抓取');
+  assert.equal(sBkScopeCancel.downloads.length, 0, '取消后不能产出文件');
+  assert.match(sBkScopeCancel.statusText, /既有存档保持不变|已取消/);
+  assert.equal(sBkScopeCancel.crashed, false);
 });
 
 // ============================================================

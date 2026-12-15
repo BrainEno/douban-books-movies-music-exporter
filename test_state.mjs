@@ -30,6 +30,7 @@ import {
   MINIMAL_FIELDS,
   FLOW_PAGE_KEEP,
   BROADCAST_BODY_KEEP,
+  toPersistedBackup,
 } from './src/state.mjs';
 import { mergeItemsIntoState } from './src/export-pure.mjs';
 
@@ -656,6 +657,96 @@ await test('H.7 陈旧页证据不会污染读回的存档形状（手改/旧版
   storage.setItem(key, JSON.stringify({ runId: 'r', sourceId: 'test', media: 'broadcast', mode: 'broadcast', items: [], visitedStarts: [], broadcast: { filter: { mode: 'all' } } }));
   const back = readState(storage, key);
   assert.ok(Array.isArray(back.broadcast.pages), '缺 pages 时应补空数组，不能让 decideStopPaging 拿到 undefined');
+});
+
+console.log('\n--- I. 一键备份任务表的持久化 ---');
+
+function backupState() {
+  return {
+    runId: 'r', sourceId: 'backup-braineno', media: 'backup', mode: 'full',
+    visitedStarts: [],
+    items: [{ media: 'book', mediaType: 'book', subjectId: '100001', title: '三体', link: 'https://book.douban.com/subject/100001/', fetchStatus: 'pending' }],
+    backup: {
+      startedAt: '2026-12-13T00:00:00.000Z',
+      scope: { 'book-collect': true, 'notes': true },
+      filter: { mode: 'year', year: 2024 },
+      filterLabel: '2024 年',
+      skippedByFilter: 4,
+      tasks: [
+        { key: 'book-collect', label: '书籍 · 读过', kind: 'subject', media: 'book', mode: 'collect', host: 'book.douban.com', path: 'collect', people: 'braineno', url: 'https://book.douban.com/people/braineno/collect?start=30', status: 'partial', pages: 2, items: 32, added: 30, duplicates: 2, failedPages: 1, error: 'HTTP 403', stoppedBy: '达到页数上限', startedAt: 'a', finishedAt: 'b' },
+        { key: 'notes', label: '日记', kind: 'note', media: 'note', mode: 'note', status: 'done', pages: 1, items: 4, added: 4, duplicates: 0, failedPages: 0, error: '', stoppedBy: '' },
+      ],
+    },
+  };
+}
+
+await test('I.1 任务表必须进存档：丢了它"从断点继续"就是从头再抓一遍', () => {
+  const persisted = toPersistedState(backupState(), 'full');
+  assert.ok(persisted.backup, `持久化把 backup 丢了：${Object.keys(persisted).join(',')}`);
+  assert.equal(persisted.backup.tasks.length, 2);
+  assert.equal(persisted.backup.tasks[0].status, 'partial');
+  assert.equal(persisted.backup.tasks[0].pages, 2, '断点页码必须留住');
+  assert.equal(persisted.backup.tasks[0].url, 'https://book.douban.com/people/braineno/collect?start=30');
+});
+
+await test('I.2 落盘再读回：续跑要用的字段一个都不能少', () => {
+  const key = getStorageKey('backup-braineno', 'backup', 'full');
+  const storage = makeStorage();
+  const res = persistState(storage, key, backupState());
+  assert.equal(res.ok, true);
+  const back = readState(storage, key);
+  const task = back.backup.tasks[0];
+  for (const field of ['key', 'media', 'mode', 'url', 'status', 'pages', 'items', 'added', 'duplicates', 'failedPages', 'error', 'stoppedBy']) {
+    assert.ok(field in task, `读回后缺 ${field}`);
+  }
+  assert.deepEqual(back.backup.scope, { 'book-collect': true, notes: true }, '范围也要留住：清单得知道这次故意没备什么');
+  assert.deepEqual(back.backup.filter, { mode: 'year', year: 2024 });
+  assert.equal(back.backup.filterLabel, '2024 年');
+  assert.equal(back.backup.startedAt, '2026-12-13T00:00:00.000Z');
+  assert.equal(back.backup.skippedByFilter, 4);
+});
+
+await test('I.3 非备份流程不写 backup 字段（旧存档形状不变）', () => {
+  const plain = { runId: 'r', sourceId: 'x', media: 'book', mode: 'collect', items: [], visitedStarts: [] };
+  assert.equal('backup' in toPersistedState(plain, 'full'), false);
+  assert.equal(toPersistedBackup(undefined), null);
+  assert.equal(toPersistedBackup({ filter: { mode: 'all' } }), null, '没有任务表就不算备份存档');
+});
+
+await test('I.4 降级档保留全部任务键（少一个键=该类别被当成从没跑过）', () => {
+  for (const level of ['lite', 'minimal']) {
+    const out = toPersistedBackup(backupState().backup, level);
+    assert.deepEqual(out.tasks.map((t) => t.key), ['book-collect', 'notes'], `${level} 档任务表不完整`);
+    assert.equal(out.tasks[0].pages, 2, `${level} 档丢了断点页码`);
+    assert.equal(out.tasks[0].status, 'partial');
+    assert.equal('label' in out.tasks[0], false, `${level} 档应丢掉可重建的展示字段`);
+    assert.equal(out.scope['book-collect'], true);
+  }
+});
+
+await test('I.5 任务表里的脏数据不炸存档（null 条目被剔除，其余照常）', () => {
+  const dirty = { tasks: [null, 'x', { key: 'notes', status: 'done', pages: 1, items: 1 }], scope: null };
+  const out = toPersistedBackup(dirty);
+  assert.deepEqual(out.tasks.map((t) => t.key), ['notes']);
+  assert.equal('scope' in out, false);
+});
+
+await test('I.6 读回时给 tasks 补空壳，而不是让上层拿到 undefined', () => {
+  const key = getStorageKey('backup-braineno', 'backup', 'full');
+  const storage = makeStorage();
+  storage.setItem(key, JSON.stringify({ runId: 'r', sourceId: 'backup-braineno', media: 'backup', mode: 'full', items: [], visitedStarts: [], backup: { scope: { notes: true } } }));
+  const back = readState(storage, key);
+  assert.ok(Array.isArray(back.backup.tasks), '缺 tasks 时应补空数组');
+  assert.deepEqual(back.backup.scope, { notes: true });
+});
+
+await test('I.7 存档体积随任务表可控（8 类 × 全字段仍是 KB 级，不会挤爆配额）', () => {
+  const tasks = [];
+  for (let i = 0; i < 8; i += 1) {
+    tasks.push({ key: `t${i}`, label: 'x'.repeat(40), url: 'https://book.douban.com/people/x/collect?start=0', status: 'done', pages: i, items: i * 30, added: 0, duplicates: 0, failedPages: 0, error: '', stoppedBy: '' });
+  }
+  const bytes = JSON.stringify(toPersistedBackup({ tasks })).length;
+  assert.ok(bytes < 4096, `任务表存档 ${bytes}B，过大`);
 });
 
 // ============================================================

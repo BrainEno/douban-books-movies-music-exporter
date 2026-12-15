@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<!--
+  合成夹具（不是抓包快照）：供「一键全量备份」E2E 场景使用。
+  结构按豆瓣人物列表页的通用形状构造（grid-view > div.item + pic/info/date/comment），
+  与 book-list.html 同构，只是换了站点与条目号段；注释：常规单页/双页列表
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我想听的音乐</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1>我想听的音乐</h1>
+    <div class="grid-view">
+      <div class="item">
+        <div class="pic"><a href="https://music.douban.com/subject/600011/"><img src="https://img3.doubanio.com/sp/600011.jpg"/></a></div>
+        <div class="info">
+          <ul class="title"><li><a href="https://music.douban.com/subject/600011/">七里香</a></li></ul>
+          <div class="abstract">周杰伦 / 2004-08-03 / 阿尔发音乐</div>
+          <div class="date"><span class="rating0-t"></span>2019-09-09</div>
+        </div>
+      </div>
+    </div>
+    <div class="paginator">
+      <span class="prev"><a href="?start=0">前页</a></span>
+    </div>
+  </div>
+</div>
+</body>
+</html>
