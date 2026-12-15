@@ -1,10 +1,16 @@
 // ==UserScript==
-// @name         豆瓣书影音目录导出（Notion CSV 版）
+// @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.1.0
-// @description  批量导出豆瓣书籍、电影、音乐、日记与豆列；自动翻页并抓取详情页；导出通用表格 CSV、Notion 专用 CSV、Excel XLSX、Obsidian Markdown、JSON 备份；支持多语言条目（含日语）、字段预选与断点续抓
+// @version      2.2.0
+// @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
+// @icon         https://www.douban.com/favicon.ico
+// @tag          douban
+// @tag          backup
+// @tag          export
+// @tag          notion
+// @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
 // @noframes
@@ -1886,6 +1892,435 @@ var doubanExporter = (() => {
     });
   }
 
+  // src/backup-plan.mjs
+  var BACKUP_TASKS = Object.freeze({
+    BOOK_COLLECT: "book-collect",
+    BOOK_WISH: "book-wish",
+    MOVIE_COLLECT: "movie-collect",
+    MOVIE_WISH: "movie-wish",
+    MUSIC_COLLECT: "music-collect",
+    MUSIC_WISH: "music-wish",
+    NOTES: "notes",
+    BROADCASTS: "broadcasts"
+  });
+  var TASK_DEFS = Object.freeze([
+    { key: BACKUP_TASKS.BOOK_COLLECT, media: "book", mode: "collect", host: "book.douban.com", path: "collect", label: "\u4E66\u7C4D \xB7 \u8BFB\u8FC7", kind: "subject" },
+    { key: BACKUP_TASKS.BOOK_WISH, media: "book", mode: "wish", host: "book.douban.com", path: "wish", label: "\u4E66\u7C4D \xB7 \u60F3\u8BFB", kind: "subject" },
+    { key: BACKUP_TASKS.MOVIE_COLLECT, media: "movie", mode: "collect", host: "movie.douban.com", path: "collect", label: "\u7535\u5F71 \xB7 \u770B\u8FC7", kind: "subject" },
+    { key: BACKUP_TASKS.MOVIE_WISH, media: "movie", mode: "wish", host: "movie.douban.com", path: "wish", label: "\u7535\u5F71 \xB7 \u60F3\u770B", kind: "subject" },
+    { key: BACKUP_TASKS.MUSIC_COLLECT, media: "music", mode: "collect", host: "music.douban.com", path: "collect", label: "\u97F3\u4E50 \xB7 \u542C\u8FC7", kind: "subject" },
+    { key: BACKUP_TASKS.MUSIC_WISH, media: "music", mode: "wish", host: "music.douban.com", path: "wish", label: "\u97F3\u4E50 \xB7 \u60F3\u542C", kind: "subject" },
+    { key: BACKUP_TASKS.NOTES, media: "note", mode: "note", host: "www.douban.com", path: "notes", label: "\u65E5\u8BB0", kind: "note" },
+    { key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" }
+  ]);
+  var BACKUP_MAX_PAGES_PER_TASK = 120;
+  var BACKUP_MAX_ITEMS_PER_TASK = 3600;
+  function buildBackupTasks(options = {}) {
+    const people = String(options.people || "").trim();
+    if (!people) throw new Error("buildBackupTasks \u9700\u8981\u4E00\u4E2A\u8C46\u74E3\u7528\u6237\u540D/\u7528\u6237 ID\uFF08people\uFF09");
+    const include = options.include || {};
+    const only = Array.isArray(options.only) && options.only.length ? new Set(options.only) : null;
+    return TASK_DEFS.filter((def) => only ? only.has(def.key) : include[def.key] !== false).map((def) => ({
+      ...def,
+      people,
+      url: buildBackupTaskUrl(def, people, 0),
+      status: "pending",
+      pages: 0,
+      items: 0,
+      added: 0,
+      duplicates: 0,
+      failedPages: 0,
+      error: "",
+      stoppedBy: "",
+      startedAt: null,
+      finishedAt: null
+    }));
+  }
+  function buildBackupTaskUrl(task, people, start = 0) {
+    const url = new URL(`https://${task.host}/people/${encodeURIComponent(people)}/${task.path}`);
+    url.searchParams.set("start", String(start));
+    if (task.kind === "subject") {
+      url.searchParams.set("sort", "time");
+      url.searchParams.set("rating", "all");
+      url.searchParams.set("filter", "all");
+      url.searchParams.set("mode", "list");
+    }
+    return url.toString();
+  }
+  function nextBackupPage({ task, nextHref, visitedUrls, pageItems, totalItems }) {
+    const visited = new Set(visitedUrls || []);
+    const pageCount = Number(task.pages) || 0;
+    const collected = Number(totalItems) || 0;
+    if (pageCount >= BACKUP_MAX_PAGES_PER_TASK) {
+      return { next: null, stop: true, reason: `\u8FBE\u5230\u5355\u4EFB\u52A1\u9875\u6570\u4E0A\u9650 ${BACKUP_MAX_PAGES_PER_TASK}` };
+    }
+    if (collected >= BACKUP_MAX_ITEMS_PER_TASK) {
+      return { next: null, stop: true, reason: `\u8FBE\u5230\u5355\u4EFB\u52A1\u6761\u6570\u4E0A\u9650 ${BACKUP_MAX_ITEMS_PER_TASK}` };
+    }
+    const href = String(nextHref || "").trim();
+    if (!href) return { next: null, stop: true, reason: "\u6CA1\u6709\u4E0B\u4E00\u9875\u94FE\u63A5\uFF08\u5DF2\u5230\u672B\u9875\uFF09" };
+    let absolute;
+    try {
+      absolute = new URL(href, task.url).href;
+    } catch (_) {
+      return { next: null, stop: true, reason: "\u4E0B\u4E00\u9875\u94FE\u63A5\u65E0\u6CD5\u89E3\u6790" };
+    }
+    let targetOrigin;
+    let baseOrigin;
+    try {
+      targetOrigin = new URL(absolute).origin;
+      baseOrigin = new URL(task.url).origin;
+    } catch (_) {
+      return { next: null, stop: true, reason: "\u4E0B\u4E00\u9875 URL \u65E0\u6CD5\u89E3\u6790" };
+    }
+    if (targetOrigin !== baseOrigin) {
+      return { next: null, stop: true, reason: `\u4E0B\u4E00\u9875\u6307\u5411\u5176\u5B83\u7AD9\u70B9\uFF08${targetOrigin}\uFF09` };
+    }
+    const basePerson = (new URL(task.url).pathname.match(/\/people\/([^/]+)/) || [])[1] || "";
+    const nextPerson = (new URL(absolute).pathname.match(/\/people\/([^/]+)/) || [])[1] || "";
+    if (basePerson && nextPerson && basePerson !== nextPerson) {
+      return { next: null, stop: true, reason: `\u4E0B\u4E00\u9875\u6307\u5411\u5176\u5B83\u7528\u6237\uFF08${nextPerson}\uFF09` };
+    }
+    if (absolute === task.url) {
+      return { next: null, stop: true, reason: "\u4E0B\u4E00\u9875\u6307\u5411\u672C\u9875\uFF08\u5206\u9875\u7EC4\u4EF6\u56DE\u6307\uFF09" };
+    }
+    if (visited.has(absolute)) {
+      return { next: null, stop: true, reason: "\u4E0B\u4E00\u9875\u5DF2\u7ECF\u8BBF\u95EE\u8FC7\uFF08\u9632\u91CD\u590D\u6293\u53D6\uFF09" };
+    }
+    return { next: absolute, stop: false, reason: "" };
+  }
+  function recordBackupPage(task, { url, items, added = 0, duplicates = 0, error = "" }) {
+    task.url = url || task.url;
+    task.pages = (Number(task.pages) || 0) + 1;
+    const count = Array.isArray(items) ? items.length : 0;
+    task.items = (Number(task.items) || 0) + count;
+    task.added = (Number(task.added) || 0) + Number(added || 0);
+    task.duplicates = (Number(task.duplicates) || 0) + Number(duplicates || 0);
+    if (error) {
+      task.failedPages = (Number(task.failedPages) || 0) + 1;
+      task.error = String(error);
+    }
+    return task;
+  }
+  var SETTLED_STATUSES = /* @__PURE__ */ new Set(["done", "partial", "failed", "skipped"]);
+  function backupTaskOutcome(task) {
+    if (!task) return "pending";
+    if (task.status === "skipped") return "skipped";
+    const pages = Number(task.pages) || 0;
+    const items = Number(task.items) || 0;
+    if (pages === 0) return task.error ? "failed" : "pending";
+    const failedPages = Number(task.failedPages) || 0;
+    if (items === 0 && failedPages >= pages) return failedPages ? "failed" : "partial";
+    if (failedPages > 0) return "partial";
+    if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return "partial";
+    if (task.status === "running" || task.status === "pending") return items > 0 ? "done" : "failed";
+    if (SETTLED_STATUSES.has(task.status)) return task.status;
+    return items > 0 ? "done" : "failed";
+  }
+  function settleBackupTask(task) {
+    task.status = backupTaskOutcome(task);
+    if (task.status !== "running" && task.status !== "pending" && !task.finishedAt) {
+      task.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    return task;
+  }
+  function backupProgress(tasks, session = {}) {
+    const list = tasks || [];
+    const finished = list.filter((t) => ["done", "partial", "failed", "skipped"].includes(t.status));
+    const items = list.reduce((n, t) => n + (Number(t.items) || 0), 0);
+    const pages = list.reduce((n, t) => n + (Number(t.pages) || 0), 0);
+    const running = list.find((t) => t.status === "running");
+    const parts = [`\u4EFB\u52A1 ${finished.length}/${list.length}`];
+    if (running) parts.push(`\u6B63\u5728\u6293\uFF1A${running.label}`);
+    parts.push(`\u6761\u76EE ${items}`);
+    parts.push(`\u9875 ${pages}`);
+    if (session.skippedByFilter) parts.push(`\u6309\u65F6\u95F4\u8303\u56F4\u8DF3\u8FC7 ${session.skippedByFilter}`);
+    const bad = list.filter((t) => t.status === "failed" || t.status === "partial");
+    if (bad.length) parts.push(`\u5F02\u5E38\u4EFB\u52A1 ${bad.length}\uFF08\u8BE6\u89C1 MANIFEST\uFF09`);
+    return parts.join(" \xB7 ");
+  }
+  function buildBackupManifest(input = {}) {
+    const tasks = input.tasks || [];
+    const items = input.items || [];
+    const byMedia = {};
+    for (const item of items) {
+      const media = String(item && (item.media || item.mediaType) || "unknown");
+      byMedia[media] = (byMedia[media] || 0) + 1;
+    }
+    const failedItems = items.filter((i) => i && i.fetchStatus === "failed").length;
+    const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === "broadcast" || i.media === "note")).length;
+    return {
+      kind: "douban-personal-export",
+      manifestVersion: 1,
+      scriptVersion: input.version || "",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      startedAt: input.startedAt || null,
+      durationMs: Number(input.durationMs) || 0,
+      source: input.source || "",
+      timeRange: input.filterLabel || TIME_FILTER_MODES.ALL,
+      storageLevel: input.storageLevel || "full",
+      totals: {
+        items: items.length,
+        byMedia,
+        // 按打包目录统计：清单读起来要和 zip 里的目录对得上，
+        // 用户核对"我的书到底备了没"时不该自己去猜 books/ 是什么
+        byDir: input.countsByDir || {},
+        fetchFailed: failedItems,
+        undated: undatedItems
+      },
+      tasks: tasks.map((t) => ({
+        key: t.key,
+        label: t.label,
+        kind: t.kind,
+        // media/mode 也写进清单：核对"books/ 目录里到底是不是书"时，
+        // 只靠 key 字符串（book-collect）需要读代码才能对上，media+mode 是自解释的
+        media: t.media || "",
+        mode: t.mode || "",
+        status: t.status,
+        pages: Number(t.pages) || 0,
+        items: Number(t.items) || 0,
+        added: Number(t.added) || 0,
+        duplicates: Number(t.duplicates) || 0,
+        failedPages: Number(t.failedPages) || 0,
+        stoppedBy: t.stoppedBy || "",
+        error: t.error || "",
+        url: t.url || "",
+        startedAt: t.startedAt || null,
+        finishedAt: t.finishedAt || null
+      })),
+      // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
+      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0,
+      warnings: input.errors || [],
+      files: []
+    };
+  }
+  function assembleBackupEntries({ entries = [], manifest, manifestText, readmeText }) {
+    const files = [];
+    const seen = /* @__PURE__ */ new Set();
+    const push = (name, data, kind) => {
+      if (!name || data === void 0 || data === null) return;
+      if (seen.has(name)) {
+        throw new Error(`\u5907\u4EFD\u5305\u5185\u6587\u4EF6\u91CD\u540D\uFF1A${name}`);
+      }
+      seen.add(name);
+      files.push({ name, data, kind });
+    };
+    for (const entry of entries) push(entry.name, entry.data, entry.kind || "file");
+    const manifestName = "MANIFEST.json";
+    push(manifestName, manifestText || JSON.stringify(manifest, null, 2), "manifest");
+    if (readmeText) push("README.txt", readmeText, "readme");
+    return { files, manifestName };
+  }
+  function safeBackupName(fileName, fallback) {
+    const raw = String(fileName || "").split(/[\\/]/).filter(Boolean).pop() || "";
+    return raw || fallback;
+  }
+  function backupEntriesFromDownloads(pureDownloads, opts = {}) {
+    const base = (opts.base || "douban-backup").replace(/\/+$/, "");
+    const entries = [];
+    const order = [
+      ["spreadsheet", "tables", "spreadsheet.csv", "csv"],
+      ["notion", "tables", "notion.csv", "csv"],
+      ["xlsx", "tables", "spreadsheet.xlsx", "binary"],
+      ["docx", "documents", "documents.docx", "binary"],
+      ["json", "data", "archive.json", "json"]
+    ];
+    for (const [key, dir, fallback, kind] of order) {
+      const artifact = pureDownloads && pureDownloads[key];
+      if (!artifact || artifact.content === void 0) continue;
+      entries.push({ name: `${base}/${dir}/${safeBackupName(artifact.fileName, fallback)}`, data: artifact.content, kind });
+    }
+    const obsidian = pureDownloads && pureDownloads.obsidian;
+    if (obsidian) {
+      const bundle = obsidian.bundle;
+      if (bundle && bundle.content) {
+        entries.push({ name: `${base}/markdown/${safeBackupName(bundle.fileName, "obsidian.zip")}`, data: bundle.content, kind: "archive" });
+      } else if (Array.isArray(obsidian.files)) {
+        for (const file of obsidian.files) {
+          if (file && file.fileName && file.content !== void 0) {
+            entries.push({ name: `${base}/markdown/${file.fileName}`, data: file.content, kind: "markdown" });
+          }
+        }
+      }
+    }
+    return entries;
+  }
+  function buildBackupReadme(manifest) {
+    const lines = [];
+    lines.push("\u8C46\u74E3\u4E2A\u4EBA\u8D44\u6599\u5907\u4EFD");
+    lines.push("==================");
+    lines.push("");
+    lines.push(`\u751F\u6210\u65F6\u95F4\uFF1A${manifest.createdAt}`);
+    lines.push(`\u811A\u672C\u7248\u672C\uFF1A${manifest.scriptVersion || "(\u672A\u77E5)"}`);
+    lines.push(`\u65F6\u95F4\u8303\u56F4\uFF1A${manifest.timeRange}`);
+    lines.push("");
+    lines.push("\u76EE\u5F55\u7ED3\u6784");
+    const dirs = /* @__PURE__ */ new Set();
+    for (const f of manifest.files || []) {
+      const parts = String(f.name || "").split("/");
+      for (let i = 1; i < parts.length - 1; i += 1) dirs.add(`${parts.slice(0, i).join("/")}/`);
+    }
+    const shown = [...dirs].sort();
+    for (const dir of shown.slice(0, 30)) lines.push(`  ${dir}`);
+    if (shown.length > 30) lines.push(`  \u2026\u2026\u53E6\u6709 ${shown.length - 30} \u4E2A\u5B50\u76EE\u5F55`);
+    lines.push("  tables/    \u8868\u683C CSV\uFF08Excel \u53EF\u76F4\u63A5\u6253\u5F00\uFF09\u3001Notion \u4E13\u7528 CSV\u3001XLSX");
+    lines.push("  documents/ Word \u6587\u6863\uFF08\u957F\u6587\u9605\u8BFB\u7248\uFF09");
+    lines.push("  markdown/  Obsidian \u517C\u5BB9\u7684 Markdown\uFF08\u6BCF\u7BC7\u4E00\u4E2A\u6587\u4EF6\uFF0C\u53E6\u9644\u6253\u5305 zip\uFF09");
+    lines.push("  data/      \u539F\u59CB JSON\uFF08\u5B8C\u6574\u7ED3\u6784\uFF0C\u542B\u56FE\u7247/\u8F6C\u53D1/\u5173\u8054\u6761\u76EE\u7B49\u5D4C\u5957\u5B57\u6BB5\uFF09");
+    lines.push("  MANIFEST.json  \u672C\u6B21\u5907\u4EFD\u7684\u6E05\u5355\uFF1A\u5907\u4E86\u4EC0\u4E48\u3001\u6BCF\u7C7B\u591A\u5C11\u6761\u3001\u6709\u6CA1\u6709\u6CA1\u6293\u5B8C\u7684\u90E8\u5206");
+    lines.push("");
+    lines.push("\u6761\u76EE\u603B\u6570");
+    for (const [media, count] of Object.entries(manifest.totals.byMedia || {})) {
+      lines.push(`  ${media}: ${count}`);
+    }
+    lines.push("");
+    lines.push("\u6293\u53D6\u60C5\u51B5");
+    for (const t of manifest.tasks || []) {
+      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}`);
+    }
+    lines.push("");
+    if (manifest.incomplete) {
+      lines.push("\u26A0 \u8FD9\u4EFD\u5907\u4EFD**\u4E0D\u662F\u5B8C\u6574\u7684**\uFF1A\u4E0A\u9762\u6709\u4EFB\u52A1\u6CA1\u8DD1\u5B8C\uFF0C\u6216\u6709\u6761\u76EE\u5185\u5BB9\u4E0D\u53EF\u8BFB\u3002");
+      lines.push("  \u8BF7\u5728\u540C\u4E00\u4E2A\u9875\u9762\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\uFF0C\u672A\u5B8C\u6210\u7684\u6761\u76EE\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002");
+    } else {
+      lines.push("\u672C\u6B21\u5907\u4EFD\u6CA1\u6709\u53D1\u73B0\u672A\u5B8C\u6210\u7684\u73AF\u8282\u3002");
+    }
+    lines.push("");
+    lines.push("\u63D0\u793A\uFF1AJSON \u662F\u552F\u4E00\u4FDD\u7559\u5168\u90E8\u5D4C\u5957\u7ED3\u6784\uFF08\u8F6C\u64AD\u5173\u7CFB\u3001\u5173\u8054\u6761\u76EE\u3001\u56FE\u7247\u4E0E\u5185\u5D4C\u94FE\u63A5\uFF09\u7684\u683C\u5F0F\uFF1B");
+    lines.push("     \u8868\u683C\u4E0E Word \u4E3A\u4E86\u53EF\u8BFB\u6027\u4F1A\u628A\u8FD9\u4E9B\u5B57\u6BB5\u538B\u6210\u4E00\u884C\u6587\u672C\u3002\u8981\u957F\u671F\u5F52\u6863\u8BF7\u7559 JSON\u3002");
+    return `${lines.join("\n")}
+`;
+  }
+  function defaultBackupInclude() {
+    const out = {};
+    for (const def of TASK_DEFS) out[def.key] = true;
+    return out;
+  }
+  function backupTaskDefinitions() {
+    return TASK_DEFS.map((def) => ({ ...def }));
+  }
+  function stabilizeManifestFiles(manifest, files, byteLengthOf, options = {}) {
+    const maxPasses = Number(options.maxPasses) || 6;
+    const ownName = options.ownName || "MANIFEST.json";
+    const others = (files || []).filter((f) => f && f.name && f.name !== ownName).map((f) => ({ name: f.name, bytes: Number(f.bytes) || 0, kind: f.kind || "file" })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    let claimed = 0;
+    for (let pass = 1; pass <= maxPasses; pass += 1) {
+      manifest.files = [...others, { name: ownName, bytes: claimed, kind: "manifest", self: true }];
+      const text = JSON.stringify(manifest, null, 2);
+      const actual = Number(byteLengthOf(text)) || 0;
+      if (actual === claimed) return { text, bytes: actual, stable: true, passes: pass };
+      claimed = actual;
+    }
+    manifest.files = [...others, { name: ownName, bytes: claimed, kind: "manifest", self: true }];
+    return { text: JSON.stringify(manifest, null, 2), bytes: claimed, stable: false, passes: maxPasses };
+  }
+  var BACKUP_GROUP_DIRS = Object.freeze([
+    ["book", "books"],
+    ["movie", "movies"],
+    ["music", "music"],
+    ["note", "notes"],
+    ["broadcast", "broadcasts"]
+  ]);
+  var ARCHIVE_PREFIX = "douban_media_export_state:";
+  function parseArchiveKey(key) {
+    const raw = String(key || "");
+    if (!raw.startsWith(ARCHIVE_PREFIX)) return null;
+    const parts = raw.slice(ARCHIVE_PREFIX.length).split(":");
+    if (parts.length < 3) return null;
+    const mode = parts.pop();
+    const media = parts.pop();
+    const sourceId = parts.join(":");
+    if (!sourceId || !media || !mode) return null;
+    return { sourceId, media, mode };
+  }
+  var MEDIA_LABEL = {
+    book: "\u4E66\u7C4D",
+    movie: "\u7535\u5F71",
+    music: "\u97F3\u4E50",
+    note: "\u65E5\u8BB0",
+    broadcast: "\u5E7F\u64AD",
+    mixed: "\u6DF7\u5408\uFF08\u8C46\u5217\uFF09",
+    backup: "\u4E00\u952E\u5907\u4EFD",
+    unknown: "\u672A\u77E5"
+  };
+  var MODE_LABEL = {
+    collect: "\u5DF2\u6807\u8BB0",
+    wish: "\u60F3\u6807",
+    note: "\u65E5\u8BB0",
+    broadcast: "\u5E7F\u64AD",
+    doulist: "\u8C46\u5217",
+    full: "\u5168\u91CF"
+  };
+  function archiveTypeLabel(media, mode) {
+    const m = MEDIA_LABEL[media] || media;
+    const d = MODE_LABEL[mode];
+    return d ? `${m} \xB7 ${d}` : String(m);
+  }
+  function describeArchives(entries, opts = {}) {
+    const nowMs = opts.now instanceof Date ? opts.now.getTime() : Date.now();
+    const rows = [];
+    const corrupt = [];
+    let skipped = 0;
+    for (const entry of entries || []) {
+      const parsed = parseArchiveKey(entry && entry.key);
+      if (!parsed) {
+        skipped += 1;
+        continue;
+      }
+      let state = null;
+      if (entry.raw) {
+        try {
+          state = JSON.parse(entry.raw);
+        } catch (_) {
+          state = null;
+        }
+      }
+      if (!state || !Array.isArray(state.items)) {
+        corrupt.push(entry.key);
+        continue;
+      }
+      const items = state.items.length;
+      const pending = state.items.filter((i) => i && i.fetchStatus && i.fetchStatus !== "completed").length;
+      const bytes = Number(entry.bytes != null ? entry.bytes : entry.raw ? entry.raw.length : 0) || 0;
+      const updatedAt = String(state.updatedAt || state.createdAt || "");
+      const ageMs = Date.parse(updatedAt) ? nowMs - Date.parse(updatedAt) : null;
+      rows.push({
+        ...parsed,
+        label: archiveTypeLabel(parsed.media, parsed.mode),
+        items,
+        pending,
+        pages: Array.isArray(state.visitedStarts) ? state.visitedStarts.length : 0,
+        backupTasks: state.backup && Array.isArray(state.backup.tasks) ? state.backup.tasks.filter((t) => t && t.status !== "done" && t.status !== "skipped").length : 0,
+        persistLevel: state.persistLevel || "full",
+        updatedAt: updatedAt || "(\u65E0\u65F6\u95F4\u6233)",
+        ageMs,
+        stale: ageMs != null && ageMs > 7 * 24 * 3600 * 1e3,
+        bytes
+      });
+    }
+    rows.sort((a, b) => a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0);
+    return {
+      rows,
+      skipped,
+      corrupt,
+      totals: {
+        count: rows.length,
+        items: rows.reduce((n, r) => n + r.items, 0),
+        bytes: rows.reduce((n, r) => n + r.bytes, 0)
+      }
+    };
+  }
+  function archiveRowSummary(row) {
+    const mb = (row.bytes / 1024 / 1024).toFixed(row.bytes > 1024 * 1024 ? 2 : 0);
+    const bits = [`${row.label}`, `${row.items} \u6761`];
+    if (row.pending) bits.push(`${row.pending} \u6761\u5F85\u8865\u6293`);
+    if (row.backupTasks) bits.push(`${row.backupTasks} \u4E2A\u5907\u4EFD\u4EFB\u52A1\u672A\u5B8C\u6210`);
+    if (row.persistLevel && row.persistLevel !== "full") bits.push(`\u5B58\u6863\u6863\u4F4D ${row.persistLevel}`);
+    if (row.stale) bits.push("\u8D85\u8FC7 7 \u5929");
+    bits.push(`${mb} KB`);
+    return bits.join(" \xB7 ");
+  }
+
   // src/zip-builder.mjs
   var crc32Table = (() => {
     const table = new Uint32Array(256);
@@ -3223,6 +3658,9 @@ var doubanExporter = (() => {
     if (result.state.broadcast && typeof result.state.broadcast === "object") {
       if (!Array.isArray(result.state.broadcast.pages)) result.state.broadcast.pages = [];
     }
+    if (result.state.backup && typeof result.state.backup === "object") {
+      if (!Array.isArray(result.state.backup.tasks)) result.state.backup.tasks = [];
+    }
     return result.state;
   }
   function truncateChars(value, max) {
@@ -3287,9 +3725,30 @@ var doubanExporter = (() => {
     if (flow.stoppedReason) out.stoppedReason = flow.stoppedReason;
     return out;
   }
+  var BACKUP_TASK_FIELDS = ["key", "label", "kind", "media", "mode", "host", "path", "people", "url", "status", "pages", "items", "added", "duplicates", "failedPages", "error", "stoppedBy", "startedAt", "finishedAt"];
+  var BACKUP_TASK_FIELDS_SLIM = ["key", "media", "mode", "url", "status", "pages", "items", "added", "duplicates", "failedPages", "error", "stoppedBy"];
+  function toPersistedBackup(backup, level = "full") {
+    if (!backup || typeof backup !== "object") return null;
+    if (!Array.isArray(backup.tasks)) return null;
+    const fields = level === "full" ? BACKUP_TASK_FIELDS : BACKUP_TASK_FIELDS_SLIM;
+    const tasks = backup.tasks.map((t) => {
+      if (!t || typeof t !== "object") return null;
+      const out2 = {};
+      for (const field of fields) if (t[field] !== void 0) out2[field] = t[field];
+      return out2;
+    }).filter(Boolean);
+    const out = { tasks };
+    if (backup.scope && typeof backup.scope === "object") out.scope = backup.scope;
+    if (backup.filter) out.filter = backup.filter;
+    if (backup.filterLabel) out.filterLabel = backup.filterLabel;
+    if (backup.startedAt) out.startedAt = backup.startedAt;
+    if (backup.skippedByFilter) out.skippedByFilter = Number(backup.skippedByFilter) || 0;
+    return out;
+  }
   function toPersistedState(state, level = "full") {
     const items = (state.items || []).map((item) => slimItem(item, level));
     const flow = toPersistedFlow(state.broadcast, level);
+    const backup = toPersistedBackup(state.backup, level);
     return {
       runId: state.runId,
       sourceId: state.sourceId,
@@ -3302,7 +3761,9 @@ var doubanExporter = (() => {
       persistLevel: level,
       storageWarning: state.storageWarning || "",
       // 广播流程专用（时间筛选 + 早停证据）；其它流程这里是 undefined，字段直接不写
-      ...flow ? { broadcast: flow } : {}
+      ...flow ? { broadcast: flow } : {},
+      // 一键备份专用（任务表 + 范围 + 时间筛选）；其它流程是 null → 不写字段，旧存档形状不变
+      ...backup ? { backup } : {}
     };
   }
   function isQuotaError(error) {
@@ -3363,6 +3824,28 @@ var doubanExporter = (() => {
       return { ok: false, error };
     }
   }
+  function enumerateStorageKeys(storage) {
+    if (!storage) return [];
+    if (typeof storage.keys === "function") {
+      try {
+        return Array.from(storage.keys() || []).map(String);
+      } catch (_) {
+      }
+    }
+    if (typeof storage.key === "function" && typeof storage.length === "number") {
+      const out = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (k != null) out.push(String(k));
+      }
+      return out;
+    }
+    return [];
+  }
+  function listStateKeys(storage) {
+    return enumerateStorageKeys(storage).filter((k) => String(k).startsWith(`${STORAGE_PREFIX}:`)).filter((k) => !PREF_BLACKLIST.includes(String(k).slice(STORAGE_PREFIX.length + 1)));
+  }
+  var PREF_BLACKLIST = ["panel-collapsed", "overlay-collapsed", "field-prefs", "format-prefs"];
   function createCheckpointPolicy({
     itemInterval = CHECKPOINT_ITEM_INTERVAL,
     timeIntervalMs = CHECKPOINT_TIME_INTERVAL_MS,
@@ -4277,6 +4760,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
+    const SCRIPT_VERSION = true ? "2.2.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -4348,6 +4832,15 @@ var doubanExporter = (() => {
       // 广播 = 豆瓣「动态」时间线（/people/<user>/statuses）。
       // 它没有"想读/读过"这类状态，所以 collectText 与 wishText 同值，
       // 与 note 一致地占位，避免调用方再写一套分支。
+      backup: {
+        key: "backup",
+        host: "www.douban.com",
+        collectText: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD",
+        wishText: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD",
+        statusCollect: "\u5168\u91CF\u5907\u4EFD",
+        statusWish: "\u5168\u91CF\u5907\u4EFD",
+        iconColor: "#2c7be5"
+      },
       broadcast: {
         key: "broadcast",
         host: "www.douban.com",
@@ -4392,7 +4885,11 @@ var doubanExporter = (() => {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/statuses\/?/.test(location.pathname);
     }
     function isSupportedExportPage() {
-      return isMediaListPage() || isDoulistPage() || isNoteListPage() || isBroadcastListPage();
+      return isMediaListPage() || isDoulistPage() || isNoteListPage() || isBroadcastListPage() || isBackupRequest();
+    }
+    function isBackupRequest() {
+      const params = new URLSearchParams(location.search);
+      return params.get("media") === "backup" && Boolean(getPeopleIdFromUrl() || params.get("source_id"));
     }
     function isExportMode() {
       const params = new URLSearchParams(location.search);
@@ -4420,6 +4917,7 @@ var doubanExporter = (() => {
     }
     function getListModeFromUrl() {
       if (isDoulistPage()) return "doulist";
+      if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
       return location.pathname.includes("/wish") ? "wish" : "collect";
@@ -4848,6 +5346,34 @@ ${storageNotice}` : message;
         <br>Notion \u8BF7\u7528 <b>*.notion.csv</b>\u3002
       </div>
 
+      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:8px;padding:10px;margin-bottom:12px;">
+        <div style="font-weight:600;margin-bottom:6px;">\u4E00\u952E\u5168\u91CF\u5907\u4EFD</div>
+        <div style="color:#666;font-size:12px;margin-bottom:8px;">
+          \u4E00\u6B21\u628A\u4E66\u7C4D / \u7535\u5F71 / \u97F3\u4E50 / \u65E5\u8BB0 / \u5E7F\u64AD\u5168\u90E8\u6293\u5B8C\uFF0C
+          \u6253\u6210\u4E00\u4E2A zip\uFF08\u9644 MANIFEST.json \u6E05\u5355\uFF09\u3002
+          \u4E2D\u9014\u53EF\u505C\uFF0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002
+        </div>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u65F6\u95F4\u8303\u56F4\uFF08\u4F5C\u7528\u4E8E\u65E5\u8BB0\u4E0E\u5E7F\u64AD\uFF09</label>
+        <select id="douban-backup-time-range"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${timeRangeSelectOptions()}
+        </select>
+        <div id="douban-backup-time-extra" style="display:none;margin-bottom:8px;">
+          <select id="douban-backup-year"
+                  style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+            ${yearOptions()}
+          </select>
+          <input id="douban-backup-from" type="text" placeholder="2024-01-01"
+                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+          <input id="douban-backup-to" type="text" placeholder="2024-12-31"
+                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box;">
+        </div>
+        <button id="douban-backup-all-button"
+                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px;border-radius:6px;cursor:pointer;font-weight:600;">
+          \u5F00\u59CB\u4E00\u952E\u5168\u91CF\u5907\u4EFD
+        </button>
+      </div>
+
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
@@ -4858,6 +5384,31 @@ ${storageNotice}` : message;
     `;
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
+      const backupRange = qs("#douban-backup-time-range", panelBody);
+      const backupExtra = qs("#douban-backup-time-extra", panelBody);
+      const syncBackupRange = () => {
+        const need = backupRange?.value === TIME_FILTER_MODES.YEAR || backupRange?.value === TIME_FILTER_MODES.CUSTOM;
+        if (backupExtra) backupExtra.style.display = need ? "block" : "none";
+      };
+      backupRange?.addEventListener("change", syncBackupRange);
+      syncBackupRange();
+      qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
+        const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/`);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, {
+          sourceId: people,
+          media: "backup",
+          mode: BACKUP_STATE_MODE,
+          format: EXPORT_FORMATS.ALL
+        });
+        applyTimeFilterParams(url, {
+          mode: backupRange?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-backup-year", panelBody)?.value,
+          from: qs("#douban-backup-from", panelBody)?.value,
+          to: qs("#douban-backup-to", panelBody)?.value
+        });
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      });
       [
         ["book", "collect"],
         ["book", "wish"],
@@ -4932,6 +5483,11 @@ ${storageNotice}` : message;
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
       buttonsWrap.appendChild(broadcastBtn);
+      try {
+        renderArchiveSection(panelBody);
+      } catch (error) {
+        console.warn("[\u8C46\u74E3\u5907\u4EFD] archive-section-failed: " + String(error && error.message || error));
+      }
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -5137,16 +5693,16 @@ ${storageNotice}` : message;
     function getListScopeNotice() {
       return lastListScope ? describeListScope(lastListScope) : "";
     }
-    function parseCurrentPageItems(selectedMedia, mode) {
+    function parseCurrentPageItems(selectedMedia, mode, doc = document, baseUrl = location.href) {
       const items = [];
       const seen = /* @__PURE__ */ new Set();
-      const scope = pickListScope(document);
+      const scope = pickListScope(doc);
       lastListScope = scope;
       const anchors = scope.anchors;
       anchors.forEach((anchor) => {
         const href = anchor.getAttribute("href");
         if (!href || !/subject\/\d+/.test(href)) return;
-        const link = new URL(href, location.href).href;
+        const link = new URL(href, baseUrl).href;
         const subjectId = extractSubjectId(link);
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
@@ -5156,7 +5712,7 @@ ${storageNotice}` : message;
         );
         if (!title) return;
         let container = anchor;
-        while (container && container !== document.body) {
+        while (container && container !== doc.body) {
           if (container.matches && (container.matches(".item") || container.matches("li") || container.matches(".grid-view > div") || container.matches(".article > div") || container.matches(".doulist-item") || container.matches(".subject-item"))) {
             break;
           }
@@ -5947,7 +6503,7 @@ ${storageNotice}` : message;
       return chars.length > max ? `${chars.slice(0, max).join("")}\u2026` : text;
     }
     const enrichItemsSequentially = enrichItemsWithScheduler;
-    function getRawNextPageHref() {
+    function getRawNextPageHref(root = document) {
       const selectors = [
         ".paginator span.next a",
         ".paginator .next a",
@@ -5956,7 +6512,7 @@ ${storageNotice}` : message;
         ".next a"
       ];
       for (const selector of selectors) {
-        const anchor = qs(selector);
+        const anchor = qs(selector, root);
         if (anchor && anchor.getAttribute("href")) {
           return anchor.getAttribute("href");
         }
@@ -6117,6 +6673,24 @@ ${storageNotice}` : message;
             required: f.id === "bodyMarkdown"
           });
         });
+      }
+      if (selectedMedia === "backup") {
+        const byKey = new Map(options.map((o) => [o.key, o]));
+        const addOrMerge = (f, suffix, required) => {
+          const hit = byKey.get(f.id);
+          if (hit) {
+            hit.label = `${hit.label}${suffix}`;
+            hit.required = hit.required || required;
+            return;
+          }
+          const opt = { key: f.id, label: `${f.label}${suffix}`, required };
+          options.push(opt);
+          byKey.set(f.id, opt);
+        };
+        NOTE_FIELD_SCHEMA.forEach((f) => addOrMerge(f, "\uFF08\u65E5\u8BB0\uFF09", f.id === "bodyMarkdown"));
+        BROADCAST_FIELD_SCHEMA.forEach(
+          (f) => addOrMerge(f, byKey.get(f.id) && String(byKey.get(f.id).label).includes("\uFF08") ? "/\u5E7F\u64AD\uFF09" : "\uFF08\u5E7F\u64AD\uFF09", f.id === "bodyMarkdown")
+        );
       }
       return options;
     }
@@ -6541,6 +7115,505 @@ ${storageNotice}` : message;
         reason: options && options.reason ? options.reason : filter.active ? `\u65F6\u95F4\u8303\u56F4\uFF1A${filter.label}` : ""
       });
     }
+    const BACKUP_STATE_MEDIA = "backup";
+    const BACKUP_STATE_MODE = "full";
+    function backupPeopleOf(payload) {
+      return String(getPeopleIdFromUrl() || payload && payload.sourceId || "").trim();
+    }
+    function normalizeBackupTasks(state, people) {
+      const fresh = buildBackupTasks({ people });
+      const previous = new Map(
+        (state && state.backup && Array.isArray(state.backup.tasks) ? state.backup.tasks : []).map((t) => [t.key, t])
+      );
+      return fresh.map((task) => {
+        const old = previous.get(task.key);
+        if (!old) return task;
+        return {
+          ...task,
+          status: old.status || task.status,
+          pages: Number(old.pages) || 0,
+          items: Number(old.items) || 0,
+          added: Number(old.added) || 0,
+          duplicates: Number(old.duplicates) || 0,
+          failedPages: Number(old.failedPages) || 0,
+          error: old.error || "",
+          stoppedBy: old.stoppedBy || "",
+          startedAt: old.startedAt || null,
+          finishedAt: old.finishedAt || null,
+          url: old.url || task.url
+        };
+      });
+    }
+    function promptBackupResume(tasks, state) {
+      return new Promise((resolve) => {
+        const rows = (tasks || []).map((t) => {
+          const mark = t.status === "done" ? "\u5DF2\u5B8C\u6210" : t.status === "skipped" ? "\u672C\u6B21\u4E0D\u5907" : t.status === "failed" ? `\u5931\u8D25\uFF08${t.error || "\u672A\u77E5"}\uFF09` : t.pages ? `\u4E2D\u65AD\u4E8E\u7B2C ${t.pages} \u9875` : "\u672A\u5F00\u59CB";
+          return `\xB7 ${t.label}\uFF1A${mark}\uFF0C${t.items} \u6761`;
+        });
+        openDialog(document, {
+          title: "\u68C0\u6D4B\u5230\u4E0A\u4E00\u6B21\u5907\u4EFD\u7684\u8FDB\u5C55",
+          description: `\u5DF2\u6709 ${state.items.length} \u6761\u6761\u76EE\u3002
+${rows.join("\n")}`,
+          // 遮罩点击/ESC 一律算取消：误点"重新开始"等于把几小时的抓取清零
+          backdrop: "none",
+          contentNodes: [],
+          actions: [
+            { value: "cancel", label: "\u5148\u4E0D\u5904\u7406", kind: "secondary" },
+            { value: "restart", label: "\u6E05\u96F6\u91CD\u65B0\u5907\u4EFD", kind: "secondary" },
+            { value: "repack", label: "\u76F4\u63A5\u6253\u5305\u4E0A\u6B21\u7684\u7ED3\u679C", kind: "secondary" },
+            { value: "resume", label: "\u7EE7\u7EED\u6293\u53D6\u672A\u5B8C\u6210\u90E8\u5206", kind: "primary" }
+          ],
+          onClose: (reason, action) => {
+            const value = action && action.value;
+            resolve(value === "restart" || value === "repack" || value === "resume" ? value : null);
+          }
+        });
+      });
+    }
+    function promptBackupScope(people) {
+      return new Promise((resolve) => {
+        const defs = backupTaskDefinitions();
+        const group = createCheckboxList(document, {
+          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
+          checked: Object.keys(defaultBackupInclude())
+        });
+        const enrich = document.createElement("label");
+        enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
+        enrich.innerHTML = '<input type="checkbox" checked style="margin-top:3px;">';
+        const enrichText = document.createElement("span");
+        enrichText.textContent = "\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\uFF08\u4F5C\u8005/\u51FA\u7248\u793E/ISBN/IMDb/\u7B80\u4ECB\u7B49\uFF09\u3002\u6BCF\u4E2A\u6761\u76EE\u591A\u4E00\u6B21\u8BF7\u6C42\uFF0C\u51E0\u767E\u6761\u8981\u7B49\u5341\u51E0\u5230\u51E0\u5341\u5206\u949F\uFF1B\u4E0D\u52FE\u5219\u53EA\u5907\u4EFD\u5217\u8868\u9875\u80FD\u770B\u5230\u7684\u4FE1\u606F\u3002";
+        enrich.appendChild(enrichText);
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
+        note.textContent = `\u5C06\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6 ${people} \u7684\u516C\u5F00\u8D44\u6599\uFF0C\u5168\u90E8\u5728\u4F60\u672C\u5730\u6D4F\u89C8\u5668\u5185\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002`;
+        openDialog(document, {
+          title: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD\uFF1A\u9009\u62E9\u8303\u56F4",
+          description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u7C7B\u522B\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
+          contentNodes: [note, group.container, enrich],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: "\u5F00\u59CB\u5907\u4EFD", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const picked = new Set(group.selectedValues());
+            resolve({
+              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              enrichDetails: Boolean(enrich.querySelector("input")?.checked)
+            });
+          }
+        });
+      });
+    }
+    function parseBackupPageItems(task, doc, url, filter) {
+      if (task.kind === "note") {
+        const result = parseNoteItems(doc, "note");
+        return { items: result.items, status: result.status, reason: result.reason };
+      }
+      if (task.kind === "broadcast") {
+        const result = parseBroadcastItems(doc, { now: /* @__PURE__ */ new Date(), baseUrl: url });
+        let items2 = result.items;
+        let skipped = 0;
+        if (result.status === PARSE_STATUS.OK && filter && filter.active) {
+          const filtered = filterItemsByTime(items2, filter);
+          skipped = filtered.dropped.length;
+          items2 = filtered.kept;
+        }
+        return { items: items2, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
+      }
+      const items = parseCurrentPageItems(task.media, task.mode, doc, url);
+      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+    }
+    function readStartFromUrl(url) {
+      try {
+        return Number(new URL(url).searchParams.get("start") || "0");
+      } catch (_) {
+        return 0;
+      }
+    }
+    function collectArchiveEntries() {
+      const storage = prefStorage();
+      if (!storage) return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      let keys = [];
+      try {
+        keys = listStateKeys(storage);
+      } catch (error) {
+        return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      }
+      const entries = keys.map((key) => {
+        let raw = null;
+        let bytes = 0;
+        try {
+          raw = storage.getItem(key);
+          bytes = raw ? raw.length * 2 : 0;
+        } catch (_) {
+          raw = null;
+        }
+        return { key, raw, bytes };
+      });
+      return describeArchives(entries, { now: /* @__PURE__ */ new Date() });
+    }
+    function renderArchiveSection(panelBody) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "border-top:1px solid #eee;margin-top:12px;padding-top:10px;";
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;margin-bottom:6px;";
+      title.textContent = "\u672C\u5730\u65AD\u70B9\u5B58\u6863";
+      wrap.appendChild(title);
+      const body = document.createElement("div");
+      body.style.cssText = "font-size:12px;color:#666;";
+      wrap.appendChild(body);
+      const makeButton = (label, color) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.style.cssText = `border:1px solid #ddd;background:#fff;color:${color};border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;`;
+        return b;
+      };
+      const refresh = () => {
+        const info = collectArchiveEntries();
+        body.textContent = "";
+        if (info.storageUnavailable) {
+          const line = document.createElement("div");
+          line.textContent = "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u65E0\u6CD5\u65AD\u70B9\u7EED\u6293\u3002";
+          body.appendChild(line);
+          return;
+        }
+        if (!info.rows.length && !info.corrupt.length) {
+          const line = document.createElement("div");
+          line.textContent = "\u76EE\u524D\u6CA1\u6709\u672A\u5B8C\u6210\u7684\u5B58\u6863\uFF1B\u5907\u4EFD\u5168\u90E8\u5B8C\u6210\u540E\u4F1A\u81EA\u52A8\u6E05\u7A7A\u3002";
+          body.appendChild(line);
+          return;
+        }
+        const sum = document.createElement("div");
+        sum.style.cssText = "margin-bottom:6px;";
+        sum.textContent = `\u5171 ${info.totals.count} \u4EFD\u5B58\u6863 \xB7 ${info.totals.items} \u6761\u76EE \xB7 \u7EA6 ${(info.totals.bytes / 1024 / 1024).toFixed(2)} MB`;
+        body.appendChild(sum);
+        for (const row of info.rows) {
+          const line = document.createElement("div");
+          line.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:4px;";
+          const text = document.createElement("span");
+          text.style.cssText = "flex:1;";
+          text.textContent = archiveRowSummary(row);
+          const del = makeButton("\u6E05\u7406", "#666");
+          del.addEventListener("click", () => {
+            const key = `${STORAGE_PREFIX}:${row.sourceId}:${row.media}:${row.mode}`;
+            openDialog(document, {
+              title: "\u6E05\u7406\u8FD9\u4EFD\u5B58\u6863\uFF1F",
+              description: `${archiveRowSummary(row)}
+\u6E05\u6389\u4E4B\u540E\u8FD9\u4E00\u7C7B\u7684\u6293\u53D6\u8FDB\u5EA6\u5C31\u6CA1\u4E86\uFF0C\u53EA\u80FD\u4ECE\u5934\u518D\u6293\u3002\u5DF2\u4E0B\u8F7D\u7684\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\u3002`,
+              contentNodes: [],
+              backdrop: "none",
+              actions: [
+                { value: "cancel", label: "\u4FDD\u7559", kind: "secondary" },
+                { value: "ok", label: "\u6E05\u7406", kind: "primary" }
+              ],
+              onClose: (reason, action) => {
+                if (!action || action.value !== "ok") return;
+                removeState(localStorage, key, {
+                  logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] ${kind}: ${detail}`)
+                });
+                refresh();
+              }
+            });
+          });
+          line.appendChild(text);
+          line.appendChild(del);
+          body.appendChild(line);
+        }
+        if (info.corrupt.length) {
+          const bad = document.createElement("div");
+          bad.style.cssText = "color:#c0392b;margin-top:6px;";
+          bad.textContent = `\u53E6\u6709 ${info.corrupt.length} \u4EFD\u5B58\u6863\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u662F\u5199\u5165\u65F6\u88AB\u6D4F\u89C8\u5668\u622A\u65AD\uFF09\u3002`;
+          const cleanBad = makeButton("\u6E05\u6389\u8BFB\u4E0D\u51FA\u6765\u7684", "#c0392b");
+          cleanBad.addEventListener("click", () => {
+            for (const key of info.corrupt) removeState(localStorage, key);
+            refresh();
+          });
+          bad.appendChild(cleanBad);
+          body.appendChild(bad);
+        }
+      };
+      refresh();
+      panelBody.appendChild(wrap);
+    }
+    async function runBackupFlow(payload) {
+      const people = backupPeopleOf(payload);
+      if (!people) {
+        alert("\u65E0\u6CD5\u786E\u5B9A\u8981\u5907\u4EFD\u54EA\u4E2A\u7528\u6237\u3002\u8BF7\u6253\u5F00\u81EA\u5DF1\u7684\u8C46\u74E3\u4E2A\u4EBA\u4E3B\u9875\uFF08https://www.douban.com/people/\u4F60\u7684ID/\uFF09\u518D\u70B9\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u3002");
+        return;
+      }
+      const sourceId = `backup-${people}`;
+      let state = loadState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      if (!state) state = createNewState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      let tasks = normalizeBackupTasks(state, people);
+      let repackOnly = false;
+      if (state.items.length) {
+        const choice = await promptBackupResume(tasks, state);
+        if (!choice) {
+          setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
+          return;
+        }
+        if (choice === "restart") {
+          state = createNewState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+          tasks = buildBackupTasks({ people });
+        } else if (choice === "repack") {
+          repackOnly = true;
+        }
+      }
+      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : await promptBackupScope(people);
+      if (!scope) {
+        setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
+        return;
+      }
+      for (const task of tasks) {
+        if (!scope.include[task.key]) task.status = "skipped";
+      }
+      tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
+      const spec = readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
+      const filter = createDateFilter(spec, { now: /* @__PURE__ */ new Date() });
+      if (!filter.ok) {
+        setOverlayStatus(`\u65F6\u95F4\u8303\u56F4\u65E0\u6548\uFF1A${filter.error}`);
+        alert(`\u65F6\u95F4\u8303\u56F4\u65E0\u6548\uFF1A${filter.error}
+\u8BF7\u56DE\u5230\u9875\u9762\u91CD\u65B0\u9009\u62E9\u8303\u56F4\uFF08\u5E7F\u64AD\u4E0E\u65E5\u8BB0\u4F1A\u6309\u8FD9\u4E2A\u8303\u56F4\u7B5B\uFF09\u3002`);
+        return;
+      }
+      if (!state.backup || typeof state.backup !== "object") state.backup = {};
+      state.backup.scope = scope;
+      state.backup.filter = spec;
+      state.backup.filterLabel = filter.label;
+      state.backup.tasks = tasks;
+      state.backup.startedAt = state.backup.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+      const startedAtMs = Date.now();
+      runToken = createCancellationToken();
+      currentRateGate = createRateGate({ minStartIntervalMs: RATE_LIMIT_MS, jitterRatio: DETAIL_JITTER_RATIO });
+      renderCancelButton();
+      let abortAll = "";
+      for (const task of repackOnly ? [] : tasks) {
+        if (task.status === "skipped" || task.status === "done") continue;
+        if (runToken.cancelled) {
+          abortAll = "\u7528\u6237\u505C\u6B62";
+          break;
+        }
+        task.status = "running";
+        task.startedAt = task.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+        let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
+        const visited = /* @__PURE__ */ new Set();
+        visited.add(url);
+        while (true) {
+          if (runToken.cancelled) {
+            abortAll = "\u7528\u6237\u505C\u6B62";
+            break;
+          }
+          setOverlayStatus(`${backupProgress(tasks, { skippedByFilter: 0 })}
+${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
+          let text = "";
+          let pageError = "";
+          try {
+            text = await fetchWithRetry(url);
+          } catch (error) {
+            pageError = String(error?.message || error || "\u6293\u53D6\u5931\u8D25");
+          }
+          if (pageError) {
+            recordBackupPage(task, { url, items: [], error: pageError });
+            settleBackupTask(task);
+            break;
+          }
+          const doc = new DOMParser().parseFromString(text, "text/html");
+          if (isBlockedResponse(doc)) {
+            task.error = "\u9047\u5230\u767B\u5F55/\u9A8C\u8BC1/\u9650\u6D41\u9875\u9762";
+            settleBackupTask(task);
+            abortAll = "\u9047\u5230\u767B\u5F55/\u5B89\u5168\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4EFB\u52A1";
+            break;
+          }
+          let parsed;
+          try {
+            parsed = parseBackupPageItems(task, doc, url, filter);
+          } catch (error) {
+            recordBackupPage(task, { url, items: [], error: `\u89E3\u6790\u5931\u8D25\uFF1A${String(error?.message || error)}` });
+            settleBackupPageSafe(task);
+            break;
+          }
+          if (parsed.status === PARSE_STATUS.BLOCKED) {
+            task.error = parsed.reason || "\u9875\u9762\u8981\u6C42\u767B\u5F55/\u5B89\u5168\u9A8C\u8BC1";
+            settleBackupTask(task);
+            abortAll = "\u9047\u5230\u767B\u5F55/\u5B89\u5168\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4EFB\u52A1";
+            break;
+          }
+          const merged = mergeItemsIntoState(state, parsed.items);
+          recordBackupPage(task, {
+            url,
+            items: parsed.items,
+            added: merged.added,
+            duplicates: merged.skipped + merged.replaced
+          });
+          state.backup.skippedByFilter = (state.backup.skippedByFilter || 0) + (parsed.skippedByFilter || 0);
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          const decision = nextBackupPage({
+            task,
+            nextHref: getRawNextPageHref(doc),
+            visitedUrls: [...visited],
+            pageItems: parsed.items,
+            totalItems: task.items
+          });
+          if (decision.stop) {
+            task.stoppedBy = decision.reason;
+            settleBackupTask(task);
+            break;
+          }
+          url = decision.next;
+          visited.add(url);
+          task.url = url;
+        }
+        settleBackupTask(task);
+        saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        if (abortAll) break;
+      }
+      if (scope.enrichDetails && !abortAll && !repackOnly) {
+        const pendingSubjects = state.items.filter(
+          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+        );
+        if (pendingSubjects.length) {
+          setOverlayStatus(`\u5217\u8868\u6293\u53D6\u5B8C\u6210\uFF0C\u5F00\u59CB\u8865\u5168 ${pendingSubjects.length} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\uFF08\u6BCF\u6761 \u22652 \u79D2\uFF09...`);
+          const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
+            mergeItemsIntoState(state, batch);
+            saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          });
+          if (blocked) abortAll = abortAll || `\u9047\u5230\u98CE\u63A7\uFF1A${blocked}`;
+          if (cancelled) abortAll = abortAll || "\u7528\u6237\u505C\u6B62";
+        }
+      }
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+    }
+    function settleBackupPageSafe(task) {
+      try {
+        settleBackupTask(task);
+      } catch (_) {
+        task.status = "partial";
+      }
+    }
+    function backupGroupOf(item) {
+      const media = resolveItemMediaType(item);
+      return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
+    }
+    const BACKUP_DIR_NAMES = {
+      book: "books",
+      movie: "movies",
+      music: "music",
+      note: "notes",
+      broadcast: "broadcasts",
+      misc: "misc"
+    };
+    function byteLengthOfBackupData(data) {
+      if (data instanceof Uint8Array) return data.length;
+      if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
+      return utf8Bytes(String(data ?? "")).length;
+    }
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+      const items = state.items || [];
+      if (!items.length) {
+        setOverlayStatus(`\u6CA1\u6709\u6293\u5230\u4EFB\u4F55\u6761\u76EE${abortAll ? `\uFF08${abortAll}\uFF09` : ""}\u3002\u53EF\u4EE5\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u9875\u9762\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u5148\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u8C46\u74E3\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`);
+        return;
+      }
+      const selectedFields = await promptFieldSelection("backup");
+      if (!selectedFields) {
+        setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
+        return;
+      }
+      const selectedFormats = await promptFormatSelection(EXPORT_FORMATS.ALL, { scopeNotice: "\u5168\u91CF\u5907\u4EFD\uFF1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uFF0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002" });
+      if (!selectedFormats) {
+        setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
+        return;
+      }
+      setOverlayStatus("\u6B63\u5728\u6253\u5305\u5907\u4EFD\u6587\u4EF6...");
+      const warnings = [];
+      if (abortAll) warnings.push(String(abortAll));
+      try {
+        const baseName = `douban-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`;
+        const entries = [];
+        const taken = /* @__PURE__ */ new Set();
+        const grouped = /* @__PURE__ */ new Map();
+        for (const item of items) {
+          const group = backupGroupOf(item) || "misc";
+          if (!grouped.has(group)) grouped.set(group, []);
+          grouped.get(group).push(item);
+        }
+        const manifestTotals = {};
+        for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
+          const groupItems = grouped.get(group) || [];
+          if (!groupItems.length) continue;
+          let groupPure;
+          try {
+            groupPure = createDownloads(groupItems, group === "misc" ? "mixed" : group, "full", selectedFields, selectedFormats);
+          } catch (error) {
+            warnings.push(`${dirName} \u5BFC\u51FA\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+            continue;
+          }
+          for (const entry of backupEntriesFromDownloads(groupPure, { base: `${baseName}/${dirName}` })) {
+            if (taken.has(entry.name)) {
+              let i = 2;
+              while (entry.name.includes("/") && taken.has(entry.name.replace(/(\.[^.]+)$/, `-${i}$1`))) i += 1;
+              entry.name = entry.name.replace(/(\.[^.]+)$/, `-${i}$1`);
+            }
+            taken.add(entry.name);
+            entries.push(entry);
+          }
+          manifestTotals[dirName] = groupItems.length;
+        }
+        if (!entries.length) {
+          throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
+        }
+        const manifest = buildBackupManifest({
+          tasks,
+          items,
+          version: SCRIPT_VERSION,
+          startedAt: state.backup && state.backup.startedAt,
+          durationMs: Date.now() - startedAtMs,
+          source: people,
+          filterLabel: filter && filter.active ? filter.label : "\u5168\u90E8\u65F6\u95F4",
+          storageLevel: state.persistLevel || "full",
+          errors: warnings,
+          countsByDir: manifestTotals
+        });
+        const readme = buildBackupReadme(manifest);
+        const listed = [
+          ...entries.map((e) => ({ name: e.name, bytes: byteLengthOfBackupData(e.data), kind: e.kind || "file" })),
+          { name: "README.txt", bytes: byteLengthOfBackupData(readme), kind: "readme" }
+        ];
+        const finalized = stabilizeManifestFiles(manifest, listed, byteLengthOfBackupData);
+        if (!finalized.stable) {
+          warnings.push("\u6E05\u5355\u5185 MANIFEST.json \u81EA\u8EAB\u4F53\u79EF\u672A\u80FD\u6536\u655B\uFF0C\u8BE5\u6570\u503C\u4EC5\u4F9B\u53C2\u8003");
+        }
+        const packed = assembleBackupEntries({ entries, manifest, manifestText: finalized.text, readmeText: readme });
+        const zipBytes = createZip(packed.files.map((f) => ({ name: f.name, data: f.data })));
+        const fileName = `${baseName}.zip`;
+        const url = createBlobUrl(zipBytes, "application/zip");
+        triggerDownload(url, fileName);
+        const delivered = [{ format: "bundle", fileName, url, note: `${packed.files.length} \u4E2A\u6587\u4EF6 / ${(zipBytes.length / 1024).toFixed(0)} KB` }];
+        renderRedownloadLinks(delivered);
+        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
+        const incomplete = manifest.incomplete || Boolean(abortAll) || warnings.length > 0;
+        setOverlayStatus(
+          `\u4E00\u952E\u5907\u4EFD\u5B8C\u6210${incomplete ? "\uFF08\u90E8\u5206\u5B8C\u6210\uFF09" : ""}\u3002
+\u6761\u76EE\uFF1A${items.length}\uFF08${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("\u3001")}\uFF09
+\u538B\u7F29\u5305\uFF1A${fileName}
+\u5185\u542B ${packed.files.length} \u4E2A\u6587\u4EF6\uFF0C\u53E6\u6709 MANIFEST.json / README.txt
+` + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
+${warnings.map((w) => `\xB7 ${w}`).join("\n")}
+` : "") + (incomplete ? "\u82E5\u6709\u7C7B\u522B\u6CA1\u8DD1\u5B8C\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002\n" : "") + (storageNotice ? `${storageNotice}
+` : "")
+        );
+        if (!incomplete) clearState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      } catch (error) {
+        setOverlayStatus(`\u6253\u5305\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+        alert(`\u6253\u5305\u5931\u8D25\uFF1A${String(error?.message || error)}
+\u5DF2\u6293\u53D6\u7684\u6570\u636E\u4ECD\u5728\u5B58\u6863\u91CC\uFF1A\u53EF\u4EE5\u6539\u6210\u53EA\u5BFC\u51FA\u5355\u4E2A\u7C7B\u522B\uFF08\u4E66/\u7535\u5F71/\u97F3\u4E50/\u65E5\u8BB0/\u5E7F\u64AD\uFF09\uFF0C\u6216\u51CF\u5C11\u52FE\u9009\u7684\u683C\u5F0F\u540E\u91CD\u8BD5\u3002`);
+      }
+    }
     async function runExportFlow() {
       const currentStart = getCurrentStart();
       const payload = getExportPayloadFromUrl();
@@ -6550,6 +7623,9 @@ ${storageNotice}` : message;
       const format = payload.format;
       if (selectedMedia === "broadcast" && sourceId) {
         return runBroadcastExportFlow(payload);
+      }
+      if (selectedMedia === "backup" && sourceId) {
+        return runBackupFlow(payload);
       }
       if (!sourceId || !selectedMedia || !mode) {
         alert(

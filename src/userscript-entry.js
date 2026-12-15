@@ -1,10 +1,16 @@
 // ==UserScript==
-// @name         豆瓣书影音目录导出（Notion CSV 版）
+// @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.1.0
-// @description  批量导出豆瓣书籍、电影、音乐、日记与豆列；自动翻页并抓取详情页；导出通用表格 CSV、Notion 专用 CSV、Excel XLSX、Obsidian Markdown、JSON 备份；支持多语言条目（含日语）、字段预选与断点续抓
+// @version      2.2.0
+// @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
+// @icon         https://www.douban.com/favicon.ico
+// @tag          douban
+// @tag          backup
+// @tag          export
+// @tag          notion
+// @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
 // @noframes
@@ -50,6 +56,7 @@ import {
   TIME_FILTER_MODES,
   TIME_FILTER_OPTIONS,
   createDateFilter,
+  filterItemsByTime,
 } from './time-filter.mjs';
 import {
   readTimeFilterParams,
@@ -60,6 +67,30 @@ import {
   broadcastProgressLine,
   decideBroadcastStop,
 } from './broadcast-flow.mjs';
+
+// 第 6 轮：一键全量备份。任务编排/翻页游标/清单都是纯函数，装配层只负责
+// "抓一页 → 交给解析层 → 记账 → 决定下一页"。
+import {
+  BACKUP_GROUP_DIRS,
+  BACKUP_MAX_PAGES_PER_TASK,
+  buildBackupTasks,
+  buildBackupTaskUrl,
+  nextBackupPage,
+  recordBackupPage,
+  settleBackupTask,
+  isBackupPlanSettled,
+  backupProgress,
+  buildBackupManifest,
+  buildBackupReadme,
+  assembleBackupEntries,
+  describeArchives,
+  archiveRowSummary,
+  stabilizeManifestFiles,
+  backupEntriesFromDownloads,
+  backupTaskDefinitions,
+  defaultBackupInclude,
+} from './backup-plan.mjs';
+import { createZip, utf8Bytes } from './zip-builder.mjs';
 
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
@@ -88,6 +119,7 @@ import {
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
+  listStateKeys,
   getStorageKey,
   readState as readStateFromStorage,
   persistState,
@@ -146,6 +178,7 @@ import {
     // 偏好结构版本：v2 起字段表多了「正文 / 标签 / 发布时间 / 图片 / 视频 / 关联条目」
     // 六列（仅当本次导出含日记时出现）。老用户存下的勾选里没有这些 id，
     // 继续沿用会把新增内容静默过滤掉 —— 所以 bump 版本让记忆作废一次。
+    const SCRIPT_VERSION = typeof __DBX_VERSION__ !== "undefined" ? __DBX_VERSION__ : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -225,6 +258,15 @@ import {
       // 广播 = 豆瓣「动态」时间线（/people/<user>/statuses）。
       // 它没有"想读/读过"这类状态，所以 collectText 与 wishText 同值，
       // 与 note 一致地占位，避免调用方再写一套分支。
+      backup: {
+        key: "backup",
+        host: "www.douban.com",
+        collectText: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD",
+        wishText: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD",
+        statusCollect: "\u5168\u91CF\u5907\u4EFD",
+        statusWish: "\u5168\u91CF\u5907\u4EFD",
+        iconColor: "#2c7be5"
+      },
       broadcast: {
         key: "broadcast",
         host: "www.douban.com",
@@ -279,7 +321,13 @@ import {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/statuses\/?/.test(location.pathname);
     }
     function isSupportedExportPage() {
-      return isMediaListPage() || isDoulistPage() || isNoteListPage() || isBroadcastListPage();
+      return isMediaListPage() || isDoulistPage() || isNoteListPage() || isBroadcastListPage() || isBackupRequest();
+    }
+    // 一键全量备份是**在一个人主页/列表页里跨站抓取**，不需要落在某个特定列表页上，
+    // 所以它的准入条件是"带备份标记 + 能拿到 people id"，而不是"这是支持的列表页"。
+    function isBackupRequest() {
+      const params = new URLSearchParams(location.search);
+      return params.get("media") === "backup" && Boolean(getPeopleIdFromUrl() || params.get("source_id"));
     }
     function isExportMode() {
       const params = new URLSearchParams(location.search);
@@ -310,6 +358,7 @@ import {
     }
     function getListModeFromUrl() {
       if (isDoulistPage()) return "doulist";
+      if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
       return location.pathname.includes("/wish") ? "wish" : "collect";
@@ -778,6 +827,34 @@ import {
         <br>Notion \u8BF7\u7528 <b>*.notion.csv</b>\u3002
       </div>
 
+      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:8px;padding:10px;margin-bottom:12px;">
+        <div style="font-weight:600;margin-bottom:6px;">\u4E00\u952E\u5168\u91CF\u5907\u4EFD</div>
+        <div style="color:#666;font-size:12px;margin-bottom:8px;">
+          \u4E00\u6B21\u628A\u4E66\u7C4D / \u7535\u5F71 / \u97F3\u4E50 / \u65E5\u8BB0 / \u5E7F\u64AD\u5168\u90E8\u6293\u5B8C\uff0C
+          \u6253\u6210\u4E00\u4E2A zip\uff08\u9644 MANIFEST.json \u6E05\u5355\uff09\u3002
+          \u4E2D\u9014\u53EF\u505C\uff0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002
+        </div>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u65F6\u95F4\u8303\u56F4\uFF08\u4F5C\u7528\u4E8E\u65E5\u8BB0\u4E0E\u5E7F\u64AD\uFF09</label>
+        <select id="douban-backup-time-range"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${timeRangeSelectOptions()}
+        </select>
+        <div id="douban-backup-time-extra" style="display:none;margin-bottom:8px;">
+          <select id="douban-backup-year"
+                  style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+            ${yearOptions()}
+          </select>
+          <input id="douban-backup-from" type="text" placeholder="2024-01-01"
+                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+          <input id="douban-backup-to" type="text" placeholder="2024-12-31"
+                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box;">
+        </div>
+        <button id="douban-backup-all-button"
+                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px;border-radius:6px;cursor:pointer;font-weight:600;">
+          \u5F00\u59CB\u4E00\u952E\u5168\u91CF\u5907\u4EFD
+        </button>
+      </div>
+
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
       <select id="douban-media-export-format"
               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
@@ -788,6 +865,31 @@ import {
     `;
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
+      const backupRange = qs("#douban-backup-time-range", panelBody);
+      const backupExtra = qs("#douban-backup-time-extra", panelBody);
+      const syncBackupRange = () => {
+        const need = backupRange?.value === TIME_FILTER_MODES.YEAR || backupRange?.value === TIME_FILTER_MODES.CUSTOM;
+        if (backupExtra) backupExtra.style.display = need ? "block" : "none";
+      };
+      backupRange?.addEventListener("change", syncBackupRange);
+      syncBackupRange();
+      qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
+        const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/`);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, {
+          sourceId: people,
+          media: "backup",
+          mode: BACKUP_STATE_MODE,
+          format: EXPORT_FORMATS.ALL
+        });
+        applyTimeFilterParams(url, {
+          mode: backupRange?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-backup-year", panelBody)?.value,
+          from: qs("#douban-backup-from", panelBody)?.value,
+          to: qs("#douban-backup-to", panelBody)?.value
+        });
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      });
       [
         ["book", "collect"],
         ["book", "wish"],
@@ -863,6 +965,13 @@ import {
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
       buttonsWrap.appendChild(broadcastBtn);
+      // 存档可见性挂在个人主页面板底部（必须在上面那段 innerHTML 之后，否则会被整体覆盖掉）：
+      // 这里是一键备份的入口，用户点之前最该看到"上次还剩多少没抓完、占了我多大存储"。
+      try {
+        renderArchiveSection(panelBody);
+      } catch (error) {
+        console.warn("[\u8C46\u74E3\u5907\u4EFD] archive-section-failed: " + String((error && error.message) || error));
+      }
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -1072,20 +1181,24 @@ import {
     function getListScopeNotice() {
       return lastListScope ? describeListScope(lastListScope) : "";
     }
-    function parseCurrentPageItems(selectedMedia, mode) {
+    // doc / baseUrl 可注入：一键全量备份是在**当前页面里**用 GM_xmlhttpRequest
+    // 抓其它站点（book/movie/music.douban.com）的列表页，抓回来的是字符串。
+    // 若解析器写死全局 document，就只能"跳过去再抓一次"，用户要点 6 次按钮。
+    // 保持默认值不变，现有调用点（当前页解析）行为完全一致。
+    function parseCurrentPageItems(selectedMedia, mode, doc = document, baseUrl = location.href) {
       const items = [];
       const seen = /* @__PURE__ */ new Set();
       // P1-16 修复点：旧版整篇文档扫 a[href*="/subject/"]，豆瓣侧栏「推荐」「相似条目」
       // 与页脚的链接会被一并导出（凭空多出条目 + 一堆缺日期缺评分的半成品行）。
       // 现在只在识别到的列表容器内取锚点；识别失败时 pickListScope 自己退回全页扫描，
       // 不会因为限定过度而一条都导不出来（test_list_scope B.1 守着这条兜底）。
-      const scope = pickListScope(document);
+      const scope = pickListScope(doc);
       lastListScope = scope;
       const anchors = scope.anchors;
       anchors.forEach((anchor) => {
         const href = anchor.getAttribute("href");
         if (!href || !/subject\/\d+/.test(href)) return;
-        const link = new URL(href, location.href).href;
+        const link = new URL(href, baseUrl).href;
         const subjectId = extractSubjectId(link);
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
@@ -1095,7 +1208,7 @@ import {
         );
         if (!title) return;
         let container = anchor;
-        while (container && container !== document.body) {
+        while (container && container !== doc.body) {
           if (container.matches && (container.matches(".item") || container.matches("li") || container.matches(".grid-view > div") || container.matches(".article > div") || container.matches(".doulist-item") || container.matches(".subject-item"))) {
             break;
           }
@@ -1929,7 +2042,7 @@ import {
       return chars.length > max ? `${chars.slice(0, max).join("")}\u2026` : text;
     }
     const enrichItemsSequentially = enrichItemsWithScheduler;
-    function getRawNextPageHref() {
+    function getRawNextPageHref(root = document) {
       const selectors = [
         ".paginator span.next a",
         ".paginator .next a",
@@ -1938,7 +2051,7 @@ import {
         ".next a"
       ];
       for (const selector of selectors) {
-        const anchor = qs(selector);
+        const anchor = qs(selector, root);
         if (anchor && anchor.getAttribute("href")) {
           return anchor.getAttribute("href");
         }
@@ -2126,6 +2239,30 @@ import {
             required: f.id === "bodyMarkdown",
           });
         });
+      }
+      if (selectedMedia === "backup") {
+        // 一键备份的字段对话框必须一次覆盖**全部三类列**（通用 + 日记 + 广播）。
+        // 少给一个 id 的后果和第 5 轮 E2E.56、第 6 轮 E2E.59 撞到的一样：
+        // 表头过滤是 selectedFields.has(id)，对话框里没有 ⇒ 永远勾不上 ⇒
+        // 那一列在真实产物里被静默吃掉，而单测（selectedFields=null）全绿。
+        const byKey = new Map(options.map((o) => [o.key, o]));
+        const addOrMerge = (f, suffix, required) => {
+          const hit = byKey.get(f.id);
+          if (hit) {
+            // 日记与广播共用同一个 id（bodyMarkdown / publishedAt / images...），
+            // 一个勾选控制两处表头，标签里说清楚，别摆两个长得一样的复选框
+            hit.label = `${hit.label}${suffix}`;
+            hit.required = hit.required || required;
+            return;
+          }
+          const opt = { key: f.id, label: `${f.label}${suffix}`, required };
+          options.push(opt);
+          byKey.set(f.id, opt);
+        };
+        NOTE_FIELD_SCHEMA.forEach((f) => addOrMerge(f, "\uFF08\u65E5\u8BB0\uFF09", f.id === "bodyMarkdown"));
+        BROADCAST_FIELD_SCHEMA.forEach((f) =>
+          addOrMerge(f, byKey.get(f.id) && String(byKey.get(f.id).label).includes("\uFF08") ? "/\u5E7F\u64AD\uFF09" : "\uFF08\u5E7F\u64AD\uFF09", f.id === "bodyMarkdown")
+        );
       }
       return options;
     }
@@ -2633,6 +2770,533 @@ import {
         reason: options && options.reason ? options.reason : (filter.active ? `时间范围：${filter.label}` : ""),
       });
     }
+    // ============================================================
+    // 一键全量备份（第 6 轮主功能）
+    //
+    // 交互闭环：一次确认范围 → 在当前页面里把 6 类书影音 + 日记 + 广播
+    // 全部翻完 → **只交付一个 zip**，里面带 MANIFEST.json 说明这次到底备了什么。
+    //
+    // 三条不可妥协的规则：
+    //   1. 单个任务失败不得带走整轮备份（记账 + 清单里如实交代 incomplete）；
+    //   2. 遇到登录/验证墙立刻停止后续任务，已抓部分照常交付并保留断点；
+    //   3. 详情页补抓复用同一个限速闸门与取消令牌（不新建第二套并发）。
+    // ============================================================
+    const BACKUP_STATE_MEDIA = "backup";
+    const BACKUP_STATE_MODE = "full";
+    function backupPeopleOf(payload) {
+      return String(getPeopleIdFromUrl() || (payload && payload.sourceId) || "").trim();
+    }
+    function normalizeBackupTasks(state, people) {
+      // 存档里的任务表可能是旧版本（少任务/字段缺失）→ 以当前定义为准做补齐，
+      // 但**保留已完成任务的记账**，否则升级一次脚本就得从头再抓一遍。
+      const fresh = buildBackupTasks({ people });
+      const previous = new Map(
+        ((state && state.backup && Array.isArray(state.backup.tasks)) ? state.backup.tasks : []).map((t) => [t.key, t])
+      );
+      return fresh.map((task) => {
+        const old = previous.get(task.key);
+        if (!old) return task;
+        return {
+          ...task,
+          status: old.status || task.status,
+          pages: Number(old.pages) || 0,
+          items: Number(old.items) || 0,
+          added: Number(old.added) || 0,
+          duplicates: Number(old.duplicates) || 0,
+          failedPages: Number(old.failedPages) || 0,
+          error: old.error || "",
+          stoppedBy: old.stoppedBy || "",
+          startedAt: old.startedAt || null,
+          finishedAt: old.finishedAt || null,
+          url: old.url || task.url,
+        };
+      });
+    }
+    // 续跑对话框按**任务**说话（哪一类备完、哪一类断在第几页），
+    // 而不是复用列表页那个"已完成/未抓取条目"文案 —— 备份的续跑单位是类别，不是详情页。
+    function promptBackupResume(tasks, state) {
+      return new Promise((resolve) => {
+        const rows = (tasks || []).map((t) => {
+          const mark = t.status === "done" ? "\u5DF2\u5B8C\u6210" : t.status === "skipped" ? "\u672C\u6B21\u4E0D\u5907" : t.status === "failed" ? `\u5931\u8D25\uff08${t.error || "\u672A\u77E5"}\uff09` : t.pages ? `\u4E2D\u65AD\u4E8E\u7B2C ${t.pages} \u9875` : "\u672A\u5F00\u59CB";
+          return `\u00b7 ${t.label}\uff1a${mark}\uff0C${t.items} \u6761`;
+        });
+        openDialog(document, {
+          title: "\u68C0\u6D4B\u5230\u4E0A\u4E00\u6B21\u5907\u4EFD\u7684\u8FDB\u5C55",
+          description: `\u5DF2\u6709 ${state.items.length} \u6761\u6761\u76EE\u3002\n${rows.join("\n")}`,
+          // 遮罩点击/ESC 一律算取消：误点"重新开始"等于把几小时的抓取清零
+          backdrop: "none",
+          contentNodes: [],
+          actions: [
+            { value: "cancel", label: "\u5148\u4E0D\u5904\u7406", kind: "secondary" },
+            { value: "restart", label: "\u6E05\u96F6\u91CD\u65B0\u5907\u4EFD", kind: "secondary" },
+            { value: "repack", label: "\u76F4\u63A5\u6253\u5305\u4E0A\u6B21\u7684\u7ED3\u679C", kind: "secondary" },
+            { value: "resume", label: "\u7EE7\u7EED\u6293\u53D6\u672A\u5B8C\u6210\u90E8\u5206", kind: "primary" },
+          ],
+          onClose: (reason, action) => {
+            const value = action && action.value;
+            resolve(value === "restart" || value === "repack" || value === "resume" ? value : null);
+          },
+        });
+      });
+    }
+    function promptBackupScope(people) {
+      return new Promise((resolve) => {
+        const defs = backupTaskDefinitions();
+        const group = createCheckboxList(document, {
+          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
+          checked: Object.keys(defaultBackupInclude()),
+        });
+        const enrich = document.createElement("label");
+        enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
+        enrich.innerHTML = '<input type="checkbox" checked style="margin-top:3px;">';
+        const enrichText = document.createElement("span");
+        enrichText.textContent = "补全书影音详情页（作者/出版社/ISBN/IMDb/简介等）。每个条目多一次请求，几百条要等十几到几十分钟；不勾则只备份列表页能看到的信息。";
+        enrich.appendChild(enrichText);
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
+        note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。`;
+        openDialog(document, {
+          title: "一键全量备份：选择范围",
+          description: "勾选要备份的类别。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
+          contentNodes: [note, group.container, enrich],
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: "开始备份", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const picked = new Set(group.selectedValues());
+            resolve({
+              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              enrichDetails: Boolean(enrich.querySelector("input")?.checked),
+            });
+          },
+        });
+      });
+    }
+    /** 把一页抓回来的 HTML 交给对应媒介的解析器（三种 kind 共用一条出口） */
+    function parseBackupPageItems(task, doc, url, filter) {
+      if (task.kind === "note") {
+        const result = parseNoteItems(doc, "note");
+        return { items: result.items, status: result.status, reason: result.reason };
+      }
+      if (task.kind === "broadcast") {
+        const result = parseBroadcastItems(doc, { now: new Date(), baseUrl: url });
+        let items = result.items;
+        let skipped = 0;
+        if (result.status === PARSE_STATUS.OK && filter && filter.active) {
+          const filtered = filterItemsByTime(items, filter);
+          skipped = filtered.dropped.length;
+          items = filtered.kept;
+        }
+        return { items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
+      }
+      const items = parseCurrentPageItems(task.media, task.mode, doc, url);
+      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+    }
+    function readStartFromUrl(url) {
+      try {
+        return Number(new URL(url).searchParams.get("start") || "0");
+      } catch (_) {
+        return 0;
+      }
+    }
+    // ---------- 本地断点存档的可见性（闭环的最后一环） ----------
+    // 脚本承诺"中途关掉浏览器也能继续"，那就必须让用户看得见这些断点：
+    // 存在哪几类、各多少条、占多大、哪份是七天前留下的。否则等于把用户的浏览器存储
+    // 变成看不见的负债——一键备份一次就能塞进去几十 MB，而用户唯一的查看方式是开控制台。
+    function collectArchiveEntries() {
+      const storage = prefStorage();
+      if (!storage) return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      let keys = [];
+      try {
+        keys = listStateKeys(storage);
+      } catch (error) {
+        return { rows: [], corrupt: [], totals: { count: 0, items: 0, bytes: 0 }, storageUnavailable: true };
+      }
+      const entries = keys.map((key) => {
+        let raw = null;
+        let bytes = 0;
+        try {
+          raw = storage.getItem(key);
+          // localStorage 的配额按 UTF-16 码元计，不是按字符数
+          bytes = raw ? raw.length * 2 : 0;
+        } catch (_) {
+          raw = null;
+        }
+        return { key, raw, bytes };
+      });
+      return describeArchives(entries, { now: new Date() });
+    }
+    function renderArchiveSection(panelBody) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "border-top:1px solid #eee;margin-top:12px;padding-top:10px;";
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;margin-bottom:6px;";
+      title.textContent = "\u672C\u5730\u65AD\u70B9\u5B58\u6863";
+      wrap.appendChild(title);
+      const body = document.createElement("div");
+      body.style.cssText = "font-size:12px;color:#666;";
+      wrap.appendChild(body);
+      const makeButton = (label, color) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.style.cssText = `border:1px solid #ddd;background:#fff;color:${color};border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;`;
+        return b;
+      };
+      const refresh = () => {
+        const info = collectArchiveEntries();
+        body.textContent = "";
+        if (info.storageUnavailable) {
+          const line = document.createElement("div");
+          line.textContent = "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u65E0\u6CD5\u65AD\u70B9\u7EED\u6293\u3002";
+          body.appendChild(line);
+          return;
+        }
+        if (!info.rows.length && !info.corrupt.length) {
+          const line = document.createElement("div");
+          line.textContent = "\u76EE\u524D\u6CA1\u6709\u672A\u5B8C\u6210\u7684\u5B58\u6863\uFF1B\u5907\u4EFD\u5168\u90E8\u5B8C\u6210\u540E\u4F1A\u81EA\u52A8\u6E05\u7A7A\u3002";
+          body.appendChild(line);
+          return;
+        }
+        const sum = document.createElement("div");
+        sum.style.cssText = "margin-bottom:6px;";
+        sum.textContent = `\u5171 ${info.totals.count} \u4EFD\u5B58\u6863 \u00b7 ${info.totals.items} \u6761\u76EE \u00b7 \u7ea6 ${(info.totals.bytes / 1024 / 1024).toFixed(2)} MB`;
+        body.appendChild(sum);
+        for (const row of info.rows) {
+          const line = document.createElement("div");
+          line.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:4px;";
+          const text = document.createElement("span");
+          text.style.cssText = "flex:1;";
+          text.textContent = archiveRowSummary(row);
+          const del = makeButton("\u6E05\u7406", "#666");
+          del.addEventListener("click", () => {
+            const key = `${STORAGE_PREFIX}:${row.sourceId}:${row.media}:${row.mode}`;
+            openDialog(document, {
+              title: "\u6E05\u7406\u8FD9\u4EFD\u5B58\u6863\uFF1F",
+              description: `${archiveRowSummary(row)}\n\u6E05\u6389\u4E4B\u540E\u8FD9\u4E00\u7C7B\u7684\u6293\u53D6\u8FDB\u5EA6\u5C31\u6CA1\u4E86\uFF0C\u53EA\u80FD\u4ECE\u5934\u518D\u6293\u3002\u5DF2\u4E0B\u8F7D\u7684\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\u3002`,
+              contentNodes: [],
+              backdrop: "none",
+              actions: [
+                { value: "cancel", label: "\u4FDD\u7559", kind: "secondary" },
+                { value: "ok", label: "\u6E05\u7406", kind: "primary" }
+              ],
+              onClose: (reason, action) => {
+                if (!action || action.value !== "ok") return;
+                removeState(localStorage, key, {
+                  logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] ${kind}: ${detail}`)
+                });
+                refresh();
+              }
+            });
+          });
+          line.appendChild(text);
+          line.appendChild(del);
+          body.appendChild(line);
+        }
+        if (info.corrupt.length) {
+          const bad = document.createElement("div");
+          bad.style.cssText = "color:#c0392b;margin-top:6px;";
+          bad.textContent = `\u53E6\u6709 ${info.corrupt.length} \u4EFD\u5B58\u6863\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u662F\u5199\u5165\u65f6\u88AB\u6D4F\u89C8\u5668\u622A\u65AD\uFF09\u3002`;
+          const cleanBad = makeButton("\u6E05\u6389\u8BFB\u4E0D\u51FA\u6765\u7684", "#c0392b");
+          cleanBad.addEventListener("click", () => {
+            for (const key of info.corrupt) removeState(localStorage, key);
+            refresh();
+          });
+          bad.appendChild(cleanBad);
+          body.appendChild(bad);
+        }
+      };
+      refresh();
+      panelBody.appendChild(wrap);
+    }
+    async function runBackupFlow(payload) {
+      const people = backupPeopleOf(payload);
+      if (!people) {
+        alert("无法确定要备份哪个用户。请打开自己的豆瓣个人主页（https://www.douban.com/people/你的ID/）再点「一键全量备份」。");
+        return;
+      }
+      const sourceId = `backup-${people}`;
+      let state = loadState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      if (!state) state = createNewState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      let tasks = normalizeBackupTasks(state, people);
+      let repackOnly = false;
+      if (state.items.length) {
+        const choice = await promptBackupResume(tasks, state);
+        if (!choice) {
+          setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uff0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
+          return;
+        }
+        if (choice === "restart") {
+          state = createNewState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+          tasks = buildBackupTasks({ people });
+        } else if (choice === "repack") {
+          repackOnly = true;
+        }
+      }
+      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : await promptBackupScope(people);
+      if (!scope) {
+        setOverlayStatus("已取消。既有存档保持不变，下次仍可继续。");
+        return;
+      }
+      // 没勾的类别标成 skipped：清单里要看得见"这次故意没备"，
+      // 而不是悄悄少一个任务（半年后没人记得自己当时勾了什么）。
+      for (const task of tasks) {
+        if (!scope.include[task.key]) task.status = "skipped";
+      }
+      tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
+      const spec = readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
+      const filter = createDateFilter(spec, { now: new Date() });
+      if (!filter.ok) {
+        setOverlayStatus(`时间范围无效：${filter.error}`);
+        alert(`时间范围无效：${filter.error}\n请回到页面重新选择范围（广播与日记会按这个范围筛）。`);
+        return;
+      }
+      if (!state.backup || typeof state.backup !== "object") state.backup = {};
+      state.backup.scope = scope;
+      state.backup.filter = spec;
+      state.backup.filterLabel = filter.label;
+      state.backup.tasks = tasks;
+      state.backup.startedAt = state.backup.startedAt || new Date().toISOString();
+      const startedAtMs = Date.now();
+
+      runToken = createCancellationToken();
+      currentRateGate = createRateGate({ minStartIntervalMs: RATE_LIMIT_MS, jitterRatio: DETAIL_JITTER_RATIO });
+      renderCancelButton();
+
+      let abortAll = "";
+      for (const task of repackOnly ? [] : tasks) {
+        if (task.status === "skipped" || task.status === "done") continue;
+        if (runToken.cancelled) { abortAll = "用户停止"; break; }
+        task.status = "running";
+        task.startedAt = task.startedAt || new Date().toISOString();
+        let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
+        const visited = new Set();
+        // 续跑时把已记账的 URL 也纳入防重复集合
+        visited.add(url);
+        while (true) {
+          if (runToken.cancelled) { abortAll = "用户停止"; break; }
+          setOverlayStatus(`${backupProgress(tasks, { skippedByFilter: 0 })}\n${task.label}：正在抓 ${url.replace(/^https:\/\//, "")}`);
+          let text = "";
+          let pageError = "";
+          try {
+            text = await fetchWithRetry(url);
+          } catch (error) {
+            pageError = String(error?.message || error || "抓取失败");
+          }
+          if (pageError) {
+            recordBackupPage(task, { url, items: [], error: pageError });
+            settleBackupTask(task);
+            break;
+          }
+          const doc = new DOMParser().parseFromString(text, "text/html");
+          if (isBlockedResponse(doc)) {
+            // 登录/验证墙：这不是"这一页没数据"，而是整轮都不能再往下走
+            task.error = "遇到登录/验证/限流页面";
+            settleBackupTask(task);
+            abortAll = "遇到登录/安全验证，已停止后续任务";
+            break;
+          }
+          let parsed;
+          try {
+            parsed = parseBackupPageItems(task, doc, url, filter);
+          } catch (error) {
+            // 单页解析崩掉不能带走整个任务：记账后停在这里，已抓到的部分保留
+            recordBackupPage(task, { url, items: [], error: `解析失败：${String(error?.message || error)}` });
+            settleBackupPageSafe(task);
+            break;
+          }
+          if (parsed.status === PARSE_STATUS.BLOCKED) {
+            task.error = parsed.reason || "页面要求登录/安全验证";
+            settleBackupTask(task);
+            abortAll = "遇到登录/安全验证，已停止后续任务";
+            break;
+          }
+          // mergeItemsIntoState 内部已做 withMediaTypeAliases + 去重键（itemStateKey），
+          // 这里再 map 一次等于把同一件事做两遍；replaced 也算重复，不能算新增。
+          const merged = mergeItemsIntoState(state, parsed.items);
+          recordBackupPage(task, {
+            url,
+            items: parsed.items,
+            added: merged.added,
+            duplicates: merged.skipped + merged.replaced,
+          });
+          state.backup.skippedByFilter = (state.backup.skippedByFilter || 0) + (parsed.skippedByFilter || 0);
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          const decision = nextBackupPage({
+            task,
+            nextHref: getRawNextPageHref(doc),
+            visitedUrls: [...visited],
+            pageItems: parsed.items,
+            totalItems: task.items,
+          });
+          if (decision.stop) {
+            task.stoppedBy = decision.reason;
+            settleBackupTask(task);
+            break;
+          }
+          url = decision.next;
+          visited.add(url);
+          task.url = url;
+        }
+        settleBackupTask(task);
+        saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        // 风控/取消之后**不许再去抓后面的类别**：继续抓只会加深封禁，
+        // 而且每一类都会再撞一次墙，把"部分备份"拖成"整轮卡死"
+        if (abortAll) break;
+      }
+
+      // 详情页补抓（可选）：复用同一个闸门与令牌，不新建并发系统
+      if (scope.enrichDetails && !abortAll && !repackOnly) {
+        const pendingSubjects = state.items.filter(
+          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+        );
+        if (pendingSubjects.length) {
+          setOverlayStatus(`列表抓取完成，开始补全 ${pendingSubjects.length} 个条目的详情页（每条 ≥2 秒）...`);
+          const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
+            mergeItemsIntoState(state, batch);
+            saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          });
+          if (blocked) abortAll = abortAll || `遇到风控：${blocked}`;
+          if (cancelled) abortAll = abortAll || "用户停止";
+        }
+      }
+
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+    }
+    function settleBackupPageSafe(task) {
+      try {
+        settleBackupTask(task);
+      } catch (_) {
+        task.status = "partial";
+      }
+    }
+    function backupGroupOf(item) {
+      const media = resolveItemMediaType(item);
+      return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
+    }
+    const BACKUP_DIR_NAMES = {
+      book: "books",
+      movie: "movies",
+      music: "music",
+      note: "notes",
+      broadcast: "broadcasts",
+      misc: "misc"
+    };
+    function byteLengthOfBackupData(data) {
+      if (data instanceof Uint8Array) return data.length;
+      if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
+      return utf8Bytes(String(data ?? "")).length;
+    }
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+      const items = state.items || [];
+      if (!items.length) {
+        setOverlayStatus(`没有抓到任何条目${abortAll ? `（${abortAll}）` : ""}。可以稍后重试；若页面提示需要登录，请先在浏览器里登录豆瓣，再点一次「一键全量备份」从断点继续。`);
+        return;
+      }
+      const selectedFields = await promptFieldSelection("backup");
+      if (!selectedFields) {
+        setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
+        return;
+      }
+      const selectedFormats = await promptFormatSelection(EXPORT_FORMATS.ALL, { scopeNotice: "\u5168\u91CF\u5907\u4EFD\uff1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uff0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002" });
+      if (!selectedFormats) {
+        setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
+        return;
+      }
+      setOverlayStatus("正在打包备份文件...");
+      const warnings = [];
+      if (abortAll) warnings.push(String(abortAll));
+      try {
+        // 分类别出文件，而不是把书/影/音/日记/广播塞进同一张表：
+        // 合表会让 Notion 多出一整排永远为空的列（一本书不会有"广播正文"），
+        // 分开出表每个 CSV 的列都是那一类真正有的字段。
+        const baseName = `douban-backup-${new Date().toISOString().slice(0, 10)}`;
+        const entries = [];
+        const taken = new Set();
+        const grouped = new Map();
+        for (const item of items) {
+          const group = backupGroupOf(item) || "misc";
+          if (!grouped.has(group)) grouped.set(group, []);
+          grouped.get(group).push(item);
+        }
+        const manifestTotals = {};
+        for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
+          const groupItems = grouped.get(group) || [];
+          if (!groupItems.length) continue;
+          let groupPure;
+          try {
+            groupPure = createDownloadsPure(groupItems, group === "misc" ? "mixed" : group, "full", selectedFields, selectedFormats);
+          } catch (error) {
+            // 单个类别构造失败不能带走整包（例如该类别对某格式不适用）
+            warnings.push(`${dirName} 导出失败：${String(error?.message || error)}`);
+            continue;
+          }
+          for (const entry of backupEntriesFromDownloads(groupPure, { base: `${baseName}/${dirName}` })) {
+            if (taken.has(entry.name)) {
+              // 同名只会来自不同类别的 Obsidian 笔记标题，撞了就加序号：
+              // createZip 对重名是**抛错**，宁可文件名难看也不能整包失败
+              let i = 2;
+              while (entry.name.includes("/") && taken.has(entry.name.replace(/(\.[^.]+)$/, `-${i}$1`))) i += 1;
+              entry.name = entry.name.replace(/(\.[^.]+)$/, `-${i}$1`);
+            }
+            taken.add(entry.name);
+            entries.push(entry);
+          }
+          manifestTotals[dirName] = groupItems.length;
+        }
+        if (!entries.length) {
+          throw new Error("所选格式没有生成任何文件");
+        }
+        const manifest = buildBackupManifest({
+          tasks,
+          items,
+          version: SCRIPT_VERSION,
+          startedAt: state.backup && state.backup.startedAt,
+          durationMs: Date.now() - startedAtMs,
+          source: people,
+          filterLabel: filter && filter.active ? filter.label : "全部时间",
+          storageLevel: state.persistLevel || "full",
+          errors: warnings,
+          countsByDir: manifestTotals
+        });
+        const readme = buildBackupReadme(manifest);
+        const listed = [
+          ...entries.map((e) => ({ name: e.name, bytes: byteLengthOfBackupData(e.data), kind: e.kind || "file" })),
+          { name: "README.txt", bytes: byteLengthOfBackupData(readme), kind: "readme" },
+        ];
+        const finalized = stabilizeManifestFiles(manifest, listed, byteLengthOfBackupData);
+        if (!finalized.stable) {
+          warnings.push("清单内 MANIFEST.json 自身体积未能收敛，该数值仅供参考");
+        }
+        const packed = assembleBackupEntries({ entries, manifest, manifestText: finalized.text, readmeText: readme });
+        const zipBytes = createZip(packed.files.map((f) => ({ name: f.name, data: f.data })));
+        const fileName = `${baseName}.zip`;
+        const url = createBlobUrl(zipBytes, "application/zip");
+        triggerDownload(url, fileName);
+        const delivered = [{ format: "bundle", fileName, url, note: `${packed.files.length} 个文件 / ${(zipBytes.length / 1024).toFixed(0)} KB` }];
+        renderRedownloadLinks(delivered);
+        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
+        const incomplete = manifest.incomplete || Boolean(abortAll) || warnings.length > 0;
+        setOverlayStatus(
+          `一键备份完成${incomplete ? "（部分完成）" : ""}。\n` +
+          `条目：${items.length}（${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("、")}）\n` +
+          `压缩包：${fileName}\n内含 ${packed.files.length} 个文件，另有 MANIFEST.json / README.txt\n` +
+          (warnings.length ? `注意事项：\n${warnings.map((w) => `· ${w}`).join("\n")}\n` : "") +
+          (incomplete ? "若有类别没跑完，再点一次「一键全量备份」会从断点继续。\n" : "") +
+          (storageNotice ? `${storageNotice}\n` : "")
+        );
+        if (!incomplete) clearState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE);
+      } catch (error) {
+        setOverlayStatus(`打包失败：${String(error?.message || error)}`);
+        alert(`打包失败：${String(error?.message || error)}\n已抓取的数据仍在存档里：可以改成只导出单个类别（书/电影/音乐/日记/广播），或减少勾选的格式后重试。`);
+      }
+    }
     async function runExportFlow() {
       const currentStart = getCurrentStart();
       const payload = getExportPayloadFromUrl();
@@ -2643,6 +3307,11 @@ import {
       // 广播走自己的流程（无详情页补抓），其余保持原路径不动
       if (selectedMedia === "broadcast" && sourceId) {
         return runBroadcastExportFlow(payload);
+      }
+      // 一键全量备份同样自成流程：它跨 3 个站点抓 8 类内容，
+      // 与"当前这一页"的翻页模型无关（页内 fetch，不 reload）
+      if (selectedMedia === "backup" && sourceId) {
+        return runBackupFlow(payload);
       }
       if (!sourceId || !selectedMedia || !mode) {
         alert(

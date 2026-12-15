@@ -1,0 +1,242 @@
+# 发布流程（脚本托管平台 / GitHub）
+
+> 本文档区分两类内容：**已在沙箱里实测过的**（附命令与结果）与**必须在真机 / 真实账号上做的**
+> （沙箱访问不到脚本托管平台）。凡是没跑过的步骤一律标 `[待人工执行]`，不写成"已完成"。
+
+---
+
+## 0. 当前状态（本轮实测）
+
+| 通道 | 状态 | 依据 |
+| --- | --- | --- |
+| GitHub 草稿发布 | **已创建**（draft，标签尚未生成） | `gh api repos/BrainEno/douban-books-movies-music-exporter/releases` → `{"draft":true,"tag_name":"v2.2.0","name":"v2.2.0 一键全量备份"}` |
+| GitHub Release 附件上传 | **不可用** | `gh release create ... asset` → `Post https://uploads.github.com/... EOF`（沙箱出口只放行 github.com / api.github.com / codeload / npm / pypi） |
+| GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
+| OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
+
+所以本环境能交付的是：**发布物本身（版本号、变更说明、清单化的安装说明、可直接粘贴的平台文案）**，
+以及一条不需要附件的 GitHub 安装路径（raw 链接）。真正点「提交」按钮需要你在浏览器里做一次。
+
+---
+
+## 1. 发布前必须过的门（本地跑，别跳）
+
+```bash
+npm ci
+npm run build          # 内含两道校验：@version == package.json version；产物无 ESM 残留
+npm test               # 19 个单元套件 + 端到端（本版本：581 + 65 条断言，exit 0）
+npm run lint           # node --check + lint-src + check-test-await + check-bundle-esm + check-bundle-modules
+node tools/mutation-check.mjs        # 变异检验：24 条必须全部被抓住（0 逃逸，约 20 分钟）
+git status --short     # 必须为空：script.js 是可复现构建产物
+```
+
+任何一条不绿就别上架。**`node tools/mutation-check.mjs` 是"测试是否真的在守行为"的证据**，
+不是可选装饰：上一轮正是靠它发现了"套件先打印全绿、再以 unhandled rejection 退出"的门控假象。
+
+版本号规则：唯一真源是 `package.json`；`script.js` 头部的 `@version` 由 `build.mjs` 校验一致。
+**脚本管理器只认 `@version` 来决定要不要更新**——忘了 bump 就等于发布了但没人拿到新版。
+
+---
+
+## 2. GreasyFork（中文用户的主要入口）
+
+`[待人工执行]` GreasyFork 没有公开 API，只能网页提交，且需要账号 + 邮箱验证。
+
+1. 登录 <https://greasyfork.org/> → 右上「脚本」→「导入脚本」/「发布脚本」。
+2. **代码**：选「粘贴代码」，把仓库里 `script.js` 的**全文**粘进去
+   （或「导入自 URL」填 raw 链接，见下；导入方式后续每次发版要重新导入，粘贴方式则直接编辑）。
+   ```
+   https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.js
+   ```
+   > 注意：GreasyFork 会校验头部。本脚本已声明 `@version / @description / @author / @license /
+   > @match / @grant / @connect / @icon / @tag`，可直接通过。
+3. 元数据填写：
+   - **名称**：豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
+   - **说明（摘要）**：一键把书籍、电影、音乐、日记、广播备份成单个 zip，内含 MANIFEST 清单
+   - **描述**：用下面第 2.1 节的文案（支持 Markdown）
+   - **支持 URL**：`https://github.com/BrainEno/douban-books-movies-music-exporter/issues`
+   - **类别 / 标签**：实用工具；标签建议 `douban` `备份` `导出` `notion` `obsidian`
+   - **变更日志**：`CHANGELOG.md` 对应版本段落
+4. 勾选「这是一个豆瓣相关脚本」之类的隐私说明（GreasyFork 会问是否收集数据）：
+   **本脚本不上传任何数据**——全部请求由浏览器以你的登录态发向 douban.com，产物直接落在本地下载目录。
+5. 提交后回到脚本页 →「编辑脚本」确认版本号显示为 `2.2.0`。
+
+### 2.1 可直接粘贴的脚本描述（中文）
+
+```markdown
+**一句话**：把豆瓣账户里的书籍、电影、音乐、日记、广播一次性备份成**一个 zip**。
+
+豆瓣不提供任何形式的个人账户数据导出。这个脚本在浏览器里替你完成这件事：
+自动翻页、抓详情页补全、断点续抓，最后打包交付，全程不上传任何数据。
+
+## 为什么是"备份"而不是"多导几个 CSV"
+
+点 8 个按钮拿 8 个文件不叫备份。一键全量备份之后你只得到一个 `douban-backup-YYYY-MM-DD.zip`：
+
+- 内部按类别分目录（`books/ movies/ music/ notes/ broadcasts/`），**每类各出一套格式**，
+  不会把书和广播混进同一张表、让你在一堆空列里找数据；
+- 内含 `MANIFEST.json` 备份清单，回答"这次到底备了什么"：每类抓了多少条、几页、
+  有没有类别没跑完、有没有条目内容读不到；
+- `incomplete: true` 就明确告诉你这份**不是完整备份**，并提示再点一次从断点继续。
+
+## 输出格式
+
+表格 CSV（UTF-8 BOM，Excel 直开不乱码）· Notion 专用 CSV · Excel XLSX（真实 ZIP 二进制）
+· Word DOCX（日记按月、广播按时间线分节）· Obsidian Markdown（YAML frontmatter，逐篇成文件并自动打包）
+· 原始 JSON（唯一保留全部嵌套结构的格式，长期归档请留它）
+
+## 行为边界（这个工具怎么对待你的数据）
+
+- **只读**：脚本只发 GET 请求，不点赞、不标记、不删除、不改任何豆瓣内容；
+- **本地**：数据从浏览器以你的登录态取回，直接写进本地下载目录，不经过任何第三方服务器；
+- **自重**：请求之间限速、尊重 `Retry-After`，一出现验证码 / 登录跳转就立刻停止翻页并保留进度；
+- **不骗人**：看不懂的页面结构、抓不到的条目、没跑完的类别，都会写在清单和状态栏里，
+  而不是产出一个看起来很正常、其实少了一半东西的文件；
+- **不欠账**：断点存档存在你浏览器的 `localStorage` 里，面板底部会列出有几份、各多少条、
+  占多大、哪些超过 7 天，可逐份清理（备份全部成功后脚本自己会清掉）。
+
+## 用法
+
+1. 安装 Tampermonkey 或 Violentmonkey；
+2. 安装本脚本；
+3. 打开 `https://www.douban.com/people/<你的ID>/`（已登录状态）；
+4. 右下角浮窗 → 「开始一键全量备份」→ 勾类别 → 等它跑完 → 下载 zip。
+
+中途可以停；关掉了再点，会问你要不要「继续抓取未完成部分」或「直接打包上次的结果」。
+面板底部的「本地断点存档」能看到脚本在你浏览器里留了些什么，并可一键清理。
+
+## 已知边界
+
+- 豆瓣页面改版会让选择器失配；脚本会报"未识别到列表结构"并保留存档，不会冒充成功。
+- 单类别默认上限 120 页 / 3600 条，触顶会在清单里标为 `partial`。
+- 广播列表页的时间是相对文字，个别条目可能取不到绝对时间；这类条目会被明确计数，而不是静默丢弃。
+
+源码与测试：https://github.com/BrainEno/douban-books-movies-music-exporter
+（`npm test` 646 条断言、24 条变异检验全部通过；构建可复现）
+```
+
+### 2.2 English description (for the same listing / OpenUserJS)
+
+```markdown
+**One-click backup of your whole Douban profile into a single zip.**
+
+Douban offers no way to export your own account data. This userscript does it in your browser:
+it paginates, enriches items from detail pages, resumes from checkpoints, and ships **one** archive.
+
+- Books (read / want to read), movies, music, notes and broadcasts in a single run.
+- Inside the zip each category gets its own folder and its own set of formats — no 60-column
+  table where every row is empty except one media type.
+- A `MANIFEST.json` records exactly what was backed up: per-category status, pages fetched,
+  item counts, failed pages, and items whose content could not be read. When something is
+  missing, `incomplete` is `true` — the archive admits it is partial instead of pretending.
+
+Formats: CSV (UTF-8 BOM), Notion CSV, real binary XLSX, DOCX (notes by month, broadcasts by
+timeline), Obsidian Markdown with YAML frontmatter, and raw JSON.
+
+Privacy: read-only GET requests, issued by your own browser with your own session. Nothing is
+uploaded to any third party. The script throttles requests, honours `Retry-After`, and stops
+immediately when Douban shows a captcha or login wall.
+
+Checkpoints stay in your browser's `localStorage` and are never invisible: the panel lists every
+saved checkpoint (category, item count, size, age) so you can inspect or delete them one by one,
+including entries that failed to parse. A completed backup clears its own checkpoint.
+
+Usage: install Tampermonkey/Violentmonkey → install this script → open
+`https://www.douban.com/people/<your-id>/` → floating panel → "Start full backup".
+You can stop mid-run; clicking again resumes where it left off (or repacks the previous run).
+
+Source & tests: https://github.com/BrainEno/douban-books-movies-music-exporter
+```
+
+---
+
+## 3. Tampermonkey / Violentmonkey 的目录
+
+- **Tampermonkey**：不托管脚本，官方做法是把脚本发布到 GreasyFork 再把安装链接挂到
+  [Tampermonkey 的脚本索引提交表单](https://www.tampermonkey.net/scripts_ph.php)。`[待人工执行]`
+- **Violentmonkey**：没有中心目录；给用户一个 `.user.js` 直链即可（见第 4 节的 raw 链接）。
+- **OpenUserJS**：可选的第二个托管目录，`[待人工执行]`，字段与 GreasyFork 类似（注意它按
+  `@namespace` + `@name` 认定脚本身份，改 `@name` 会被当成新脚本）。
+
+**给用户的安装文案（可直接贴在 README / 平台描述里）**：
+
+```
+Tampermonkey / Violentmonkey 用户：
+打开 https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.js
+管理器识别到 ==UserScript== 头部后会弹出安装页；若没有弹出，把文件另存为
+douban-exporter.user.js 再拖进管理器新建的脚本里保存。
+```
+
+> 为什么不用 GitHub Release 附件：本环境（以及 CI runner 的受限出口）向
+> `uploads.github.com` 上传资产会失败，而且附件下载会带 `Content-Disposition: attachment`，
+> 部分管理器因此不弹安装页。raw 链接是最稳的路径。
+
+---
+
+## 4. GitHub Release 流程
+
+> 事实来源：下列每一行都在本轮（2026-12-13）实际执行过。第 5 轮的 PR #8 已合并为 `371a104`，
+> 第 6 轮走 **PR #9**。<https://github.com/BrainEno/douban-books-movies-music-exporter/pull/9>
+
+已完成的（本轮实测）：
+
+```bash
+gh release create v2.2.0 --draft \
+  --target arena/06123267-douban-books-movies-music-expo \
+  --title "v2.2.0 一键全量备份" \
+  --notes-file <CHANGELOG 段落>
+# → 已生成草稿：draft=true, tag_name=v2.2.0（**草稿不会创建标签**，已用
+#    `gh api .../tags` 确认为空，所以公开发布前不会污染标签列表）
+```
+
+`[待人工执行]` PR #9（第 6 轮）合并后：
+
+1. 打开 <https://github.com/BrainEno/douban-books-movies-music-exporter/releases> → 编辑草稿 → **Publish release**。
+   - 发布时 GitHub 会在 `target_commitish` 上创建 `v2.2.0` 标签。
+   - 若 PR 是以 **squash** 方式合并的，请把 `target_commitish` 改成 `main` 再发布
+     （否则标签会指到一个只存在于 PR ref 上的提交）。本仓库历史用的是 merge commit
+     （见 `371a104 Merge pull request #8`），标签落在合并后的可达历史里。
+2. 命令行等价操作：
+   ```bash
+   gh release edit v2.2.0 --draft=false --target main
+   ```
+
+发新版（v2.3 起）的固定顺序：
+
+```bash
+# 1) 改 package.json 的 version（唯一真源）
+# 2) 改 src/userscript-entry.js 头部 @version 为同一个号，并按需更新 @description
+# 3) 更新 CHANGELOG.md（GreasyFork 的变更日志直接粘这段）
+npm ci && npm run build && npm test && npm run lint && node tools/mutation-check.mjs
+git add -A && git commit -m "release: v2.3.0"
+git push origin <branch>        # 走 PR 合并，不直接推 main
+gh release create v2.3.0 --draft --target <branch> --title ... --notes-file ...
+# 合并后：gh release edit v2.3.0 --draft=false --target main
+# 然后到 GreasyFork「编辑脚本」粘贴新的 script.js 保存（平台侧版本 = @version）
+```
+
+---
+
+## 5. 上架前必须在真机过一遍的清单
+
+自动化看不到的一层（沙箱既进不了 douban.com，也没有真实脚本管理器）：
+
+- [ ] Chrome + Tampermonkey 与 Firefox + Violentmonkey 各装一次，确认安装页能弹出、`@connect` 生效
+- [ ] 在**已登录**的自己的主页上点「一键全量备份」，看 8 个类别是否都被识别（书影音列表结构、
+      日记列表、广播时间线）；若某类报「未识别到列表结构」，把那一页的 DOM 结构反馈给维护者
+- [ ] 中途点「停止本轮抓取」，再点一次确认「继续抓取未完成部分」真的接着抓而不是从头来
+- [ ] 解压 zip，核对 `MANIFEST.json` 的条数与实际文件里的行数一致
+- [ ] CSV 用 Excel / Numbers 打开一次（中文、日文、以 `=` 开头的书名）
+- [ ] `.notion.csv` 真的导入 Notion 一次，看列名与类型是否可用
+- [ ] DOCX 用 Word / Pages 打开一次（自动化用 mammoth 回读验证过结构，不等于 Word 渲染无瑕疵）
+- [ ] Obsidian 导入 Markdown 目录，确认 YAML frontmatter 与双链表现
+- [ ] 跑一次真实规模（比如全部书籍）观察耗时与风控：如果被限流，脚本应当退避而不是硬闯
+
+---
+
+## 6. 隐私与合规声明（发布时必须如实写）
+
+- 脚本仅以用户自己的登录态向 douban.com 发起 **GET** 请求；不提交表单、不点赞、不修改数据。
+- 所有解析、打包、下载都在本地浏览器完成；仓库与作者服务器不参与，脚本不含任何统计/埋点代码。
+- 限速与退避由 `src/fetch-scheduler.mjs` 统一实施；出现验证码 / 登录跳转即停止本轮。
+- 备份内容属于用户本人；请把 zip 当作与密码同等敏感的文件保管（里面有你的阅读/观影记录与日记正文）。

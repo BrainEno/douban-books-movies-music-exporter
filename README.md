@@ -1,15 +1,30 @@
 # 豆瓣账户备份工具（多格式版：CSV / Notion / Obsidian Markdown / Excel XLSX / JSON）
 
-一个用于 **批量导出豆瓣个人账户数据** 的 Userscript。
-脚本会自动翻页、抓取详情页补全信息，并导出为多种格式，适合整理个人豆瓣目录、迁移到 Notion/Obsidian、做长期归档和备份。
+一个用于 **备份豆瓣个人账户数据** 的 Userscript。它会自己翻页、抓详情页补全信息，并把结果导出成多种格式，
+适合整理个人目录、迁移到 Notion / Obsidian，或者在账号还能打开的时候留一份能自证的归档。
+
+**想一次性备份全部资料，就用面板顶部的「一键全量备份」**：勾选范围 → 一次跑完书籍 / 电影 / 音乐 / 日记 / 广播 →
+只交付**一个 zip**，里面附带 `MANIFEST.json` 记录这次到底备了什么、有没有没抓完的部分。
+需要单独处理某一类时，再用下面按类别的导出按钮。
 
 脚本支持多语言条目（含日语等），并在导出前提供**字段预选**和**格式预选**，可勾选只导出需要的列和文件格式。
+全程在本地浏览器里运行：不上传数据、不需要账号密码、不接任何第三方服务。
 
 ---
 
 ## 功能特性
 
-- 支持导出：
+- **一键全量备份**（v2.2 新增）：
+  - 一次把书籍（读过 / 想读）、电影（看过 / 想看）、音乐（听过 / 想听）、日记、广播全部抓完
+  - **只下载一个 zip**，内部按类别分目录，每类各出一套所选格式
+  - 附 `MANIFEST.json` 备份清单：备了什么、每类多少条、哪个类别断在第几页、有没有读不到的条目
+  - 单个类别失败不会带走整轮备份；撞上登录 / 安全验证会立刻熔断后续类别并保留断点
+  - 中途可以停止；再点一次从上次停下的类别与页码继续
+  - 可选是否补抓详情页（作者 / 出版社 / ISBN / IMDb / 简介等）
+- **本地断点存档可见、可清理**（v2.2 新增）：个人主页浮窗底部列出当前存了几份断点、
+  各多少条目、有没有待补抓 / 未跑完的备份任务、大约占多少空间，可逐份清理，
+  读不出来的坏存档也能一键清掉（不会伪装成"没有存档"）
+- 支持按类别单独导出：
   - 豆瓣书籍（读过 / 想读）
   - 豆瓣电影（看过 / 想看）
   - 豆瓣音乐（听过 / 想听）
@@ -129,17 +144,31 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ## 安装方法
 
-### 1. 安装 Userscript 管理器
-浏览器需先安装以下任意一种扩展：
+### 方式 A：从脚本托管平台安装（推荐，可自动更新）
 
-- Tampermonkey
-- Violentmonkey
+在 [GreasyFork](https://greasyfork.org/) 搜索「豆瓣个人资料备份」，点「安装」即可。
+Violentmonkey / Tampermonkey 会接管安装，之后有新版本会自动提示更新。
 
-### 2. 新建脚本
-在脚本管理器中创建一个新脚本。
+> 列出的上架状态与本仓库的发布流程见 [`docs/PUBLISHING.md`](docs/PUBLISHING.md)。
 
-### 3. 保存脚本文件内容
-将仓库中的 `script.js` 全部内容复制进去并保存。
+### 方式 B：从本仓库安装
+
+1. 浏览器先装好任意一种 Userscript 管理器：**Tampermonkey**、**Violentmonkey**（建议 Chrome / Firefox / Edge；
+   Safari 上 Violentmonkey 也可用）。
+2. 打开 <https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.js>。
+3. 管理器识别到脚本头部后会弹出安装页，点「安装」。
+   - 如果没弹安装页（部分管理器只认 `.user.js` 后缀）：先把文件另存为 `douban-exporter.user.js`，
+     再拖进管理器面板新建的脚本里覆盖保存。
+4. 想要自动更新的备选做法：新建脚本后把 `script.js` 内容整段粘进去保存，
+   以后每次发布新版本再手动替换一次。
+
+### 方式 C：本地开发构建
+
+```bash
+npm ci
+npm run build     # 产出 script.js（校验 @version 与 package.json 一致）
+npm test          # 单元 + 端到端
+```
 
 ---
 
@@ -177,6 +206,25 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 范围写得无法解析（例如 `2023-02-31`、起始晚于结束）时脚本**先停下来问**，
 不会带着一个失效的筛选器跑完几百页再告诉你范围没生效。
 
+### 一键全量备份
+
+1. 打开你自己的豆瓣个人主页 `https://www.douban.com/people/<你的ID>/`（需要已登录，才能看到自己的全部记录）。
+2. 浮窗顶部「一键全量备份」区块里选**时间范围**（只作用于日记与广播；书影音按标记时间全量抓）。
+3. 点「开始一键全量备份」→ 勾选要备的类别，以及**是否补抓详情页**：
+   - 补抓会更完整（作者 / 出版社 / ISBN / IMDb / 简介 / 演职员），但每个条目多一次请求，
+     几百条要等十几到几十分钟；
+   - 不勾则只备份列表页能看到的信息，快很多。
+4. 脚本在当前页面内依次翻完各类别（不会跳走），浮窗实时显示进度；可随时点「停止本轮抓取」。
+5. 抓完后照例确认字段与格式，最后**只下载一个 zip**。
+6. 中途关掉了浏览器 / 网络断了？再点一次同一个按钮，脚本会问你要不要「继续抓取未完成部分」，
+   已完成的类别不会重抓。若只想把上次抓到的结果重新打包，选「直接打包上次的结果」（不再发请求）。
+7. 浮窗底部「本地断点存档」列出脚本在你浏览器里留下的存档（类别、条数、待补抓、体积、年龄），
+   可逐份清理，也可一键清掉读不出来的坏存档；备份全部成功后会自动清掉那份备份存档。
+
+> 需要管理器允许跨域请求：脚本在 `www.douban.com` 页面里向 `book/movie/music.douban.com` 取列表页。
+> Tampermonkey / Violentmonkey 默认允许（头部已声明 `@connect`）；若你的管理器开了严格模式，
+> 会在控制台报跨域被拒——把该站点的脚本权限设为允许即可。
+
 ---
 
 ## 导入 Notion
@@ -201,7 +249,34 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ---
 
-## 文件输出说明
+## 一键全量备份的输出
+
+交付物是**一个** `douban-backup-YYYY-MM-DD.zip`，解压后：
+
+```
+douban-backup-YYYY-MM-DD/
+  books/       tables/（CSV、Notion CSV、XLSX） documents/ data/ markdown/
+  movies/      同上
+  music/       同上
+  notes/       同上
+  broadcasts/  同上
+MANIFEST.json  本次备份的清单
+README.txt     人类可读版说明
+```
+
+`MANIFEST.json` 关心这几位：
+
+| 字段 | 含义 |
+| --- | --- |
+| `incomplete` | `true` 表示**这份不是完整备份**：有类别没跑完，或有内容读不到的条目 |
+| `tasks[]` | 每个类别的状态（`done` / `partial` / `failed` / `skipped`）、抓了几页、多少条、停在哪、失败原因 |
+| `totals.byMedia` / `totals.byDir` | 条目数统计，与 zip 里的目录一一对应 |
+| `totals.fetchFailed` / `totals.undated` | 详情页读不到的条数 / 没有日期的条数 |
+| `files[]` | 包内每个文件的真实字节数（含清单自己） |
+
+带 `partial` / `failed` 时，状态栏会提示「再点一次从断点继续」，并且**不会清空存档**。
+
+## 文件输出说明（按类别单独导出）
 
 脚本通常会生成以下文件：
 
@@ -271,6 +346,17 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - 重新打开对应页面并点击导出按钮，脚本会检测到已有进度。
 - 已成功抓取的条目不会重复请求详情页。
 - 失败的条目会保留错误信息，可在下次导出时重新尝试。
+- 个人主页浮窗底部的「本地断点存档」会列出所有存档，可逐份清理；
+  备份全部成功后脚本会自动清掉那份备份存档，不会长期占着浏览器配额。
+
+### 查看与清理本地存档
+
+存档键形如 `douban_media_export_state:<来源ID>:<类别>:<模式>`。面板会显示
+`类别 · 模式 · 条目数 · 待补抓数 · 未完成备份任务数 · 存档档位 · 体积`，并按更新时间倒序。
+
+- 「清理」只删这一份存档，会二次确认；已下载的文件不受影响。
+- 超过 7 天的存档会标出来，避免拿半年前的进度当新数据用。
+- 解析失败的存档单独计数并提供「清掉读不出来的」，不会静默忽略。
 
 ### 存档空间不足时的行为
 
@@ -312,10 +398,20 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
   时间筛选默认排除它，但会在提示里明确报出条数（不会静默丢内容）。
 - 广播正文只存在于列表页（没有可回补的详情页），因此断点存档降级到 lite/minimal 档时
   正文会**截断保留**并打上 `bodyTruncated` 标记，而不是整段丢掉。
-- **广播选择器尚未在登录后的真实豆瓣页面上验证过**：本轮开发环境无法访问 douban.com，
+- 一键全量备份的翻页守卫只跟随**同源且同一用户**的「下一页」链接。若豆瓣把分页链接渲染成
+  别人的主页或别的域名，脚本会停在该类别并把原因写进 `MANIFEST.json`（宁可少备，也不要把别人的条目当成你的）。
+- 单类别默认上限 120 页 / 3600 条。触到上限时会停下并在清单里标为 `partial`——
+  超大账号请分批处理（按类别单独导出，或用日记/广播的时间范围切片）。
+- 一键备份会在**当前标签页**里累积全部条目再打包，占用的是浏览器内存。几千条通常没问题；
+  上万条建议改用按类别单独导出。
+- 跨域抓取依赖 `GM_xmlhttpRequest`：Tampermonkey / Violentmonkey 都支持；
+  某些管理器的"严格跨域"设置需要手动放行。
+- **广播与备份的列表选择器尚未在登录后的真实豆瓣页面上验证过**：本轮开发环境无法访问 douban.com，
   列表结构是从多个开源广播导出器与 RSSHub 的记录交叉印证后构造的。
   真实页面若结构不同，脚本会报「未识别到广播列表结构」并保留存档（不会产出空文件冒充成功），
-  此时请把页面结构反馈给维护者更新选择器。详见 `CODE_REVIEW.md` 第 10 节。
+  此时请把页面结构反馈给维护者更新选择器。详见 `CODE_REVIEW.md` 第 10、11 节。
+  一键全量备份的端到端场景（`test_e2e.mjs` E2E.57 ~ E2E.66）用的是**按同一结构手工构造的夹具**，
+  能证明编排、失败隔离、熔断、断点续跑、单包交付这些行为成立，但**不能代替真机验证**。
 
 ---
 
@@ -337,6 +433,11 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `src/broadcast-parser.mjs`：广播（动态）列表解析——页面类型判定、条目解析、时间归一化，输出可序列化的统一条目
 - `src/time-filter.mjs`：时间范围筛选（按北京时间日历日比较、边界闭合、无效输入的安全处置、早停证据判定）
 - `src/broadcast-flow.mjs`：广播流程层（范围参数 URL 往返、页内去重、断点合并、导出集合筛选、进度文案）
+- `src/backup-plan.mjs`：一键全量备份的纯逻辑层（8 类任务表与顺序、任务 URL 与翻页游标（含同源 / 同用户守卫）、
+  失败隔离与终态判定、进度文案、`MANIFEST.json` 清单与包内布局、README 生成、清单自身体积的不动点求解）
+- `src/export-builder.mjs`：多格式导出构造器（表格 CSV / Notion CSV / XLSX / DOCX / JSON / Obsidian 打包）
+- `src/zip-builder.mjs`：ZIP 读写（stored + deflate、CRC32、结构自检）——备份单包交付与 Obsidian 打包共用同一实现
+- `src/docx-builder.mjs`：Word DOCX 生成（日记按月分节、广播按时间线分节）
 - `src/build-guard.mjs`：构建产物守卫（判断 bundle 里是否残留 ESM 语句；CI 与 build.mjs 共用同一实现）
 - `src/fetch-scheduler.mjs`：抓取调度器（共享限速闸门 `createRateGate`、取消令牌 `createCancellationToken`、并发池 `runPool`、进度/ETA），只负责"什么时候发请求"，不认识豆瓣 DOM
 - `src/dialog.mjs`：可访问模态框（`role=dialog` + `aria-modal`、焦点圈定与归还、ESC/遮罩策略、`createCheckboxList` 全选/反选、`createSelectionMemory` 选择记忆）
@@ -353,14 +454,19 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `test_xlsx.mjs`：XLSX 真实解析测试（23 个测试，SheetJS 读取 + 生成 XML 直查 + ZIP 负向测试）
 - `test_integration.mjs`：集成测试（12 个测试，验证多格式组合导出不发生 TypeError）
 - `test_yaml_frontmatter.mjs`：YAML frontmatter 真正 YAML Parser 验证测试（13 个测试，使用 yaml 库解析生成的 frontmatter）
-- `test_state.mjs`：断点存档单元测试（31 个测试，用可注入容量上限的 storage double 验证三级降级、"永不抛异常"契约与串行化写入）
-- `test_export_pure.mjs`：导出纯逻辑回归测试（30 个测试：媒介统一、单元格序列化、表头 schema、存档合并、错误分类、CSV 不变量）
+- `test_state.mjs`：断点存档单元测试（45 个测试，用可注入容量上限的 storage double 验证三级降级、"永不抛异常"契约与串行化写入；含与真实 `localStorage` 同形状的 double——只有 `length` + `key(i)`，用来守住"测试替身比真依赖更强"这类假绿灯）
+- `test_export_pure.mjs`：导出纯逻辑回归测试（40 个测试：媒介统一、单元格序列化、表头 schema、存档合并、错误分类、CSV 不变量）
 - `test_filename.mjs`：文件名与日记命名测试（15 个测试，含控制字符 / Windows 保留名 / 代理对安全截断）
 - `test_scheduler.mjs`：抓取调度器测试（34 个测试：限速闸门的排队/抖动/reset、并发池的取消与熔断、进度 ETA、结果回填）
-- `test_dialog.mjs`：模态框测试（37 个测试：语义标注、焦点圈定与归还、ESC/遮罩/关闭原因、复选框工具条、选择记忆的四种失效路径）
+- `test_dialog.mjs`：模态框测试（48 个测试：语义标注、焦点圈定与归还、ESC/遮罩/关闭原因、复选框工具条、选择记忆的四种失效路径）
 - `test_list_scope.mjs`：列表容器限定测试（17 个测试：污染页过滤、改版兜底、同类多容器合并、只读候选表）
-- `test_e2e.mjs`：端到端验收测试（13 个场景 / 25 条断言），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
-- `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列页面结构夹具
+- `test_backup_plan.mjs`：一键备份纯逻辑测试（73 个测试：任务表覆盖、翻页守卫与上限、记账、终态判定、清单字段、包内布局、清单自身体积收敛、README、本地断点存档汇总与清理候选）
+- `test_broadcast_parser.mjs` / `test_time_filter.mjs` / `test_broadcast_flow.mjs` / `test_broadcast_export.mjs`：广播的解析（29）、时间筛选（25）、流程层（30）、导出集成（19）
+- `test_zip_builder.mjs` / `test_docx.mjs`：ZIP 层（41）与 Word 导出（50，含 mammoth 真实读回）
+- `test_e2e.mjs`：端到端验收测试（65 条断言，含一键备份的 E2E.57 ~ E2E.66），用 jsdom 加载 **script.js 产物本体**驱动完整导出链路，含"中途取消""ESC 取消语义""侧栏链接不得混入""对话框可访问性"（jsdom 为 DOM 模拟，不等价于真实浏览器或线上豆瓣验证）
+- `tests/fixtures/e2e/`：端到端测试使用的书影音 / 日记 / 豆列 / 广播 / 备份页面结构夹具（**手工构造**，非抓包快照）
+- `CHANGELOG.md`：版本变更（发布说明的来源）
+- `docs/PUBLISHING.md`：上架脚本托管平台的流程与可直接粘贴的文案
 - `README.md`：使用说明
 - `VERIFICATION_REPORT.md`：验收报告
 - `CODE_REVIEW.md`：代码评审报告（6 个 P0 缺陷 + P0-7 根因分析 + P1/P2 清单与开发计划）
@@ -421,10 +527,11 @@ npm run test:broadcast  # 只跑广播四层：解析 29 · 时间筛选 25 · �
 
 ```bash
 node tools/mutation-check.mjs --fast   # 只跑不依赖构建产物的（秒级）
-node tools/mutation-check.mjs          # 全部（含两条需要重新构建 + 跑端到端的）
+node tools/mutation-check.mjs          # 全部 24 条（含 6 条需要重新构建 + 跑端到端的，约 20 分钟）
 ```
 
-本轮 13 条变异全部被对应断言抓住（0 逃逸），清单见 `CODE_REVIEW.md` 第 10 节。
+第 6 轮的 24 条变异（含 6 条需要重新构建产物再跑端到端的）全部被对应断言抓住，0 逃逸；
+清单见 `CODE_REVIEW.md` 第 10、11 节。
 
 ## License
 

@@ -747,3 +747,88 @@ promptFieldSelection/exportAll/renderCancelButton`，**没有新增第二套并�
    未知值原样保留并在 `activityKind` 里给 `other`，不会崩）。
 5. 未实现"按广播详情 URL 二次抓取补全正文"（当前列表页正文即最终值）；
    若真机发现列表页正文被截断，需要在 `src/broadcast-parser.mjs` 之外加一层详情补抓。
+
+
+---
+
+## 11. 第 6 轮：一键全量备份 + 发布就绪（2026-12-13）
+
+本轮的问题不是"少一个功能"，而是**产品形态不对**：要备份自己的豆瓣，得点 8 个按钮、
+收 8 个文件、自己记住哪个文件是什么。那叫 8 个导出器，不叫备份工具。
+所以本轮做了两件事：把主路径改成"一次点击 → 一个 zip → 一份清单"，以及把发布这件事做实
+（版本号真源、变更说明、上架流程、可粘贴的平台文案）。
+
+下面每条结论都对应本轮跑过的命令；没跑过的写在 §11.5，不混进"已验证"。
+
+### 11.1 分层与新增模块
+
+| 模块 | 职责 | 为什么单独一层 |
+| --- | --- | --- |
+| `src/backup-plan.mjs` | 任务表 / 任务 URL / 翻页游标 / 记账 / 终态判定 / 进度 / `MANIFEST.json` / 包内布局 / README | 编排逻辑一旦和 DOM、`location`、网络混在一起，就只能靠真浏览器验证；把这些抽出来才能逐条测边界 |
+
+装配层（`src/userscript-entry.js`）只做接线：抓取复用 `fetchWithRetry`（限速闸门 + 退避 +
+`Retry-After`），合并复用 `mergeItemsIntoState`，格式复用 `createDownloads`，打包复用 `createZip`，
+详情页补抓复用 `enrichItemsWithScheduler`，取消与存档复用既有控制面。**没有新增第二套并发或存档系统**。
+
+### 11.2 本轮发现并修掉的缺陷（每条都有对应断言，M14~M21 是变异证据）
+
+| 编号 | 缺陷 | 怎么被抓到 | 修法 |
+| --- | --- | --- | --- |
+| R6-1 | **解析器写死全局 `document` / `location`**：`parseCurrentPageItems()` 与 `getRawNextPageHref()` 只能读当前页面。这意味着"在当前页里抓别的站点再解析"根本做不到——一键备份的技术前提被这层耦合堵死 | 写装配层时发现无参数可传 | 两个函数改成接受 `doc` / `baseUrl`（默认值不变，既有调用行为完全一致） |
+| R6-2 | 备份包内路径套娃：`base/tables/base.csv` → 实际产出 `douban-backup-…/books/tables/douban-backup-…/books/books.csv` | 新写的 H.1 断言 | `backupEntriesFromDownloads` 改用导出器自己的 `fileName`（并消毒路径分隔符），缺名字才兜底 |
+| R6-3 | **每页都失败、一条没抓到的类别被记成 `partial`**：清单写"部分完成"，用户以为包里有这一类的残料，实际什么都没有 | E2E.61（音乐站点故意不给夹具）第一次跑就变红 | `backupTaskOutcome()` 增加判定：`items === 0 && failedPages >= pages` → `failed`；有 1 条才算 partial |
+| R6-4 | 分页链接可跨站点 / 跨用户跟随：页面里被污染的"下一页"会把备份带到别人的主页，把别人的条目当成你的 | E2E.57 请求数从 11 掉到 10 暴露（夹具的 next 指向 `people/test`），顺势确认这是真风险 | `nextBackupPage()` 加两道守卫：同源、同 `/people/<id>/`；不满足就停在本类别并把原因写进清单（E2E.65 / 单测 C.8、C.9） |
+| R6-5 | **`MANIFEST.json` 声称的自身体积是假的**：清单要列出包内每个文件的大小，包括它自己，而它自己的大小取决于清单内容 | I.1 断言（声称 bytes 必须等于实测序列化长度） | `stabilizeManifestFiles()` 用不动点迭代：把上一轮实测长度填回去重算，直到稳定；不收敛则 `stable:false` 如实交回，绝不猜一个数 |
+| R6-6 | **备份的字段对话框缺日记/广播列**：表头过滤是 `selectedFields.has(id)`，对话框里没有这个 id ⇒ 永远勾不上 ⇒ 正文列在真实流程里被静默吃掉，而单测（`selectedFields=null`）全绿 | E2E.59 第一次跑变红（广播 CSV 只有通用 24 列） | `collectFieldOptions("backup")` 补齐三类 schema，并按 id 合并标签为 `正文 / Body（日记/广播）`（不摆两个长得一样的复选框） |
+| R6-7 | 撞登录墙后仍继续抓后面的类别：每一类都再撞一次墙，加深风控还把"部分备份"拖成整轮卡死 | E2E.62 断言熔断后的请求数 | 外层任务循环在 `abortAll` 时 `break`；已抓部分照常交付、存档保留 |
+| R6-8 | **`state.backup` 不落盘**：`toPersistedState()` 是白名单式重组对象，没列出的字段写盘时凭空消失 → 续跑时"哪一类抓到第几页"全丢 | 新写的 `test_state` I.1（R5-3 同族缺陷，这轮提前堵住） | `toPersistedBackup()` 显式放行任务表；lite/minimal 仍**保留全部任务键**（少一个键等于告诉续跑逻辑"这类从没跑过"），只裁可重建的展示字段 |
+| R6-9 | 五类内容混进一张表：书不会有"广播正文"，日记不会有"ISBN"，合表 = Notion 里几十列空值 | 设计阶段自审 + E2E.59 断言"书的表头不含广播列" | 按类别分目录、每类各出一套文件；字段对话框只弹一次（id 是共用词表），避免 8 次弹窗 |
+| R6-10 | `@version` 与 `package.json` 各写一份、可以长期不一致：脚本管理器以为自己是最新的，而清单里的 `scriptVersion` 说的是另一个号 | 发布准备时发现没有单一真源 | `package.json` 为唯一真源，`build.mjs` 注入 `__DBX_VERSION__` 并在不一致时**直接构建失败** |
+| R6-11 | **`listStateKeys()` 在真实浏览器里永远返回空数组**：它只认 `storage.keys()`，而 `localStorage` 没有这个方法（只有 `length` + `key(i)`）。单测注入的是 Map 型假对象，恰好有 `keys()` ⇒ 绿灯是假的，功能上线即失效 | 写面板的存档列表时，E2E.66 里 `probeHits` 全空；顺着查下去发现 `listStateKeys(localStorage)` 根本列不出东西 | 新增 `enumerateStorageKeys()`：先试 `keys()`，再退到 `length` + `key(i)`。用**与真实 localStorage 同形状**的 double 固化（`test_state` D.8 + 变异 M22） |
+| R6-12 | 面板的「本地断点存档」区块被 `panelBody.innerHTML = ...` 整段覆盖：渲染顺序在赋值之前，节点刚建好就被冲掉 | 同一批 E2E.66 探针（修好 R6-11 后仍全空） | 调用挪到 `injectHomepageLinks()` 结尾；`node test_e2e.mjs` 必须跑真实 bundle 才测得出这类顺序问题 |
+
+### 11.3 备份的判定契约（`src/backup-plan.mjs`，73 条单测）
+
+- **终态唯一判定口** `backupTaskOutcome()`：`skipped` 优先 → 一页没跑 = `pending`（没开始不等于失败） →
+  零条目且全页失败 = `failed` → 有失败页但有数据 = `partial` → 触到 120 页 / 3600 条上限 = `partial` →
+  有数据跑完 = `done` → 跑完但零条目 = `failed`（空类别要显式承认）。
+- **翻页停止规则**优先级：页数上限 → 条数上限 → 无 next（正常到底）→ 自指 → 已访问 → 跨站 → 跨用户 → 放行。
+  自指与回访两道是死循环保护：豆瓣末页的 `a.next` 有时会指回当前页。
+- **`incomplete` 有两个层次**且必须区分：任务级（有类别没跑完）与条目级（有条目内容读不到）。
+  E2E.58 正是这个情形——8 个任务全 `done`，但广播夹具里刻意含一条已删除 / 不可见（`fetchStatus: failed`），
+  清单仍报 `incomplete: true` 且 `totals.fetchFailed = 1`。把两层混成一个数字，用户就不知道该重跑还是该手工补。
+- **硬上限不静默截断**：触顶时停在 `partial` 并把上限写进 `stoppedBy`，清单与 README 都能看见。
+- **包内名字全部 ASCII 目录**（`books/ movies/ music/ notes/ broadcasts/`）：zip 里的非 ASCII 路径
+  在部分解压工具与老版 Windows 上会乱码；文件名保留导出器原名，重名才加序号（`createZip` 对重名是抛错的）。
+
+### 11.4 端到端覆盖（`test_e2e.mjs` E2E.57 ~ E2E.66，跑的是 `script.js` 产物本体）
+
+| 场景 | 证明的事 |
+| --- | --- |
+| E2E.57 | 一次点击跑完 8 类、确实跨 3 个站点、共 11 次请求（不重复抓）、**只下载 1 个 zip**、全程不跳页 |
+| E2E.58 | zip 内目录树正确；清单 `incomplete` 能区分任务级完整与条目级读不到；`byMedia` / `byDir` 与包内一致 |
+| E2E.59 | 每类各出一套所选格式；书的表头不含广播列、广播表头含广播列；没选的格式不产文件 |
+| E2E.60 | 清单文件数 == 包内条目数；每个 `bytes` == zip 实测 `uncompressedSize`；ZIP 结构自检 0 错 |
+| E2E.61 | 音乐整站取不到：其余 6 类照常交付，音乐两类记为 `failed`，状态栏写"部分完成" |
+| E2E.62 | 登录墙熔断：后续类别 0 请求，已抓部分交付，存档保留，清单写熔断原因 |
+| E2E.63 | 断点续跑：已完成的类别不重抓、沿用存档里的页码记账、条目仍进包；「直接打包上次的结果」= 0 请求 1 文件 |
+| E2E.64 | 范围对话框点取消：0 请求、0 文件、存档不动、不假装成功 |
+| E2E.65 | 分页链接指向别的用户：停在该类别并写明原因，其余类别不受影响 |
+| E2E.66 | 面板列出本地断点存档（类别 / 条数 / 待补抓 / 体积），坏存档单独报出，「清理」要二次确认，两份存档最终都被删掉，且全程 0 请求 |
+
+### 11.5 未验证 / 未做（发布这件事的真实边界）
+
+1. **脚本托管平台的上架没能由本环境完成**：`greasyfork.org`、`update.greasyfork.org`、`openuserjs.org`
+   的出网全部返回 `000`（沙箱只放行 github.com / api.github.com / codeload / npm / pypi）。
+   GreasyFork 本身也没有公开提交 API。因此本轮交付的是**发布就绪状态**：
+   版本号单一真源与构建期一致性校验、`CHANGELOG.md`、`docs/PUBLISHING.md`（含可直接粘贴的中英文描述）。
+2. **GitHub Release 附件上传不可用**：`gh release create ... asset` → `Post https://uploads.github.com/... EOF`。
+   已创建的是 **draft** release（`gh api .../releases` 确认 `draft:true, tag_name:v2.2.0`，
+   且 `gh api .../tags` 为空——草稿不生成标签，所以公开前不污染标签列表）。
+   合并 PR 后点 Publish 或 `gh release edit v2.2.0 --draft=false --target main` 即可。
+3. **豆瓣线上真实 DOM 仍未验证**：出网失败，备份与广播用的列表结构夹具是手工构造的
+   （每个夹具头部都注明了这一点）。真机第一次跑请把"未识别到列表结构"当成需要回报的信号。
+4. 真实脚本管理器里的安装 / 自动更新流程未执行；Notion / Excel / Word / Obsidian 的导入观感未执行
+   （自动化只验证字节与独立解析器回读）。
+5. 备份**不含**小组帖、同城活动、书架之外的豆列（豆列仍走自己的入口）；
+   也不含他人的主页内容——翻页守卫正是为了保证这一点。
