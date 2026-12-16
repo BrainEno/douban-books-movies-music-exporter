@@ -6,6 +6,15 @@
 
 ## 第二阶段（进行中，尚未发布）
 
+- 新增 **真机证据 skill**：`skills/douban-live-evidence/`（`SKILL.md` + 可直接粘贴的
+  `PROMPT.md` + `templates/evidence.example.json`）。它把"你在真机跑一次、把证据交回来"
+  这件事固化成机器可读契约：evidence 目录形状、逐列填充率、真实豆瓣 DOM 原文、
+  Notion 线上行数与 spotChecks、截图佐证，全部按 case 复用（下一轮换 case-id 即可）。
+- 新增 `tools/verify-evidence.mjs`（`npm run evidence:check -- <目录>`）：裁判工具。
+  区分 **FAIL（证据本身不成立）** 与 **WARN（证据成立但暴露产品缺陷）**，
+  并且明确禁止"为了让 WARN 消失去改数据"。`test_verify_evidence.mjs` 13 项逐条验
+  "该红的必须红"——裁判自己没测试的话，它把不合格证据判成合格比报错更危险。
+
 - 新增 `src/notion-schema.mjs`：书/影/音/日记/广播**五套 Notion 字段白名单 + 视图定义**，
   纯中文列名（告别 `标题 / Name`）、数值列标注、封面用于 Gallery、
   技术列（条目ID/抓取状态/抓取错误/编码状态/原始信息）只进「同步排错」视图；

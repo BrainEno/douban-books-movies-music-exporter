@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "case": "round9-live-verification",
+  "collectedAt": "2026-12-16T15:30:00.000Z",
+  "agent": { "name": "opencode", "capabilities": ["computer-use", "shell", "browser-js"] },
+  "environment": {
+    "os": "Windows 11 23H2",
+    "browser": "Chrome",
+    "browserVersion": "131.0.0.0",
+    "scriptManager": { "name": "Camora", "version": "0.6.9" },
+    "scriptVersion": "2.4.0",
+    "installedFrom": "https://github.com/BrainEno/douban-books-movies-music-exporter/raw/arena/06123267-douban-books-movies-music-expo/script.user.js",
+    "loggedIntoDouban": true,
+    "doubanUser": { "nickname": "braineno", "userId": "12345678" },
+    "notes": "覆盖安装（版本号没变，管理器不会提示更新）"
+  },
+  "repo": {
+    "branch": "arena/06123267-douban-books-movies-music-expo",
+    "commit": "7f48241",
+    "checks": [
+      { "cmd": "npm run build", "result": "pass", "logFile": "logs/build.txt" },
+      { "cmd": "npm run test:unit", "result": "pass", "logFile": "logs/test-unit.txt" },
+      { "cmd": "node test_e2e.mjs", "result": "pass", "logFile": "logs/test-e2e.txt" },
+      { "cmd": "npm run lint", "result": "pass", "logFile": "logs/lint.txt" }
+    ]
+  },
+  "runs": [
+    {
+      "id": "run-a-enrich-off",
+      "kind": "backup",
+      "startedAt": "2026-12-16T15:31:00.000Z",
+      "durationSec": 412,
+      "options": {
+        "formats": ["spreadsheet", "json", "notion", "xlsx", "obsidian", "docx"],
+        "enrichDetails": false,
+        "scope": ["book-collect", "book-wish", "movie-collect", "movie-wish", "music-collect", "music-wish", "notes", "broadcasts"],
+        "limit": null,
+        "timeFilter": "all"
+      },
+      "requests": { "list": 11, "detail": 0, "blocked": false },
+      "counts": {
+        "rows": { "book": 337, "movie": 916, "music": 544, "note": 13, "broadcast": 11 },
+        "fetchStatus": { "pending": 0, "running": 0, "completed": 0, "failed": 0, "skipped": 1797 }
+      },
+      "statusText": "一键备份完成：…（原文照抄）",
+      "artifacts": [
+        { "path": "zips/run-a-enrich-off.backup.zip", "type": "backup-zip", "bytes": 5242880, "sha256": "…" },
+        { "path": "shots/run-a-enrich-off-01-done.png", "type": "screenshot", "bytes": 182340 }
+      ],
+      "fieldFillRate": [
+        { "media": "movie", "field": "director", "filled": 0, "total": 916, "note": "本轮关着补详情，本应为 0" },
+        { "media": "note", "field": "bodyMarkdown", "filled": 13, "total": 13 }
+      ],
+      "observations": [
+        {
+          "id": "obs-a1",
+          "severity": "info",
+          "summary": "关补详情时产物说明为「仅列表页」，没有再出现 pending",
+          "detail": "MANIFEST.fetchStatus.counts.pending === 0",
+          "artifact": "zips/run-a-enrich-off.backup.zip"
+        }
+      ],
+      "unknowns": []
+    },
+    {
+      "id": "run-b-enrich-on-30",
+      "kind": "single-media",
+      "startedAt": "2026-12-16T15:45:00.000Z",
+      "durationSec": 96,
+      "options": { "formats": ["json", "notion"], "enrichDetails": true, "scope": ["book-collect", "movie-collect", "music-collect"], "limit": 30, "timeFilter": "all" },
+      "requests": { "list": 3, "detail": 28, "blocked": false },
+      "counts": {
+        "rows": { "book": 10, "movie": 10, "music": 8, "note": 0, "broadcast": 0 },
+        "fetchStatus": { "pending": 0, "running": 0, "completed": 26, "failed": 2, "skipped": 0 }
+      },
+      "artifacts": [
+        { "path": "zips/run-b-enrich-on-30.backup.zip", "type": "backup-zip", "bytes": 1048576 },
+        { "path": "zips/run-b-enrich-on-30.diagnostic.zip", "type": "diagnostic-zip", "bytes": 812340 }
+      ],
+      "fieldFillRate": [
+        { "media": "movie", "field": "director", "filled": 9, "total": 10 },
+        { "media": "movie", "field": "writers", "filled": 0, "total": 10, "note": "真机上 编剧 一列全空 → 选择器不对" },
+        { "media": "music", "field": "identifier", "filled": 5, "total": 8, "note": "条形码" }
+      ],
+      "observations": [
+        { "id": "obs-b1", "severity": "blocker", "summary": "电影 编剧 真机填充率 0%", "detail": "10 条全部为空；dom/movie-26223141.html 里标签实际写作「剧本」", "artifact": "dom/movie-26223141.html" },
+        { "id": "obs-b2", "severity": "major", "summary": "2 条详情页抓取失败", "detail": "fetchError 原文：HTTP 403", "artifact": "zips/run-b-enrich-on-30.backup.zip" }
+      ],
+      "unknowns": ["音乐条目里没有 介质 标签的有 3 条，不确定是页面本身没有还是解析漏了"]
+    }
+  ],
+  "dom": {
+    "saved": [
+      { "media": "movie", "subjectId": "26223141", "url": "https://movie.douban.com/subject/26223141/", "path": "dom/movie-26223141.html", "bytes": 182340, "capturedBy": "devtools-eval" },
+      { "media": "music", "subjectId": "4816296", "url": "https://music.douban.com/subject/4816296/", "path": "dom/music-4816296.html", "bytes": 165432, "capturedBy": "diagnostic-zip" },
+      { "media": "note", "subjectId": "471234567", "url": "https://www.douban.com/note/471234567/", "path": "dom/note-471234567.html", "bytes": 143211, "capturedBy": "devtools-eval" }
+    ]
+  },
+  "notion": {
+    "sharedWithIntegration": true,
+    "databases": [
+      { "media": "book", "name": "豆瓣书籍", "databaseId": "…", "dataSourceId": "…", "rowsBefore": 337, "rowsAfter": 337, "rowCountVerifiedBy": "api", "fields": ["标题", "阅读状态", "作者"], "views": ["全部书籍", "封面墙", "想读", "同步排错（技术）"], "screenshot": "shots/notion-book-01.png" },
+      { "media": "movie", "name": "豆瓣影视", "databaseId": "…", "dataSourceId": "…", "rowsBefore": 916, "rowsAfter": 916, "rowCountVerifiedBy": "screenshot", "fields": ["标题", "导演", "编剧", "主演", "IMDb"], "views": ["全部影视", "海报墙", "想看", "同步排错（技术）"], "screenshot": "shots/notion-movie-01.png" }
+    ],
+    "spotChecks": [
+      { "media": "book", "id": "1000001", "field": "我的评分", "before": "5", "after": "5", "changedByScript": false },
+      { "media": "book", "id": "1000002", "field": "我的简评", "before": "我写的", "after": "我写的", "changedByScript": false }
+    ]
+  }
+}
