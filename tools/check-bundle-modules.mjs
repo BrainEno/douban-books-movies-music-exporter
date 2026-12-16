@@ -81,8 +81,10 @@ const BUNDLE_SYMBOLS = {
   'time-filter': 'decideStopPaging',
   'broadcast-parser': 'parseBroadcastItems',
   'broadcast-flow': 'mergeBroadcastPage',
-  'backup-plan': 'stabilizeManifestFiles',
-  'collection-status': 'resolveStatusSelection',
+  // 一个模块只查一个符号是不够的：第 10 轮就出现过"接了 backup-plan 但没接
+  // restoreBackupTasks（于是走的是内联旧逻辑）"这种半接线状态。
+  'backup-plan': ['stabilizeManifestFiles', 'restoreBackupTasks', 'backupIncludeFromStatuses'],
+  'collection-status': ['resolveStatusSelection', 'statusesOf', 'statusLabelsOf', 'normalizeCollectionStatus'],
   'diagnostic-privacy': 'buildDiagnosticDisclosure',
   'export-profile': 'resolveRunPlan',
   'profile-ui': 'createProfileUi',
@@ -115,7 +117,9 @@ if (!fs.existsSync(BUNDLE)) {
       }
       continue;
     }
-    if (!bundle.includes(symbol)) problems.push(`产物里找不到 ${mod} 的导出符号 ${symbol}（可能被 tree-shake 或接线断了）`);
+    for (const name of Array.isArray(symbol) ? symbol : [symbol]) {
+      if (!bundle.includes(name)) problems.push(`产物里找不到 ${mod} 的导出符号 ${name}（可能被 tree-shake 或接线断了）`);
+    }
   }
   // 广播相关的用户可见字符串必须在产物里（比"符号名在"更接近"功能真的在"）：
   // 中文界面文案、Markdown 落盘目录、列表页路径

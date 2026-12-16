@@ -2,7 +2,7 @@
 // 一键全量备份的纯逻辑层单测（src/backup-plan.mjs）
 //
 // 这一层是"备份"这个词的全部承诺：
-//   1. 任务表覆盖得全（8 类内容一个不漏，且顺序确定）；
+//   1. 任务表覆盖得全（11 项：3 类媒体 × 3 档收藏状态 + 日记 + 广播，且顺序确定）；
 //   2. 翻页游标不会转圈（自指/回访/上限三种停法都要有账）；
 //   3. 单任务失败必须被隔离并如实写进清单 —— incomplete 位为真时，
 //      用户看到的必须是"部分完成"，而不是一个看起来很像全量的 zip；
@@ -34,6 +34,7 @@ import {
   backupEntriesFromDownloads,
   backupTaskDefinitions,
   defaultBackupInclude,
+  restoreBackupTasks,
   parseArchiveKey,
   archiveTypeLabel,
   describeArchives,
@@ -824,7 +825,10 @@ await test('L.3 类别名给人看得懂的话（而不是 backup / collect 这�
   assert.equal(archiveTypeLabel('movie', 'do'), '电影 · 在看');
   assert.equal(archiveTypeLabel('music', 'wish'), '音乐 · 想听');
   assert.equal(archiveTypeLabel('backup', 'full'), '一键备份 · 全量');
-  assert.equal(archiveTypeLabel('note', 'note'), '日记 · 日记');
+  // 日记/广播的"状态"就是它自己，拼成「日记 · 日记」是把内部结构端给用户看
+  assert.equal(archiveTypeLabel('note', 'note'), '日记');
+  assert.equal(archiveTypeLabel('broadcast', 'broadcast'), '广播');
+  assert.equal(archiveTypeLabel('mixed', 'doulist'), '混合（豆列） · 豆列');
   assert.equal(archiveTypeLabel('weird', 'x'), 'weird', '认不出的类别原样显示，不许冒充"未知"');
 });
 
@@ -890,6 +894,90 @@ await test('L.8 清理存档的候选集合：只挑得出真实存在的存档�
   ]);
   const keys = out.rows.map((r) => `douban_media_export_state:${r.sourceId}:${r.media}:${r.mode}`);
   assert.deepEqual(keys, ['douban_media_export_state:x:book:collect'], '拼回去必须等于原键，否则删除会删错对象');
+});
+
+
+// ============================================================
+// R. 断点存档往返（第 10 轮自查新增：这段合并逻辑原本内联在油猴脚本里，
+//    没有任何测试能发现"升级后丢字段/丢记账"）
+// ============================================================
+
+const TASK_KEYS = backupTaskDefinitions().map((d) => d.key);
+
+await test('R.1 v2.3 老存档（没有 -do 三行）：补齐成 11 项，老行记账原样保留', () => {
+  const stored = buildBackupTasks({ people: 'braineno' })
+    .filter((t) => !t.key.endsWith('-do'))
+    .map((t) => ({ ...t, status: 'done', pages: 3, items: 12, added: 12, duplicates: 1, startedAt: '2025-01-01T00:00:00.000Z', finishedAt: '2025-01-01T00:05:00.000Z' }));
+  const out = restoreBackupTasks(stored, { people: 'braineno' });
+  assert.equal(out.length, TASK_KEYS.length, '恢复后的任务表必须与当前定义同长同序');
+  assert.deepEqual(out.map((t) => t.key), TASK_KEYS, '顺序就是执行顺序，不能乱');
+  const kept = out.find((t) => t.key === 'book-collect');
+  assert.equal(kept.status, 'done');
+  assert.deepEqual([kept.pages, kept.items, kept.added, kept.duplicates], [3, 12, 1, 0].map((_, i) => [3, 12, 12, 1][i]), '已完成任务的记账不能因升级而清零');
+  assert.equal(kept.finishedAt, '2025-01-01T00:05:00.000Z');
+  const fresh = out.find((t) => t.key === 'book-do');
+  assert.equal(fresh.status, 'pending', '老存档里根本没有的档 = 第一次跑，必须待抓而不是 skipped');
+  assert.equal(fresh.pages, 0);
+  assert.match(fresh.url, /book\.douban\.com\/people\/braineno\/do\?/);
+});
+
+await test('R.2 emptyConfirmed 必须随存档往返：否则下一轮把空档重判成抓取失败', () => {
+  const stored = [{ key: 'music-do', status: 'done', pages: 1, items: 0, failedPages: 0, emptyConfirmed: true }];
+  const out = restoreBackupTasks(stored, { people: 'me' });
+  const row = out.find((t) => t.key === 'music-do');
+  assert.equal(row.emptyConfirmed, true, '这个字段掉了，"这一档本来就是空的"就没人记得了');
+  assert.equal(backupTaskOutcome(row), 'done');
+  const without = { ...row, emptyConfirmed: false, status: 'running' };
+  assert.equal(backupTaskOutcome(without), 'failed', '对照：没有确认标记时确实会掉回 failed（所以必须继承）');
+});
+
+await test('R.3 存档里的 URL 指向别的账号/别的站点时不得继承', () => {
+  const out = restoreBackupTasks(
+    [{ key: 'book-collect', status: 'running', pages: 2, items: 9, url: 'https://book.douban.com/people/EVIL/collect?start=2' }],
+    { people: 'me' }
+  );
+  const row = out.find((t) => t.key === 'book-collect');
+  assert.equal(row.pages, 2, '记账仍然保留');
+  assert.doesNotMatch(row.url, /EVIL/, 'running 任务会直接拿这个 URL 再发一次，跨账号就是抓别人的清单');
+  assert.match(row.url, /people\/me\/collect/);
+  const junk = restoreBackupTasks([{ key: 'movie-wish', status: 'running', pages: 'x', url: 'not a url' }], { people: 'me' });
+  const m = junk.find((t) => t.key === 'movie-wish');
+  assert.equal(m.pages, 0, '脏计数收敛成 0，不能带出 NaN');
+  assert.match(m.url, /movie\.douban\.com\/people\/me\/wish/);
+});
+
+await test('R.4 垃圾输入不炸：null / 非数组 / 缺 key 的行一律忽略', () => {
+  for (const bad of [null, undefined, 'x', {}, [null], [{ status: 'done' }]]) {
+    const out = restoreBackupTasks(bad, { people: 'me' });
+    assert.deepEqual(out.map((t) => t.key), TASK_KEYS, `输入 ${JSON.stringify(bad)} 也要得到完整任务表`);
+    assert.ok(out.every((t) => t.key && t.label && t.url));
+  }
+});
+
+await test('R.5 恢复后的表喂给清单：incomplete 位与升级前一致（不把老存档说成没备完）', () => {
+  const stored = buildBackupTasks({ people: 'me' }).map((t) => ({ ...t, status: 'done', pages: 1, items: t.kind === 'subject' ? 4 : 2 }));
+  const out = restoreBackupTasks(stored.filter((t) => !t.key.endsWith('-do')), { people: 'me' });
+  for (const t of out) if (t.status !== 'done') settleBackupTask(t);
+  const manifest = buildBackupManifest({ people: 'me', tasks: out, totals: {}, files: [] });
+  const rows = new Map(manifest.tasks.map((r) => [r.key, r]));
+  assert.equal(rows.get('book-collect').status, 'done', '升级前备完的档不能变成未完成');
+  assert.equal(rows.get('book-do').status, 'pending', '新加的档确实没跑，incomplete 必须为真');
+  assert.equal(manifest.incomplete, true, '诚实交代：这一轮确实还欠着新状态');
+});
+
+
+await test('R.6 有档没轮到（pending/running）：清单必须自称不完整，不能报"没有未完成的环节"', () => {
+  // 这是第 10 轮自查找到的谎报：撞上登录墙 / 用户中途停止时后面的类别根本没跑，
+  // status 停在 pending，而旧判据只看 failed/partial/skipped → MANIFEST 会写 incomplete:false。
+  const rows = [{ key: 'book-collect', label: '书籍 · 读过', status: 'done', pages: 1, items: 3 }];
+  for (const st of ['pending', 'running']) {
+    const m = buildBackupManifest({ people: 'me', tasks: [...rows, { key: 'movie-do', label: '电影 · 在看', status: st, pages: 0, items: 0 }], items: [] });
+    assert.equal(m.incomplete, true, `status=${st} 时不能声称完整备份`);
+    assert.match(buildBackupReadme(m), /不是\*\*完整的\*\*|请在同一个页面再点一次/, 'README 也要跟着说破');
+  }
+  const full = buildBackupManifest({ people: 'me', tasks: rows, items: [], repackOnly: true });
+  assert.equal(full.repackOnly, true, '「直接打包上次的结果」要能在清单里查出来');
+  assert.match(buildBackupReadme(full), /本轮没有抓取/, 'README 不许把 repack 写成"抓取时选择"');
 });
 
 console.log('\n===== 一键备份逻辑测试结果: ' + passed + ' 通过, ' + failed + ' 失败 =====\n');

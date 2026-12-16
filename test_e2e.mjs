@@ -2860,8 +2860,18 @@ await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接�
   assertDriven(sBkRepack, '一键备份直接打包');
   assert.equal(sBkRepack.requests.length, 0, `选「直接打包上次的结果」就不能再发任何请求，实际 ${sBkRepack.requests.length} 个`);
   assert.equal(sBkRepack.downloads.length, 1);
-  const pManifest = backupZipArtifacts(sBkRepack).manifest;
-  assert.equal(pManifest.incomplete, false, '四类都已完成的存档，重新打包不该被标成不完整');
+  const repackArt = backupZipArtifacts(sBkRepack);
+  const pManifest = repackArt.manifest;
+  // 第 10 轮自查修掉的谎报：repack 这一轮**一个请求都没发**，存档里也只有 4 档有记录，
+  // 其余档停在 pending。旧判据只看 failed/partial/skipped，于是这份"缺了大半"的包
+  // 会自称完整备份。清单必须说不是，并且说清"本轮没有抓取"。
+  assert.equal(pManifest.repackOnly, true, '「直接打包上次的结果」要在清单里留下可查的标记');
+  assert.equal(pManifest.incomplete, true, '只打包了存档里已备完的几档，其余档没跑过 → 不能声称全量');
+  assert.ok(pManifest.tasks.some((t) => t.status === 'pending'), '清单里应能看到没跑过的档');
+  assert.match(repackArt.names.includes('README.txt') ? zipEntryText(repackArt.parsed, 'README.txt') || '' : '',
+    /本轮没有抓取/, 'README 不许把 repack 写成"抓取时选择"');
+  assert.ok(!/music\(未选\)/.test(zipEntryText(repackArt.parsed, 'README.txt') || ''),
+    '存档里根本没有的类别不该以"未选"的形式出现在状态行里（那是暗示用户勾错了）');
   assert.deepEqual(Object.keys(pManifest.totals.byDir).sort(), ['books', 'broadcasts', 'notes'], `打包目录应与存档里真有条目的类别一致：${JSON.stringify(pManifest.totals.byDir)}`);
   assert.equal(sBkRepack.dialogSteps.includes('resume'), true, '有存档时要先问用户怎么处理，不能直接开抓');
 });
@@ -3561,7 +3571,11 @@ const BK_ROUTES_DO_EMPTY = {
 /** 故意不给 movie-do 的夹具：驱动器会让它 onerror，用来验"一档失败不带走其它档" */
 const BK_ROUTES_DO_FAIL = Object.fromEntries(Object.entries(BK_ROUTES_FULL).filter(([k]) => k !== 'movie.douban.com/people/braineno/do'));
 
-let sStNoDo, sStWishOnly, sStEmpty, sStExportFilter, sStDoEmpty, sStDoFail;
+let sStNoDo, sStWishOnly, sStEmpty, sStExportFilter, sStDoEmpty, sStDoFail, sStSingleFilter;
+const SINGLE_KEY = 'douban_media_export_state:test:book:collect';
+// 单类别导出成功后脚本会 clearState（存档本来就该清），所以"没删用户数据"不能靠读最终存储，
+// 只能在每个 tick 上抓存档快照——这是驱动器给的唯一可靠观察点。
+let singleSnapshot = null;
 try {
   sStNoDo = await runBrowserExport({
     url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
@@ -3584,6 +3598,38 @@ try {
   sStDoFail = await runBrowserExport({
     url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_DO_FAIL,
     formats: ['spreadsheet'], dialogPlan: BK_PLAN_EXPORT_DROP_DO, budgetMs: 45000, timerClampMs: 30,
+  });
+  // 单类别导出（不是"一键备份"）也必须能二次筛选：两条链路共用同一个交付入口
+  sStSingleFilter = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['json'],
+    seedState: {
+      key: SINGLE_KEY,
+      value: {
+        runId: 'seed-single', sourceId: 'test', media: 'book', mode: 'collect',
+        createdAt: '2026-01-01T00:00:00.000Z', visitedStarts: [30],
+        items: [
+          { media: 'book', mediaType: 'book', subjectId: '100091', title: '被筛掉的书', link: 'https://book.douban.com/subject/100091/', status: '读过', fetchStatus: 'completed', markedAt: '2020-01-01', myRating: 5 },
+          { media: 'book', mediaType: 'book', subjectId: '100092', title: '想读的书', link: 'https://book.douban.com/subject/100092/', status: '想读', fetchStatus: 'completed' },
+          { media: 'book', mediaType: 'book', subjectId: '100093', title: '在读的书', link: 'https://book.douban.com/subject/100093/', status: '在读', fetchStatus: 'completed' },
+        ],
+      },
+    },
+    dialogPlan: [bkStatusStep(/读过/)],
+    budgetMs: 40000,
+    timerClampMs: 30,
+    probe: (w) => {
+      const raw = w.localStorage.getItem(SINGLE_KEY);
+      if (raw) {
+        try {
+          const st = JSON.parse(raw);
+          if (st && Array.isArray(st.items)) singleSnapshot = st;
+        } catch { /* 面板偏好等非状态键忽略 */ }
+      }
+      return null;
+    },
   });
   sStEmpty = await runBrowserExport({
     url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
@@ -3684,6 +3730,14 @@ await test('E2E.83 交付前再筛一次：只导想读+读过，不重抓、不
   const flat = Array.isArray(bookJson) ? bookJson : bookJson.items || [];
   const inReading = flat.filter((it) => it && (it.status === '在读' || it.status === '在看' || it.status === '在听'));
   assert.deepEqual(inReading.map((x) => x.title), [], 'JSON 里也不许残留被筛掉的状态');
+  // 2b) XLSX 也是 zip：从备份包里取出它、再解一层，被筛掉的状态词在内层 XML 里一个都不该在
+  const xlsxEntry = parsed.entries.find((e) => e.name.endsWith('.xlsx') && e.data);
+  assert.ok(xlsxEntry, `包里应有 XLSX，实际：${names.filter((n) => n.endsWith('.xlsx')).join(', ') || '（无）'}`);
+  const innerZip = parseZip(xlsxEntry.data);
+  const innerXml = innerZip.entries.map((e) => zipEntryText(innerZip, e.name) || '').join('\n');
+  assert.ok(innerXml.length > 200, `XLSX 内层应能读出 XML（sharedStrings/sheet），实际长度 ${innerXml.length}`);
+  assert.equal(/在读|在看|在听/.test(innerXml), false, 'XLSX 内部残留了被筛掉的收藏状态');
+  assert.match(innerXml, /想读/, 'XLSX 里应能看到被保留的状态');
   // 3) Notion / Obsidian 走同一份筛选后的条目
   const notionFiles = names.filter((n) => n.includes('notion/'));
   assert.ok(notionFiles.length, '选了 Notion 就该有交付物');
@@ -3735,6 +3789,26 @@ await test('E2E.86 导出说明能自证：README 写出抓了哪些状态、交
   assert.match(readme, /抓取时选择：/);
   assert.match(readme, /交付时再筛：/);
   assert.match(readme, /不会改动本地存档/, '要交代"导出不是删除"');
+});
+
+await test('E2E.87 单类别导出也会二次筛选：筛掉的条目不进文件、也不从存档里删（§一-6 两条链路同一个入口）', () => {
+  assertDriven(sStSingleFilter, '单类别交付筛选');
+  assert.equal(sStSingleFilter.dialogSteps.includes('status'), true,
+    `单类别导出该问一次「要交付哪些收藏状态」（存档里有两种以上状态时），实际弹窗步骤：${sStSingleFilter.dialogSteps.join(',') || '（无）'}`);
+  const json = sStSingleFilter.byName('.json')[0];
+  assert.ok(json, `应交付 JSON，实际下载：${sStSingleFilter.downloads.map((d) => d.fileName).join(', ') || '（无）'}`);
+  const rows = JSON.parse(json.content);
+  assert.ok(Array.isArray(rows) && rows.length, `JSON 应是条目数组：${json.content.slice(0, 120)}`);
+  const ids = rows.map((r) => String(r.subjectId || ''));
+  assert.ok(ids.includes('100092') && ids.includes('100093'), `想读与在读必须进文件，实际：${ids.join(',')}`);
+  assert.ok(!ids.includes('100091'), '被取消勾选的「读过」不得进文件');
+  assert.equal(rows.filter((r) => r.status === '读过').length, 0, '产物里不得残留被筛掉的状态');
+  assert.match(sStSingleFilter.statusText, /本次交付条目数：\d+/, `完成提示要报交付条数而不是存档条数：${sStSingleFilter.statusText.slice(0, 200)}`);
+  assert.ok(singleSnapshot, '驱动器应抓到过断点存档快照');
+  assert.ok((singleSnapshot.items || []).some((i) => String(i.subjectId) === '100091'),
+    `存档里那条「读过」必须还在——导出筛选不是删除（快照里的 ID：${(singleSnapshot.items || []).map((i) => i.subjectId).join(',')}）`);
+  assert.equal(singleSnapshot.items.length >= 5, true,
+    `筛选不该让存档变短：${singleSnapshot.items.length} 条`);
 });
 
 // ============================================================
