@@ -1,13 +1,13 @@
 # 第 10 轮验收报告 · 收藏状态可选、谨慎去重、诊断包隐私
 
 日期：2026-12-13 · 分支：`arena/06123267-douban-books-movies-music-expo`
-产物：`script.js` / `script.user.js` 531.61 KB（`@version` 2.4.0）
-测试：**29 套件 886 项 + 端到端 85 项，全部通过，0 失败**
+产物：`script.js` / `script.user.js` 535.86 KB（`@version` 2.4.0）
+测试：**29 套件 893 项 + 端到端 86 项，全部通过，0 失败**
 
 > **先把没做到的部分说清楚**（细节见 §6）：
 > 1. 本轮所有端到端断言跑在**合成夹具**上。`tests/fixtures/PROVENANCE.json` 逐个登记：
->    合成 40 份、真实抓包 **0 份**。所以「886 + 85 全绿」只证明解析层与装配层自洽，
->    **不证明豆瓣线上页面就是这样排的**。`docs/REAL_PAGE_CHECKLIST.md` 的 117 行结论
+>    合成 40 份、真实抓包 **0 份**。所以「893 + 86 全绿」只证明解析层与装配层自洽，
+>    **不证明豆瓣线上页面就是这样排的**。`docs/REAL_PAGE_CHECKLIST.md` 的 120 行结论
 >    一律是「未验证」，我没有把任何一行改成「已验证」。
 > 2. 验收口径要的是**线上 Notion 的真实行数**。本沙箱到 `douban.com` 没有出网，
 >    且接入的 Notion 集成仍看不到你工作区里的「豆瓣备份」五个库
@@ -33,7 +33,7 @@
 
 - 历史写法（`reading / watching / to-read / finished / 已标记 / 正在读`…）只用于**读入兼容**，
   不再作为写出值；`normalizeCollectionStatus()` 认不出的输入返回 `known:false`，
-  由上层如实报告，**绝不默认成"已完成"或"未知"**（`test_collection_status.mjs` 39 项）。
+  由上层如实报告，**绝不默认成"已完成"或"未知"**（`test_collection_status.mjs` 40 项）。
 - 中间档以前是**根本不存在**的：备份任务表 8 项、状态词表两档、存档类别名直接写内部说法
   （`书籍 · 已标记`、`电影 · do`）。现在任务表 11 项、类别名 `书籍 · 读过 / 书籍 · 在读`。
 
@@ -58,12 +58,16 @@ music-wish music-do music-collect notes broadcasts
 ### 1.3 交付时再筛：只影响这一次的文件
 
 备份链路与单类别链路在交付前都会问一次「要导出哪些收藏状态」（默认全勾）。
-`filterItemsByCollectionStatus()` 返回**新数组**，`state.items` 与断点存档键一个字节都不改：
+筛选只作用于**交付副本**：`filterItemsByCollectionStatus()` / `applyStatusFilterToGroups()`
+返回的是新数组、新 Map，`state.items` 与断点存档键一个字节都不改。
 
-- `E2E.83`：交付只留 想读+读过 → 不重抓（详情页请求数不变）、存档键与内容逐条相同、
-  六种格式产物共用同一份筛后集合（不可能只有某一种漏筛）。
+- `E2E.83`：交付只留 想读+读过 → 不重抓（详情页请求数不变）、存档键与内容逐条相同，
+  并且**逐产物核对**：表格 CSV、JSON、XLSX 内层 XML、Notion 交付物、Obsidian Markdown
+  里都不许残留被筛掉的状态（本轮连内层 zip 都解开来查，之前只对了四种）。
+- `E2E.87`：**单类别导出**这条独立链路同样要过筛选——这是自查时补的用例，
+  补上它才发现那条路上藏着一个会让整次导出报"运行失败"的崩溃（见 §5b 第 4 条）。
 - `E2E.86`：`MANIFEST.json` 新增 `statusFilter {fetch, export, stats}`，README.txt 同时写出
-  「抓取时选择：…」「交付时再筛：…」「不会改动本地存档」——导出说明能自证。
+  「抓取时选择…」「交付时再筛…」「不会改动本地存档」——导出说明能自证。
 
 ### 1.4 「这一档我本来就没标东西」不等于抓取失败
 
@@ -128,7 +132,7 @@ music-wish music-do music-collect notes broadcasts
 
 ### 3.2 `docs/REAL_PAGE_CHECKLIST.md`（新增，由 `npm run docs:checklist` 生成）
 
-3×3 状态 × URL、逐媒体字段、交付端逐项，共 **117 行**，结论栏一律「未验证」。
+3×3 状态 × URL、逐媒体字段、交付端逐项，共 **120 行**，结论栏一律「未验证」。
 生成器从字段表与状态模型取真源（夹具来源计数、断言总数都是数出来的，不是写死的），
 所以清单不会变成一份"永远写着已验证"的假文档。`--check` 模式已进 `npm run lint` 链路。
 
@@ -157,13 +161,33 @@ music-wish music-do music-collect notes broadcasts
 | `src/notion-schema.mjs` | 三档状态词表 + 在读/在看/在听视图 |
 | `tools/gen-real-page-checklist.mjs` | **新增**：真机复验清单生成器 |
 | `tools/check-bundle-modules.mjs` | 新增接线声明与产物符号 |
-| `test_collection_status.mjs` / `test_diagnostic_privacy.mjs` | **新增**：39 / 14 项 |
-| `test_dedupe.mjs` `test_backup_plan.mjs` `test_dialog.mjs` `test_e2e.mjs` | §二 10 个用例、11 任务向量、必填校验、§一 的 7 个新场景（E2E.80–86） |
+| `test_collection_status.mjs` / `test_diagnostic_privacy.mjs` | **新增**：40 / 14 项 |
+| `test_dedupe.mjs` `test_backup_plan.mjs` `test_dialog.mjs` `test_e2e.mjs` | §二 10 个用例、11 任务向量、必填校验、§一 的 8 个新场景（E2E.80–87）、存档往返 R.1~R.6 |
 | `tests/fixtures/e2e/backup-{book,movie,music}-do.html` | **新增** `/do` 列表页夹具（含零条目页） |
 | `tests/fixtures/PROVENANCE.json` | **新增**：40 份夹具逐个登记来源，真实抓包 0 份 |
 | `README.md` `CHANGELOG.md` `docs/NOTION_SCHEMA.md` | 三档状态、两处筛选、隐私口径全部对齐；旧的两档说法已清掉 |
 
 ---
+
+## 5b. 自查补修（同轮内，逐条对着代码复核后抓出来的谎报）
+
+写完报告我按"这套东西交出去会不会骗人"重新过了一遍代码，抓到 6 处，全部修掉：
+
+| # | 问题 | 为什么会漏 | 修法 |
+| --- | --- | --- | --- |
+| 1 | **`MANIFEST.incomplete` 谎报完整备份**：判据只看 `failed/partial/skipped`，撞上登录墙或中途停止时后面的档停在 `pending`，清单仍写"没有未完成的环节" | 单测与 E2E 都是拿"失败"当样本，没有一样本叫"没轮到" | 判据改为"有没有任务行不是 `done`"；补 R.6 钉住六种状态的判定矩阵 |
+| 2 | **存档往返丢 `emptyConfirmed`**：任务表合并逻辑内联在油猴脚本里，跨页面续跑会把"这一档本来就是空的"重判成抓取失败 | 内联代码没有单测入口 | 抽成 `restoreBackupTasks()` 纯函数 + R.1~R.5（含 v2.3 老存档补齐、记账保留、脏计数收敛） |
+| 3 | **续跑会继承存档里的 URL**：running 任务直接拿 `task.url` 再发一次，若存档来自别的账号或旧模板就会跨账号抓 | 只在真机改版/换号时触发 | 只继承"同站点同路径"的 URL，否则按当前定义重建（R.3） |
+| 4 | **单类别导出会整次报"运行失败"**：`describeStatusFilter` 只认清单戳记的 `{codes,labels}` 形状，装配层传的是当场勾选的 `['wish','collect']` 数组 → `Cannot read properties of undefined (reading 'length')` | **这条路径此前零测试覆盖**，报告里"备份链路与单类别链路都有"当时只是代码事实、不是测过的事实 | 函数改为两种形状都接住 + 空选择/全选文案区分；新增 `E2E.87` 端到端钉住；H.9 单测钉形状 |
+| 5 | **「直接打包上次的结果」自称三档都抓过** | repack 走的是 `statusesOfAll()` 占位 | repack 的 `fetch` 按存档里真正 `done` 的档推导，清单新增 `repackOnly`，README 改写「本轮没有抓取 / 存档里的收藏状态」 |
+| 6 | **`backupIncludeFromStatuses` 被 import 却没被调用**（tree-shake 掉），"默认全选"存在第二套写法 | 接线检查一个模块只查一个符号 | 检查升级为多符号；`defaultBackupInclude()` 改为复用推导，去掉重复 |
+
+顺带：单类别导出的完成提示现在同时给出「本次交付条目数 / 按收藏状态筛掉几条 / 原始条目数 / 其中几条抓取失败」——
+以前只报存档条数，筛过之后那个数字是偏大的；`日记 · 日记` 这类内部拼法也一并清掉。
+
+这一轮的教训写进了 `AGENTS.md`：**"代码里有"和"测过"是两件事**。报告里我先前那句
+"备份链路与单类别链路都有"就是只核了前者。
+
 
 ## 6. 没做到 / 下一轮该做
 
