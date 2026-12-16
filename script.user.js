@@ -4831,7 +4831,9 @@ var doubanExporter = (() => {
         { name: "\u5C01\u9762", id: "cover", type: "url" },
         { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
         { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
-        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        // 真实存在但本轮没做：书页有 `summary-rating`（评分人数），解析器还没接。
+        { name: "\u8BC4\u5206\u4EBA\u6570", id: "ratingCount", available: false, reason: "\u4E66\u9875\u6709\u8BC4\u5206\u4EBA\u6570\uFF0C\u4F46\u89E3\u6790\u5668\u672C\u8F6E\u672A\u63A5\u5165\uFF1B\u4E0D\u7528\u4F30\u7B97\u503C\u4EE3\u66FF" }
       ]
     },
     movie: {
@@ -4864,7 +4866,8 @@ var doubanExporter = (() => {
         { name: "\u6D77\u62A5", id: "cover", type: "url" },
         { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
         { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
-        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        { name: "\u83B7\u5956\u8BB0\u5F55", id: "awards", available: false, reason: "\u5728 /movie/xxx/awards \u5B50\u9875\uFF0C\u9700\u8981\u53E6\u4E00\u6B21\u8BF7\u6C42\u4E0E\u65B0\u7684\u89E3\u6790\u5206\u652F" }
       ]
     },
     music: {

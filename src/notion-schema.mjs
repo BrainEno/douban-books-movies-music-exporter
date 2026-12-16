@@ -93,6 +93,8 @@ export const NOTION_SCHEMAS = {
       { name: '豆瓣链接', id: 'link', type: 'url', required: true },
       { name: '我的简评', id: 'comment' },
       { name: '标记日期', id: 'markedAt' },
+      // 真实存在但本轮没做：书页有 `summary-rating`（评分人数），解析器还没接。
+      { name: '评分人数', id: 'ratingCount', available: false, reason: '书页有评分人数，但解析器本轮未接入；不用估算值代替' }
     ],
   },
   movie: {
@@ -126,6 +128,7 @@ export const NOTION_SCHEMAS = {
       { name: '豆瓣链接', id: 'link', type: 'url', required: true },
       { name: '我的简评', id: 'comment' },
       { name: '标记日期', id: 'markedAt' },
+      { name: '获奖记录', id: 'awards', available: false, reason: '在 /movie/xxx/awards 子页，需要另一次请求与新的解析分支' }
     ],
   },
   music: {
