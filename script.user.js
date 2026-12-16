@@ -175,6 +175,22 @@ var doubanExporter = (() => {
     { id: "summary", label: "\u6458\u8981 / Summary", spreadsheetKey: "summary", notionKey: "Summary" },
     { id: "cover", label: "\u5C01\u9762\u94FE\u63A5 / Cover URL", spreadsheetKey: "cover", notionKey: "Cover URL" },
     { id: "link", label: "\u6761\u76EE\u94FE\u63A5 / Douban URL", spreadsheetKey: "link", notionKey: "Douban URL" },
+    // 第 9 轮 §二：详情页真正能拿到、但原来根本没进模型的字段。
+    // 电影拆成 导演 / 编剧 / 主演 三个角色（旧实现只有笼统「创作者」，
+    // 于是"编剧"列着导演的名字、"主演"永远空）；书页有 装帧/页数/丛书；
+    // 音乐页有 介质/唱片数；IMDb 单列，不再和 ISBN/条形码挤在「identifier」里。
+    { id: "originalTitle", appliesTo: ["book"], label: "\u539F\u4F5C\u540D / Original Title", spreadsheetKey: "originalTitle", notionKey: "Original Title" },
+    { id: "language", appliesTo: ["movie"], label: "\u8BED\u8A00 / Language", spreadsheetKey: "language", notionKey: "Language" },
+    { id: "director", appliesTo: ["movie"], label: "\u5BFC\u6F14 / Director", spreadsheetKey: "director", notionKey: "Director" },
+    { id: "writers", appliesTo: ["movie"], label: "\u7F16\u5267 / Writer", spreadsheetKey: "writers", notionKey: "Writer" },
+    { id: "casts", appliesTo: ["movie"], label: "\u4E3B\u6F14 / Cast", spreadsheetKey: "casts", notionKey: "Cast" },
+    { id: "imdb", appliesTo: ["movie"], label: "IMDb \u7F16\u53F7 / IMDb ID", spreadsheetKey: "imdb", notionKey: "IMDb ID" },
+    { id: "binding", appliesTo: ["book"], label: "\u88C5\u5E27 / Binding", spreadsheetKey: "binding", notionKey: "Binding" },
+    { id: "pages", appliesTo: ["book"], label: "\u9875\u6570 / Pages", spreadsheetKey: "pages", notionKey: "Pages" },
+    { id: "series", appliesTo: ["book"], label: "\u4E1B\u4E66 / Series", spreadsheetKey: "series", notionKey: "Series" },
+    { id: "edition", appliesTo: ["book"], label: "\u7248\u6B21 / Edition", spreadsheetKey: "edition", notionKey: "Edition" },
+    { id: "medium", appliesTo: ["music"], label: "\u4ECB\u8D28 / Format", spreadsheetKey: "medium", notionKey: "Format" },
+    { id: "discCount", appliesTo: ["music"], label: "\u5531\u7247\u6570 / Discs", spreadsheetKey: "discCount", notionKey: "Discs" },
     { id: "subjectId", label: "\u6761\u76EEID / Subject ID", spreadsheetKey: "subjectId", notionKey: "Subject ID" },
     { id: "rawInfo", label: "\u539F\u59CB\u4FE1\u606F / Raw Info", spreadsheetKey: "rawInfo", notionKey: "Raw Info" },
     { id: "encodingStatus", label: "\u7F16\u7801\u72B6\u6001 / Encoding Status", spreadsheetKey: "encodingStatus", notionKey: "Encoding Status" },
@@ -210,8 +226,10 @@ var doubanExporter = (() => {
   function effectiveSchema(options) {
     const includeNote = Boolean(options && options.includeNoteFields);
     const includeBroadcast = Boolean(options && options.includeBroadcastFields);
-    if (!includeNote && !includeBroadcast) return FIELD_SCHEMA;
-    const merged = FIELD_SCHEMA.concat(
+    const medias = options && options.medias ? new Set(options.medias) : null;
+    const scoped = medias ? FIELD_SCHEMA.filter((f) => !f.appliesTo || f.appliesTo.some((m) => medias.has(m))) : FIELD_SCHEMA;
+    if (!includeNote && !includeBroadcast) return scoped;
+    const merged = scoped.concat(
       includeNote ? NOTE_FIELD_SCHEMA : [],
       includeBroadcast ? BROADCAST_FIELD_SCHEMA : []
     );
@@ -274,11 +292,21 @@ var doubanExporter = (() => {
       options && options.columnLabels
     );
   }
-  function reconcileProfileFields(profileFields, allowedIds, groups = []) {
+  var EXHAUSTIVE_PLAN_RATIO = 0.6;
+  var CONTENT_ESSENTIAL_FIELD_IDS = ["bodyMarkdown", "publishedAt"];
+  function reconcileProfileFields(profileFields, allowedIds, groups = [], options = {}) {
     const allowed = new Set(allowedIds || []);
     const declared = new Set([...profileFields || []].filter((id) => allowed.has(id)));
+    if (!declared.size) return { fields: /* @__PURE__ */ new Set(), filled: [], partial: [], omitted: [], exhaustive: false };
     const result = new Set(declared);
+    const covered = /* @__PURE__ */ new Set();
     const filled = [];
+    const omitted = [];
+    let filledPartial;
+    const baseline = new Set(options.baselineIds || FIELD_SCHEMA.map((f) => f.id));
+    const baselineKnown = [...baseline].filter((id) => allowed.has(id) || declared.has(id));
+    const hit = [...declared].filter((id) => baseline.has(id)).length;
+    const exhaustive = baseline.size > 0 && declared.size > 0 && hit / Math.max(1, baselineKnown.length || baseline.size) >= (options.ratio || EXHAUSTIVE_PLAN_RATIO);
     const idSets = groups.map((g) => new Set(g && g.ids || []));
     groups.forEach((group, index) => {
       const ids = [...group && group.ids ? group.ids : []].filter((id) => allowed.has(id));
@@ -291,10 +319,25 @@ var doubanExporter = (() => {
       const exclusive = ids.filter((id) => !shared.has(id));
       const probe = exclusive.length ? exclusive : ids;
       if (probe.some((id) => declared.has(id))) return;
-      for (const id of ids) result.add(id);
+      if (!exhaustive) {
+        const fresh = ids.filter((id) => !covered.has(id));
+        const essential = fresh.filter((id) => CONTENT_ESSENTIAL_FIELD_IDS.includes(id));
+        const rest = fresh.filter((id) => !essential.includes(id));
+        for (const id of essential) {
+          result.add(id);
+          covered.add(id);
+        }
+        if (essential.length) (filledPartial ||= []).push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids: essential });
+        if (rest.length) omitted.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids: rest });
+        return;
+      }
+      for (const id of ids) {
+        result.add(id);
+        covered.add(id);
+      }
       filled.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids });
     });
-    return { fields: result, filled };
+    return { fields: result, filled, partial: filledPartial || [], omitted, exhaustive };
   }
   function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
@@ -375,13 +418,13 @@ var doubanExporter = (() => {
     return `${resolveItemMediaType(item)}:${item && item.subjectId ? item.subjectId : item && item.link ? item.link : ""}`;
   }
   var FETCH_STATUS_RANK = { pending: 0, failed: 1, completed: 2 };
-  function fetchStatusRank(item) {
+  function itemFetchRank(item) {
     const status = String(item && item.fetchStatus || "").toLowerCase();
     return status in FETCH_STATUS_RANK ? FETCH_STATUS_RANK[status] : -1;
   }
   function shouldReplaceStateItem(oldItem, newItem) {
-    const rankOld = fetchStatusRank(oldItem);
-    const rankNew = fetchStatusRank(newItem);
+    const rankOld = itemFetchRank(oldItem);
+    const rankNew = itemFetchRank(newItem);
     if (rankNew !== rankOld) return rankNew > rankOld;
     const hasDetailOld = String(oldItem && (oldItem.title || oldItem.link) || "") !== "";
     const hasDetailNew = String(newItem && (newItem.title || newItem.link) || "") !== "";
@@ -1986,6 +2029,124 @@ var doubanExporter = (() => {
     });
   }
 
+  // src/fetch-status.mjs
+  var FETCH_STATUSES = Object.freeze(["pending", "running", "completed", "failed", "skipped"]);
+  var FETCH_STATUS_MEANING = Object.freeze({
+    pending: "\u5DF2\u767B\u8BB0\uFF0C\u5C1A\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF08\u6392\u961F\u4E2D\u6216\u672C\u8F6E\u672A\u5F00\u59CB\uFF09",
+    running: "\u8BE6\u60C5\u9875\u8BF7\u6C42\u5DF2\u53D1\u51FA\u4F46\u672C\u8F6E\u672A\u7ED3\u675F\uFF08\u5237\u65B0/\u5173\u95ED\u540E\u89C6\u4E3A\u672A\u5B8C\u6210\uFF0C\u7EED\u6293\u4F1A\u91CD\u6765\uFF09",
+    completed: "\u8BE6\u60C5\u9875\u5DF2\u6293\u53D6\u4E14\u89E3\u6790\u6210\u529F\uFF0C\u5143\u6570\u636E\u53EF\u4FE1",
+    failed: "\u8BE6\u60C5\u9875\u6293\u53D6\u6216\u89E3\u6790\u5931\u8D25\uFF0C\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF1B\u7EDD\u4E0D\u7528\u7A7A\u503C\u5192\u5145\u6210\u529F",
+    skipped: "\u672C\u8F6E\u6309\u7528\u6237\u9009\u62E9\u53EA\u5907\u4EFD\u5217\u8868\u9875\uFF0C\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF1B\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\uFF0C\u4E0D\u662F\u6545\u969C"
+  });
+  var FETCH_STATUS_LABELS = Object.freeze({
+    pending: "\u5F85\u8865\u6293\u8BE6\u60C5",
+    running: "\u8865\u6293\u4E2D",
+    completed: "\u5DF2\u8865\u8BE6\u60C5",
+    failed: "\u8865\u6293\u5931\u8D25",
+    skipped: "\u4EC5\u5217\u8868\u9875\uFF08\u672A\u8865\u8BE6\u60C5\uFF09"
+  });
+  var FETCH_STATUS_RANK2 = Object.freeze({
+    unknown: -1,
+    running: 0,
+    pending: 0,
+    skipped: 1,
+    failed: 2,
+    completed: 3
+  });
+  function normalizeFetchStatus(value) {
+    const v = String(value || "").trim().toLowerCase();
+    return FETCH_STATUSES.includes(v) ? v : "pending";
+  }
+  function fetchStatusLabel(value) {
+    return FETCH_STATUS_LABELS[normalizeFetchStatus(value)];
+  }
+  function fetchStatusRank(value) {
+    const v = normalizeFetchStatus(value);
+    return FETCH_STATUS_RANK2[v] ?? -1;
+  }
+  function isDetailFetched(item) {
+    return normalizeFetchStatus(item && item.fetchStatus) === "completed";
+  }
+  function isDetailEnrichable(item) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    return media !== "note" && media !== "broadcast";
+  }
+  function markEnrichmentSkipped(items, reason = "enrich_off") {
+    let changed = 0;
+    for (const item of items || []) {
+      if (!item || !isDetailEnrichable(item)) continue;
+      const status = normalizeFetchStatus(item.fetchStatus);
+      if (status === "completed" || status === "failed") continue;
+      item.fetchStatus = "skipped";
+      item.fetchSkipReason = reason;
+      changed += 1;
+    }
+    return changed;
+  }
+  function markEnrichmentRunning(item) {
+    if (!item || !isDetailEnrichable(item)) return false;
+    if (isDetailFetched(item)) return false;
+    item.fetchStatus = "running";
+    return true;
+  }
+  function summarizeDetailStatuses(items) {
+    return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
+  }
+  function summarizeFetchStatuses(items) {
+    const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
+    const reasons = /* @__PURE__ */ new Map();
+    let total = 0;
+    for (const item of items || []) {
+      if (!item) continue;
+      total += 1;
+      const raw = String(item.fetchStatus || "").trim().toLowerCase();
+      const key = FETCH_STATUSES.includes(raw) ? raw : "unknown";
+      counts[key] += 1;
+      if (key === "failed") {
+        const reason = String(item.fetchError || "\u672A\u8BB0\u5F55\u539F\u56E0").replace(/\s+/g, " ").slice(0, 120);
+        reasons.set(reason, (reasons.get(reason) || 0) + 1);
+      }
+    }
+    const attempted = counts.completed + counts.failed + counts.running;
+    return {
+      counts,
+      total,
+      attempted,
+      // 成功率只对"真的发过请求"的条目算；把没抓的算进分母等于自证失败
+      successRate: attempted ? counts.completed / attempted : null,
+      listOnly: counts.skipped,
+      topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
+      balanced: counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total
+    };
+  }
+  function fetchStatusNote(summary) {
+    if (!summary) return "";
+    const parts = [];
+    if (summary.listOnly) {
+      parts.push(
+        `${summary.listOnly} \u4E2A\u6761\u76EE\u7684\u5143\u6570\u636E\u4E3A\u7A7A\uFF0C\u662F\u56E0\u4E3A\u672C\u8F6E\u53EA\u5907\u4EFD\u4E86\u5217\u8868\u9875\uFF08\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF09\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002\u518D\u8DD1\u4E00\u6B21\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\u5373\u53EF\u589E\u91CF\u8865\u9F50\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002`
+      );
+    }
+    if (summary.counts.failed) {
+      parts.push(
+        `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
+      );
+    }
+    if (summary.counts.pending || summary.counts.running) {
+      parts.push(
+        `${summary.counts.pending + summary.counts.running} \u4E2A\u6761\u76EE\u8FD8\u6CA1\u6293\u5B8C\uFF08\u6392\u961F\u4E2D\u6216\u88AB\u4E2D\u65AD\uFF09\uFF0C\u4E0B\u6B21\u8FD0\u884C\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
+      );
+    }
+    return parts.join(" ");
+  }
+  function formatFetchSummary(summary) {
+    if (!summary) return "";
+    const c = summary.counts;
+    const rate = summary.successRate === null ? "\u2014" : `${Math.round(summary.successRate * 100)}%`;
+    return `\u5DF2\u8865\u8BE6\u60C5 ${c.completed} / \u8865\u6293\u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865\u6293 ${c.pending + c.running}\uFF08\u53D1\u8FC7\u8BF7\u6C42\u7684\u6761\u76EE\u6210\u529F\u7387 ${rate}\uFF0C\u5171 ${summary.total} \u6761\uFF09`;
+  }
+
   // src/backup-plan.mjs
   var BACKUP_TASKS = Object.freeze({
     BOOK_COLLECT: "book-collect",
@@ -2142,6 +2303,15 @@ var doubanExporter = (() => {
       byMedia[media] = (byMedia[media] || 0) + 1;
     }
     const failedItems = items.filter((i) => i && i.fetchStatus === "failed").length;
+    const fetchAccounting = summarizeDetailStatuses(items);
+    const fetchSubjects = items.filter((i) => i && i.media !== "note" && i.media !== "broadcast" && i.mediaType !== "note" && i.mediaType !== "broadcast");
+    const fetchByMediaType = {};
+    for (const media of ["book", "movie", "music"]) {
+      const list = fetchSubjects.filter((i) => (i.media || i.mediaType) === media);
+      if (!list.length) continue;
+      const acc = summarizeFetchStatuses(list);
+      fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
+    }
     const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === "broadcast" || i.media === "note")).length;
     return {
       kind: "douban-personal-export",
@@ -2165,6 +2335,23 @@ var doubanExporter = (() => {
         fetchFailed: failedItems,
         undated: undatedItems
       },
+      // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
+      fetchStatus: {
+        counts: fetchAccounting.counts,
+        scope: "subject-detail",
+        excludedRows: (input.items || []).length - fetchAccounting.total,
+        total: fetchAccounting.total,
+        attempted: fetchAccounting.attempted,
+        successRate: fetchAccounting.successRate,
+        summaryLine: formatFetchSummary(fetchAccounting),
+        note: fetchStatusNote(fetchAccounting),
+        byMedia: fetchByMediaType,
+        topFailureReasons: fetchAccounting.topReasons.map(([reason, count]) => ({ reason, count }))
+      },
+      // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
+      // 而不是半年后靠猜（任务书 §七-3）。
+      enrichment: input.enrichment || null,
+      dedupe: input.dedupe || null,
       tasks: tasks.map((t) => ({
         key: t.key,
         label: t.label,
@@ -2186,7 +2373,11 @@ var doubanExporter = (() => {
         finishedAt: t.finishedAt || null
       })),
       // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0,
+      // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
+      // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
+      // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
+      // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
+      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
       warnings: input.errors || [],
       files: []
     };
@@ -2278,6 +2469,32 @@ var doubanExporter = (() => {
     lines.push("\u6293\u53D6\u60C5\u51B5");
     for (const t of manifest.tasks || []) {
       lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}`);
+    }
+    const acct = manifest.fetchStatus;
+    if (acct) {
+      lines.push("\u8BE6\u60C5\u9875\u8865\u6293");
+      lines.push(`  ${acct.summaryLine}`);
+      for (const [media, c] of Object.entries(acct.byMedia || {})) {
+        lines.push(`  ${media}: \u5DF2\u8865 ${c.completed} / \u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865 ${c.pending + c.running}\uFF08\u5171 ${c.total}\uFF09`);
+      }
+      if (acct.note) lines.push(`  \u8BF4\u660E\uFF1A${acct.note}`);
+      if ((acct.topFailureReasons || []).length) {
+        lines.push("  \u5931\u8D25\u539F\u56E0\uFF1A");
+        for (const r of acct.topFailureReasons) lines.push(`    \xB7 ${r.count} \xD7 ${r.reason}`);
+      }
+      lines.push("");
+    }
+    if (manifest.enrichment && manifest.enrichment.enabled === false) {
+      lines.push(`\u6CE8\u610F\uFF1A\u672C\u8F6E\u6309\u9009\u62E9**\u6CA1\u6709\u8BF7\u6C42\u8BE6\u60C5\u9875**\uFF08\u539F\u56E0\uFF1A${manifest.enrichment.reason || "\u672A\u52FE\u9009\u8865\u6293"}\uFF09\u3002`);
+      lines.push("     \u6240\u4EE5\u300C\u4F5C\u8005 / \u51FA\u7248\u793E / ISBN / \u56FD\u5BB6 / \u8BC4\u5206 / \u5C01\u9762 / \u6458\u8981\u300D\u7B49\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\u884C\u4E3A\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002");
+      lines.push("     \u8981\u8865\u9F50\uFF1A\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002");
+      lines.push("");
+    }
+    if (manifest.dedupe) {
+      const d = manifest.dedupe;
+      lines.push("\u53BB\u91CD\u4E0E\u51B2\u7A81");
+      lines.push(`  \u540C ID \u5408\u5E76 ${d.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${d.sameTitleGroups} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${d.conflicts} \u9879\uFF08\u8BE6\u89C1 reports/dedupe-report.md\uFF09`);
+      lines.push("");
     }
     lines.push("");
     if (manifest.incomplete) {
@@ -4219,6 +4436,892 @@ var doubanExporter = (() => {
     };
   }
 
+  // src/dedupe.mjs
+  var STATUS_RANK = Object.freeze({
+    book: Object.freeze({ \u60F3\u8BFB: 1, \u5728\u8BFB: 2, \u8BFB\u8FC7: 3 }),
+    movie: Object.freeze({ \u60F3\u770B: 1, \u770B\u8FC7: 2 }),
+    music: Object.freeze({ \u60F3\u542C: 1, \u542C\u8FC7: 2 })
+  });
+  function isStatusValidForMedia(media, status) {
+    const table = STATUS_RANK[String(media || "").toLowerCase()];
+    const value = String(status || "").trim();
+    if (!value) return true;
+    if (!table) return true;
+    return Object.prototype.hasOwnProperty.call(table, value);
+  }
+  function statusRank(media, status) {
+    const table = STATUS_RANK[String(media || "").toLowerCase()];
+    const value = String(status || "").trim();
+    if (!table) return -1;
+    return Object.prototype.hasOwnProperty.call(table, value) ? table[value] : -1;
+  }
+  function subjectIdFromLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    const m = raw.match(/\/(?:subject|movie|music|book)\/(\d{5,})(?=[/?#]|$)/);
+    return m ? m[1] : "";
+  }
+  function normalizeSubjectLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    return raw.split("#")[0].split("?")[0].replace(/\/+$/, "");
+  }
+  function dedupeKey(item) {
+    if (!item) return "";
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const id = String(item.subjectId || subjectIdFromLink(item.link) || "").trim();
+    if (id) return `${media}#id:${id}`;
+    const link = normalizeSubjectLink(item.link);
+    if (link) return `${media}#url:${link}`;
+    return "";
+  }
+  function normalizeTitle(title) {
+    return String(title || "").trim().toLowerCase().replace(/[《》【】\[\]()（）"'’‘“”，,。．·、!！?？:：;;\s\-—_~]/g, "");
+  }
+  var USER_DATA_FIELDS = ["myRating", "comment", "markedAt"];
+  var METADATA_FIELDS = [
+    "creators",
+    "author",
+    "countryOrRegion",
+    "doubanRating",
+    "dateText",
+    "year",
+    "publisherOrStudio",
+    "identifier",
+    "price",
+    "genre",
+    "summary",
+    "cover",
+    "intro",
+    "rawInfo",
+    "title",
+    "link",
+    "isbn",
+    "binding",
+    "edition",
+    "originalTitle",
+    "subtitle"
+  ];
+  function isEmpty(value) {
+    return value === void 0 || value === null || String(value).trim() === "";
+  }
+  function mergeSameIdItem(existing, incoming) {
+    const media = String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase();
+    const conflicts = [];
+    const keepRank = fetchStatusRank(existing.fetchStatus);
+    const inRank = fetchStatusRank(incoming.fetchStatus);
+    const winner = inRank > keepRank ? incoming : existing;
+    const loser = winner === incoming ? existing : incoming;
+    const merged = { ...loser, ...pruneEmpty(winner) };
+    merged.media = media || merged.media;
+    merged.fetchStatus = normalizeFetchStatus(winner.fetchStatus);
+    if (merged.fetchStatus === "completed") {
+      merged.fetchError = "";
+    } else {
+      merged.fetchError = winner.fetchError || loser.fetchError || merged.fetchError || "";
+    }
+    merged.fetchAttempts = Math.max(Number(existing.fetchAttempts) || 0, Number(incoming.fetchAttempts) || 0);
+    const rankA = statusRank(media, existing.status);
+    const rankB = statusRank(media, incoming.status);
+    if (rankA >= 0 && rankB >= 0 && existing.status !== incoming.status) {
+      merged.status = rankB > rankA ? incoming.status : existing.status;
+      conflicts.push({
+        kind: "status",
+        media,
+        subjectId: existing.subjectId || incoming.subjectId || "",
+        title: existing.title || incoming.title || "",
+        values: [existing.status, incoming.status],
+        decision: merged.status,
+        rule: "terminal-status-wins"
+      });
+    } else if (rankB > rankA && !isEmpty(incoming.status)) {
+      merged.status = incoming.status;
+    } else if (isEmpty(merged.status)) {
+      merged.status = existing.status || incoming.status || "";
+    }
+    for (const field of USER_DATA_FIELDS) {
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (String(a).trim() === String(b).trim()) {
+        merged[field] = a;
+        continue;
+      }
+      if (field === "markedAt") {
+        const ta = Date.parse(String(a)) || Infinity;
+        const tb = Date.parse(String(b)) || Infinity;
+        merged[field] = tb < ta ? b : a;
+        conflicts.push({
+          kind: "markedAt",
+          media,
+          subjectId: merged.subjectId || "",
+          title: merged.title || "",
+          values: [a, b],
+          decision: merged[field],
+          rule: "earliest-mark-wins"
+        });
+        continue;
+      }
+      merged[field] = a;
+      conflicts.push({
+        kind: field,
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: [a, b],
+        decision: a,
+        rule: "keep-existing-needs-review"
+      });
+    }
+    for (const field of METADATA_FIELDS) {
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) merged[field] = b;
+      else if (!isEmpty(a)) merged[field] = a;
+      if (isEmpty(merged[field])) merged[field] = winner[field] ?? "";
+    }
+    if (isEmpty(merged.cover)) merged.cover = existing.cover || incoming.cover || "";
+    if (isEmpty(merged.link)) merged.link = existing.link || incoming.link || "";
+    if (isEmpty(merged.title)) merged.title = existing.title || incoming.title || "";
+    const sources = [
+      ...asArray(existing.dedupeMergedFrom),
+      ...asArray(incoming.dedupeMergedFrom),
+      existing.source,
+      incoming.source
+    ].filter(Boolean);
+    merged.dedupeMergedFrom = [...new Set(sources)];
+    return { item: merged, conflicts };
+  }
+  function asArray(v) {
+    return Array.isArray(v) ? v : v ? [v] : [];
+  }
+  function pruneEmpty(obj) {
+    const out = {};
+    for (const [k, v] of Object.entries(obj || {})) if (!isEmpty(v)) out[k] = v;
+    return out;
+  }
+  function dedupeItems(items) {
+    const byKey = /* @__PURE__ */ new Map();
+    const anon = [];
+    const conflicts = [];
+    const mergeTally = /* @__PURE__ */ new Map();
+    let mergedCount = 0;
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const item = { ...raw };
+      if (!item.subjectId && item.link) {
+        const id = subjectIdFromLink(item.link);
+        if (id) item.subjectId = id;
+      }
+      const key = dedupeKey(item);
+      if (!key) {
+        anon.push(item);
+        continue;
+      }
+      if (!byKey.has(key)) {
+        byKey.set(key, item);
+        continue;
+      }
+      const prev = byKey.get(key);
+      const { item: merged, conflicts: c } = mergeSameIdItem(prev, item);
+      byKey.set(key, merged);
+      conflicts.push(...c);
+      mergedCount += 1;
+      const tally = mergeTally.get(key) || { count: 1, media: "", title: "", subjectId: "", statuses: [], sources: [] };
+      tally.count += 1;
+      tally.media = merged.media || tally.media;
+      tally.title = merged.title || tally.title;
+      tally.subjectId = merged.subjectId || tally.subjectId;
+      tally.statuses.push(prev.status, item.status);
+      tally.sources.push(...merged.dedupeMergedFrom || []);
+      mergeTally.set(key, tally);
+    }
+    const kept = [...byKey.values(), ...anon];
+    const titleGroups = /* @__PURE__ */ new Map();
+    for (const item of kept) {
+      const t = normalizeTitle(item.title);
+      if (!t) continue;
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      const gk = `${media}|${t}`;
+      if (!titleGroups.has(gk)) titleGroups.set(gk, []);
+      titleGroups.get(gk).push(item);
+    }
+    const sameTitleGroups = [...titleGroups.values()].filter((g) => g.length > 1).map((g) => ({
+      media: String(resolveItemMediaType(g[0]) || "").toLowerCase(),
+      title: g[0].title,
+      subjectIds: g.map((x) => x.subjectId || "(\u65E0ID)"),
+      links: g.map((x) => x.link || ""),
+      statuses: g.map((x) => x.status || ""),
+      fetchStatuses: g.map((x) => normalizeFetchStatus(x.fetchStatus)),
+      markedAt: g.map((x) => x.markedAt || ""),
+      action: "kept-separate",
+      reason: "Subject ID \u4E0D\u540C\uFF1A\u53EF\u80FD\u662F\u4E0D\u540C\u7248\u672C/\u8BD1\u540D\uFF0C\u811A\u672C\u4E0D\u6309\u6807\u9898\u731C\u6D4B\u5408\u5E76"
+    }));
+    const statusViolations = [];
+    for (const item of kept) {
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      if (!isStatusValidForMedia(media, item.status)) {
+        statusViolations.push({
+          media,
+          subjectId: item.subjectId || "",
+          title: item.title || "",
+          status: item.status,
+          allowed: Object.keys(STATUS_RANK[media] || {})
+        });
+      }
+    }
+    const mergedGroups = [...mergeTally.entries()].map(([key, t]) => ({
+      key,
+      subjectId: t.subjectId,
+      title: t.title,
+      media: t.media,
+      mergedTimes: t.count - 1,
+      sources: [...new Set(t.sources.filter(Boolean))],
+      seenStatuses: [...new Set(t.statuses.filter(Boolean))],
+      status: t.statuses[t.statuses.length - 1] || "",
+      fetchStatus: normalizeFetchStatus(byKey.get(key) && byKey.get(key).fetchStatus)
+    }));
+    return {
+      items: kept,
+      report: {
+        inputCount: (items || []).length,
+        outputCount: kept.length,
+        mergedCount,
+        mergedGroups,
+        conflicts,
+        sameTitleGroups,
+        statusViolations,
+        unkeyedKept: anon.length
+      }
+    };
+  }
+  function renderDedupeReport(report, options = {}) {
+    const lines = [];
+    lines.push(`# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A \xB7 ${options.scope || "\u672C\u6B21\u5BFC\u51FA"}`);
+    lines.push("");
+    lines.push("- \u552F\u4E00\u952E\uFF1A`\u5A92\u4F53\u7C7B\u578B + Subject ID`\uFF08\u65E0 ID \u65F6\u9000\u5230\u89C4\u8303\u5316\u7684\u8C46\u74E3\u94FE\u63A5\uFF09\uFF1B**\u6807\u9898\u6C38\u4E0D\u53C2\u4E0E\u5408\u5E76**\u3002");
+    lines.push("- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002");
+    lines.push("");
+    lines.push(
+      `\u8F93\u5165 ${report.inputCount} \u6761 \u2192 \u8F93\u51FA ${report.outputCount} \u6761\uFF1B\u540C ID \u5408\u5E76 ${report.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${report.sameTitleGroups.length} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${report.conflicts.length} \u9879\uFF1B\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3 ${report.statusViolations.length} \u6761\uFF1B\u65E0 ID \u65E0\u94FE\u63A5\uFF08\u539F\u6837\u4FDD\u7559\uFF09${report.unkeyedKept} \u6761\u3002`
+    );
+    lines.push("");
+    if (report.mergedGroups.length) {
+      lines.push("## \u5DF2\u5408\u5E76\u7684\u540C ID \u6761\u76EE");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+      for (const g of report.mergedGroups) {
+        lines.push(
+          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.conflicts.length) {
+      lines.push("## \u5F85\u4EBA\u5DE5\u88C1\u5B9A\uFF08\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u540C\uFF09");
+      lines.push("");
+      lines.push("| \u5B57\u6BB5 | \u5A92\u4F53 | \u6807\u9898 | \u51B2\u7A81\u503C | \u672C\u6B21\u91C7\u7528 | \u89C4\u5219 |");
+      lines.push("| --- | --- | --- | --- | --- | --- |");
+      for (const c of report.conflicts) {
+        lines.push(
+          `| ${c.kind} | ${c.media} | ${cell(c.title)} | ${cell((c.values || []).join(" \u2194 "))} | ${cell(String(c.decision ?? ""))} | ${c.rule} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.sameTitleGroups.length) {
+      lines.push("## \u540C\u540D\u4F46 Subject ID \u4E0D\u540C\uFF08**\u6309\u8BBE\u8BA1\u4FDD\u7559\u591A\u6761**\uFF09");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406 |");
+      lines.push("| --- | --- | --- | --- | --- |");
+      for (const g of report.sameTitleGroups) {
+        lines.push(
+          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action} |`
+        );
+      }
+      lines.push("");
+      lines.push("\u8C46\u74E3\u4E0A\u540C\u540D\u6761\u76EE\u5F80\u5F80\u662F\u4E0D\u540C\u7248\u672C\uFF08\u7CBE\u88C5/\u5E73\u88C5/\u4E0D\u540C\u5E74\u4EE3\u8868\u8FF0/\u4E0D\u540C\u8BD1\u540D\uFF09\u3002\u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u731C\uFF0C\u786E\u8BA4\u662F\u540C\u4E00\u90E8\u4F5C\u54C1\u8BF7\u5728 Notion \u91CC\u624B\u52A8\u5408\u5E76\uFF0C\u6216\u544A\u8BC9\u6211\u6309\u4F60\u7684\u89C4\u5219\u52A0\u4E00\u6761\u767D\u540D\u5355\u3002");
+      lines.push("");
+    }
+    if (report.statusViolations.length) {
+      lines.push("## \u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\uFF08\u72B6\u6001\u8BCD\u4E0D\u5C5E\u4E8E\u8BE5\u5A92\u4F53\uFF0C\u5DF2\u539F\u6837\u4FDD\u7559\u5E76\u5217\u51FA\uFF09");
+      lines.push("");
+      for (const v of report.statusViolations) {
+        lines.push(`- ${v.media}\xB7${cell(v.title)}\uFF08${v.subjectId}\uFF09\u72B6\u6001\u300C${v.status}\u300D\u4E0D\u5728 ${v.allowed.join("/")} \u4E4B\u5185`);
+      }
+      lines.push("");
+    }
+    if (!report.mergedGroups.length && !report.conflicts.length && !report.sameTitleGroups.length && !report.statusViolations.length) {
+      lines.push("\u672C\u6B21\u672A\u53D1\u73B0\u91CD\u590D\u3001\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002");
+    }
+    return lines.join("\n");
+  }
+  function cell(text) {
+    return String(text === void 0 || text === null ? "" : text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+  }
+
+  // src/notion-schema.mjs
+  var KNOWN_IDS = new Set([
+    ...FIELD_SCHEMA,
+    ...NOTE_FIELD_SCHEMA,
+    ...BROADCAST_FIELD_SCHEMA
+  ].map((f) => f.id));
+  var TECHNICAL_FIELD_IDS = ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "rawInfo"];
+  var DIARY_BANNED_FIELD_IDS = [
+    "creators",
+    "author",
+    "countryOrRegion",
+    "doubanRating",
+    "myRating",
+    "identifier",
+    "publisherOrStudio",
+    "price",
+    "year",
+    "genre",
+    "dateText",
+    "cover",
+    "mediaType",
+    "status",
+    // 第 9 轮新拆出的角色/版本字段同样是"媒体的"，日记库里一概不许出现
+    "director",
+    "writers",
+    "casts",
+    "imdb",
+    "binding",
+    "pages",
+    "series",
+    "edition",
+    "medium",
+    "discCount"
+  ];
+  var NOTION_SCHEMAS = {
+    book: {
+      database: "\u8C46\u74E3\u4E66\u7C4D",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u4E66\u7C4D", type: "table", fields: ["title", "status", "myRating", "doubanRating", "author", "pubYear", "publisher"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "author", "myRating", "status"] },
+        { name: "\u60F3\u8BFB", type: "table", filter: { field: "status", equals: "\u60F3\u8BFB" }, fields: ["title", "author", "doubanRating", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        { name: "\u9605\u8BFB\u72B6\u6001", id: "status", required: true },
+        { name: "\u4F5C\u8005", id: "creators" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u51FA\u7248\u793E", id: "publisherOrStudio" },
+        { name: "\u51FA\u7248\u65E5\u671F", id: "dateText" },
+        { name: "\u51FA\u7248\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "ISBN", id: "identifier" },
+        { name: "\u539F\u4F5C\u540D", id: "originalTitle" },
+        { name: "\u88C5\u5E27", id: "binding" },
+        { name: "\u9875\u6570", id: "pages" },
+        { name: "\u4E1B\u4E66", id: "series" },
+        { name: "\u5185\u5BB9\u7B80\u4ECB", id: "summary" },
+        { name: "\u5C01\u9762", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+      ]
+    },
+    movie: {
+      database: "\u8C46\u74E3\u5F71\u89C6",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u5F71\u89C6", type: "table", fields: ["title", "status", "myRating", "doubanRating", "director", "casts", "year", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u6D77\u62A5\u5899", type: "gallery", cover: "cover", fields: ["title", "director", "myRating", "status"] },
+        { name: "\u60F3\u770B", type: "table", filter: { field: "status", equals: "\u60F3\u770B" }, fields: ["title", "director", "doubanRating", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        { name: "\u89C2\u770B\u72B6\u6001", id: "status", required: true },
+        // 导演/编剧/主演：解析器目前只给出笼统的"创作者"，拆三个角色要等真实页面样本确认选择器
+        // 第 9 轮：三个角色各自取 #info 里独立的 `<span class="pl">`，
+        // 不再把导演塞进「创作者」让"编剧=导演、主演=空"。
+        { name: "\u5BFC\u6F14", id: "director", role: "director" },
+        { name: "\u7F16\u5267", id: "writers", role: "writer" },
+        { name: "\u4E3B\u6F14", id: "casts", role: "cast" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u4E0A\u6620\u65E5\u671F", id: "dateText" },
+        { name: "\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "\u5236\u7247\u56FD\u5BB6/\u5730\u533A", id: "countryOrRegion" },
+        { name: "\u7C7B\u578B", id: "genre" },
+        { name: "\u8BED\u8A00", id: "language" },
+        { name: "IMDb", id: "imdb" },
+        { name: "\u5185\u5BB9\u7B80\u4ECB", id: "summary" },
+        { name: "\u6D77\u62A5", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+      ]
+    },
+    music: {
+      database: "\u8C46\u74E3\u97F3\u4E50",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u97F3\u4E50", type: "table", fields: ["title", "status", "myRating", "doubanRating", "artist", "publishDate", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "artist", "myRating", "status"] },
+        { name: "\u60F3\u542C", type: "table", filter: { field: "status", equals: "\u60F3\u542C" }, fields: ["title", "artist", "doubanRating", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u4E13\u8F91\u540D\u79F0", id: "title", required: true },
+        { name: "\u6536\u542C\u72B6\u6001", id: "status", required: true },
+        { name: "\u827A\u672F\u5BB6/\u8868\u6F14\u8005", id: "creators" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u5531\u7247\u5382\u724C", id: "publisherOrStudio" },
+        { name: "\u53D1\u884C\u65E5\u671F", id: "dateText" },
+        { name: "\u53D1\u884C\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "\u5531\u7247\u56FD\u5BB6/\u5730\u533A", id: "countryOrRegion" },
+        { name: "\u6D41\u6D3E", id: "genre" },
+        { name: "\u4ECB\u8D28", id: "medium" },
+        { name: "\u5531\u7247\u6570", id: "discCount" },
+        { name: "\u6761\u5F62\u7801", id: "identifier" },
+        { name: "\u66F2\u76EE\u5217\u8868", id: "tracklist", available: false, reason: '\u9700\u8981"\u6BCF\u9996\u6B4C\u4E00\u884C"\u7684\u6570\u636E\u6A21\u578B\uFF0C\u672C\u8F6E\u672A\u5B9E\u73B0\uFF0C\u5148\u4E0D\u62FF\u534A\u622A\u5B57\u7B26\u4E32\u51D1\u4E00\u5217' },
+        { name: "\u4E13\u8F91\u7B80\u4ECB", id: "summary" },
+        { name: "\u5C01\u9762", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+      ]
+    },
+    note: {
+      database: "\u8C46\u74E3\u65E5\u8BB0",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u65E5\u8BB0", type: "table", fields: ["title", "publishedAt", "tags"], sorts: [{ field: "publishedAt", direction: "desc" }] },
+        { name: "\u6309\u6807\u7B7E", type: "table", group: "tags", fields: ["title", "publishedAt"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "exportTime"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        // 正文走 Notion 页面内容块（buildNotionBlocks），不用页面属性：
+        // 属性有长度上限，长日记会被静默截断——任务书 §三 明确禁止。
+        { name: "\u6B63\u6587", id: "bodyMarkdown", asPageContent: true, required: true },
+        { name: "\u53D1\u5E03\u65F6\u95F4", id: "publishedAt", type: "date", required: true, isOriginalPublishTime: true },
+        { name: "\u8C46\u74E3\u539F\u6587\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6807\u7B7E", id: "tags" },
+        { name: "\u56FE\u7247\u94FE\u63A5", id: "images" },
+        { name: "\u89C6\u9891\u94FE\u63A5", id: "videos" },
+        { name: "\u5173\u8054\u6761\u76EE", id: "embeddedLinks" }
+      ]
+    },
+    broadcast: {
+      database: "\u8C46\u74E3\u5E7F\u64AD",
+      primaryKey: "broadcastId",
+      views: [
+        { name: "\u5168\u90E8\u5E7F\u64AD", type: "table", fields: ["activityLabel", "publishedAt", "bodyMarkdown"], sorts: [{ field: "publishedAt", direction: "desc" }] },
+        { name: "\u5E26\u5173\u8054\u6761\u76EE\u7684", type: "table", filter: { field: "subjectRef", notEmpty: true }, fields: ["activityLabel", "subjectRef", "publishedAt"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["broadcastId", "fetchStatus", "fetchError"] }
+      ],
+      fields: [
+        { name: "\u52A8\u6001\u7C7B\u578B", id: "activityLabel", required: true },
+        { name: "\u5E7F\u64AD\u65F6\u95F4", id: "publishedAt", type: "date", required: true, isOriginalPublishTime: true },
+        { name: "\u5185\u5BB9", id: "bodyMarkdown", asPageContent: true },
+        { name: "\u8F6C\u64AD\u6765\u6E90", id: "repost" },
+        { name: "\u5173\u8054\u6761\u76EE", id: "subjectRef" },
+        { name: "\u56FE\u7247\u94FE\u63A5", id: "images" },
+        { name: "\u89C6\u9891\u94FE\u63A5", id: "videos" },
+        { name: "\u5185\u5D4C\u94FE\u63A5", id: "embeddedLinks" },
+        { name: "\u53EF\u89C1\u8303\u56F4", id: "visibility" },
+        { name: "\u5E7F\u64AD\u94FE\u63A5", id: "link", type: "url", required: true }
+      ]
+    }
+  };
+  var TECHNICAL_NAMES = {
+    subjectId: "\u6761\u76EEID",
+    broadcastId: "\u5E7F\u64ADID",
+    fetchStatus: "\u6293\u53D6\u72B6\u6001",
+    fetchError: "\u6293\u53D6\u9519\u8BEF",
+    encodingStatus: "\u7F16\u7801\u72B6\u6001",
+    rawInfo: "\u539F\u59CB\u4FE1\u606F",
+    exportTime: "\u5BFC\u51FA\u65F6\u95F4"
+  };
+  var LEGACY_HEADER_MAP = Object.fromEntries(
+    FIELD_SCHEMA.filter((f) => f.notionKey).map((f) => [f.notionKey, f.id])
+  );
+  function notionSchemaOf(media) {
+    const schema = NOTION_SCHEMAS[String(media || "").toLowerCase()];
+    if (!schema) return null;
+    return {
+      ...schema,
+      exportable: schema.fields.filter((f) => f.available !== false),
+      planned: schema.fields.filter((f) => f.available === false)
+    };
+  }
+  function technicalFieldsOf(media) {
+    const schema = notionSchemaOf(media);
+    if (!schema) return [];
+    return [...TECHNICAL_FIELD_IDS, ...media === "broadcast" ? ["broadcastId"] : [], "exportTime"].map((id) => ({ id, name: TECHNICAL_NAMES[id] || id }));
+  }
+  function buildNotionMigrationPlan(medias = Object.keys(NOTION_SCHEMAS)) {
+    const lines = [];
+    lines.push("# Notion \u6570\u636E\u5E93\u8FC1\u79FB\u8BA1\u5212\uFF08\u6309\u5A92\u4F53\u5206\u5E93\uFF09");
+    lines.push("");
+    lines.push("\u5E42\u7B49\u952E\uFF1A\u540C\u4E00\u6761\u8C46\u74E3\u6761\u76EE\u4EE5 `\u6761\u76EEID`\uFF08\u5E7F\u64AD\u7528 `\u5E7F\u64ADID`\uFF09\u552F\u4E00\uFF0C\u91CD\u590D\u5BFC\u5165\u53EA\u66F4\u65B0\u4E0D\u65B0\u5EFA\u3002");
+    lines.push("\u4FDD\u62A4\u9879\uFF1A`\u6211\u7684\u8BC4\u5206`\u3001`\u6211\u7684\u7B80\u8BC4` \u7531\u7528\u6237\u5728 Notion \u4FA7\u6539\u52A8\u65F6\u4E0D\u8986\u76D6\uFF08\u5BFC\u51FA\u503C\u4EC5\u5728\u4E3A\u7A7A\u65F6\u5199\u5165\uFF09\u3002");
+    lines.push("");
+    for (const media of medias) {
+      const schema = notionSchemaOf(media);
+      if (!schema) continue;
+      lines.push(`## ${schema.database}`);
+      lines.push("");
+      lines.push(`- \u552F\u4E00\u952E\uFF1A${schema.primaryKey} \u2192 ${TECHNICAL_NAMES[schema.primaryKey] || schema.primaryKey}`);
+      lines.push(`- \u5C55\u793A\u5217\uFF08${schema.exportable.length}\uFF09\uFF1A${schema.exportable.map((f) => f.name).join("\u3001")}`);
+      const hidden = technicalFieldsOf(media);
+      lines.push(`- \u9ED8\u8BA4\u9690\u85CF\u7684\u6280\u672F\u5217\uFF1A${hidden.map((f) => f.name).join("\u3001")}`);
+      if (schema.planned.length) {
+        lines.push(`- \u8BA1\u5212\u4E2D\uFF08\u89E3\u6790\u5668\u5F53\u524D\u62FF\u4E0D\u5230\uFF0C**\u4E0D\u4F1A\u7528\u5360\u4F4D\u503C\u7CCA\u4E0A**\uFF09\uFF1A${schema.planned.map((f) => f.name).join("\u3001")}`);
+      }
+      if (media === "note") {
+        lines.push(`- \u9ED1\u540D\u5355\u5DF2\u5254\u9664\uFF1A${DIARY_BANNED_FIELD_IDS.length} \u4E2A\u5A92\u4F53\u4E13\u5C5E\u5B57\u6BB5\u4E0D\u51FA\u73B0\u5728\u65E5\u8BB0\u5E93`);
+        lines.push("- \u6B63\u6587\u4EE5\u9875\u9762\u5185\u5BB9\u5757\u5199\u5165\uFF08Notion \u9875\u9762\u5C5E\u6027\u6709\u957F\u5EA6\u4E0A\u9650\uFF0C\u957F\u65E5\u8BB0\u4F1A\u88AB\u9759\u9ED8\u622A\u65AD\uFF09");
+      }
+      lines.push("- \u89C6\u56FE\uFF1A" + schema.views.map((v) => `${v.name}(${v.type})`).join("\u3001"));
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+
+  // src/notion-builder.mjs
+  var NOTION_PAGE_BODY_SOFT_LIMIT = 9e4;
+  var PAGE_DIRS = { note: "\u8C46\u74E3\u65E5\u8BB0", broadcast: "\u8C46\u74E3\u5E7F\u64AD" };
+  var NOTION_CELL_SUMMARY_LIMIT = 1200;
+  function summarizeForCell(body, col, item) {
+    const text = collapseCellText(body);
+    if (!text) return "";
+    if (text.length <= NOTION_CELL_SUMMARY_LIMIT) return text;
+    const pointer = col.pageDir ? `\uFF08\u5B8C\u6574${col.name.replace("\u6458\u8981", "")}\u89C1\u540C\u5305 ${col.pageDir}/${pageFileBase(item)}.md\uFF09` : "";
+    return `${text.slice(0, NOTION_CELL_SUMMARY_LIMIT)}\u2026\u5DF2\u622A\u65AD${pointer}`;
+  }
+  var MEDIA_OF_GROUP = {
+    book: "book",
+    movie: "movie",
+    music: "music",
+    note: "note",
+    broadcast: "broadcast"
+  };
+  function normalizeNotionValue(field, item) {
+    let raw = getFieldValue(item, field.id);
+    if (field.id === "year" && isEmptyValue(raw)) raw = item.dateText || "";
+    if (field.id === "publishedAt" && isEmptyValue(raw)) raw = item.dateText || "";
+    if (field.id === "fetchStatus") return fetchStatusLabel(raw);
+    if (field.type === "number") return toNumberOrEmpty(raw);
+    if (field.type === "date") return toIsoDateOrEmpty(raw || item.dateText);
+    if (field.type === "url") return /^https?:\/\//i.test(String(raw || "").trim()) ? String(raw).trim() : "";
+    const text = typeof raw === "string" ? raw : String(raw ?? "");
+    if (field.asPageContent) return text;
+    return collapseCellText(text);
+  }
+  function isEmptyValue(value) {
+    return value === void 0 || value === null || String(value).trim() === "";
+  }
+  function toNumberOrEmpty(value) {
+    const m = String(value ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+    if (!m) return "";
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : "";
+  }
+  function toIsoDateOrEmpty(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    const cn = raw.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
+    if (cn) return `${cn[1]}-${pad(cn[2])}-${pad(cn[3])}`;
+    const ym = raw.match(/(\d{4})\s*[年.\-/]\s*(\d{1,2})/);
+    if (ym) return `${ym[1]}-${pad(ym[2])}`;
+    const y = raw.match(/(\d{4})/);
+    return y ? y[1] : "";
+  }
+  function pad(v) {
+    return String(v).padStart(2, "0");
+  }
+  function collapseCellText(text) {
+    return String(text || "").replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  function csvCell(value) {
+    const text = value === null || value === void 0 ? "" : String(value);
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  function buildNotionCsv(media, items, options = {}) {
+    const schema = notionSchemaOf(media);
+    if (!schema) throw new Error(`\u672A\u77E5\u7684 Notion \u5E93\uFF1A${media}`);
+    const selected = options.selectedFields;
+    const display = schema.exportable.filter((f) => !f.asPageContent && (!selected || selected.has(f.id)));
+    const pageFields = schema.exportable.filter((f) => f.asPageContent && (!selected || selected.has(f.id)));
+    const technical = options.hideTechnical ? [] : [schema.primaryKey, "fetchStatus", "fetchError"].map((id) => ({ id, name: TECHNICAL_NAMES[id] || id }));
+    const summaryColumns = pageFields.map((f) => ({
+      id: f.id,
+      name: `${f.name}\u6458\u8981`,
+      asSummaryOf: f.id,
+      pageDir: PAGE_DIRS[media] || ""
+    }));
+    const columns = [...display, ...summaryColumns, ...technical];
+    const rows = (items || []).map((item) => {
+      const out = [];
+      for (const col of columns) {
+        if (col.asSummaryOf) {
+          out.push(csvCell(summarizeForCell(item[col.asSummaryOf], col, item)));
+          continue;
+        }
+        if (col.id && !col.name) {
+          const v = col.id === "fetchStatus" ? fetchStatusLabel(item.fetchStatus) : String(item[col.id] ?? "");
+          out.push(csvCell(v));
+          continue;
+        }
+        out.push(csvCell(normalizeNotionValue(col, item)));
+      }
+      return out;
+    });
+    const header = columns.map((c) => csvCell(c.name)).join(",");
+    return {
+      fileName: `${schema.database}.csv`,
+      content: "\uFEFF" + [header, ...rows.map((r) => r.join(","))].join("\r\n") + "\r\n",
+      columns: columns.map((c) => c.name),
+      columnIds: columns.map((c) => c.id),
+      rowCount: rows.length
+    };
+  }
+  function safePageBase(title) {
+    const cleaned = String(title || "").replace(/[\\/:*?"<>|#^\[\]]/g, " ").replace(/\s+/g, " ").trim();
+    return (cleaned || "\u672A\u547D\u540D").slice(0, 60).replace(/\s/g, "-");
+  }
+  function pageFileBase(item) {
+    const title = String(item.title || item.activityLabel || "\u672A\u547D\u540D");
+    const id = String(item.subjectId || item.broadcastId || item.link || safePageBase(title)).slice(-14);
+    return `${safePageBase(title)}-${id}`;
+  }
+  function buildDiaryPageFiles(items, options = {}) {
+    const dir = options.dir || PAGE_DIRS.note;
+    const files = [];
+    for (const item of items || []) {
+      const body = String(item.bodyMarkdown || item.bodyText || "").trim();
+      const hasOtherContent = Boolean(
+        item.repost || Array.isArray(item.images) && item.images.length || Array.isArray(item.videos) && item.videos.length || item.subjectRef
+      );
+      if (!body && !hasOtherContent) continue;
+      const title = String(item.title || item.activityLabel || "\u672A\u547D\u540D");
+      const slug = safePageBase(title);
+      const id = String(item.subjectId || item.broadcastId || item.link || slug).slice(-14);
+      const published = toIsoDateOrEmpty(item.publishedAt || item.dateText);
+      const front = [
+        "---",
+        `title: ${yaml(title)}`,
+        // 广播的身份证是 broadcastId（它没有 subjectId），两种都要能在文件里核对回去
+        `douban_id: ${yaml(String(item.subjectId || item.broadcastId || ""))}`,
+        `published_at: ${yaml(published)}`,
+        `source: ${yaml(item.link || "")}`,
+        `exported_by: ${yaml(`douban-exporter ${options.version || ""}`.trim())}`,
+        body.length > NOTION_PAGE_BODY_SOFT_LIMIT ? `body_note: ${yaml("\u6B63\u6587\u8D85\u51FA\u8F6F\u4E0A\u9650\uFF0C\u5DF2\u5B8C\u6574\u4FDD\u7559\u5728\u672C\u6587\u4EF6\u5185")}` : null,
+        "---",
+        ""
+      ].filter((l) => l !== null);
+      const sections = [];
+      if (item.repost && typeof item.repost === "object") {
+        const who = item.repost.author ? `@${item.repost.author}` : item.repost.id ? `\u5E7F\u64AD ${item.repost.id}` : "\u539F\u6587";
+        sections.push("## \u8F6C\u64AD\u6765\u6E90", "", `\u8F6C\u64AD\u81EA ${who}`, "", String(item.repost.text || "").trim(), "");
+        if (item.repost.link) sections.push(`[\u539F\u6587](${item.repost.link})`, "");
+      }
+      if (item.subjectRef && typeof item.subjectRef === "object") {
+        const r = item.subjectRef;
+        sections.push("## \u5173\u8054\u6761\u76EE", "", `- ${r.title || ""}${r.rating ? `\uFF08${r.rating} \u661F\uFF09` : ""}`, r.url ? `- ${r.url}` : "", "");
+      }
+      if (Array.isArray(item.images) && item.images.length) {
+        sections.push("## \u56FE\u7247", "", ...item.images.map((im) => `![${im.alt || ""}](${im.url})`), "");
+      }
+      if (Array.isArray(item.videos) && item.videos.length) {
+        sections.push("## \u89C6\u9891", "", ...item.videos.map((v) => `- ${v.title || ""} ${v.url || ""}`.trim()), "");
+      }
+      if (Array.isArray(item.embeddedLinks) && item.embeddedLinks.length) {
+        sections.push("## \u5185\u5D4C\u94FE\u63A5", "", ...item.embeddedLinks.map((l) => `- [${l.text || l.title || l.url}](${l.url})`), "");
+      }
+      files.push({
+        fileName: `${dir}/${pageFileBase(item)}.md`,
+        // 注意这里不能用 filter(Boolean)：它会把"段落之间的空行"一起吃掉，
+        // 于是标题/时间/正文挤成一行，Markdown 导入 Notion 后是一坨。
+        content: [
+          ...front,
+          `# ${title}`,
+          "",
+          ...published ? [`\u53D1\u5E03\u65F6\u95F4\uFF1A${published}`, ""] : [],
+          // 空正文要说明原因，不能让页面文件看起来像"抓取失败"
+          body || "\uFF08\u672C\u6761\u6CA1\u6709\u6587\u5B57\u5185\u5BB9\uFF1A\u4EC5\u6709\u8F6C\u53D1 / \u56FE\u7247 / \u5173\u8054\u6761\u76EE\u3002\uFF09",
+          "",
+          ...sections
+        ].join("\n"),
+        bodyLength: body.length
+      });
+    }
+    return files;
+  }
+  function yaml(text) {
+    const s = String(text ?? "");
+    return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  function buildNotionViewConfig(media) {
+    const schema = notionSchemaOf(media);
+    if (!schema) return null;
+    const available = /* @__PURE__ */ new Set([
+      ...schema.exportable.map((f) => f.id),
+      schema.primaryKey,
+      "fetchStatus",
+      "fetchError",
+      "encodingStatus"
+    ]);
+    const views = schema.views.map((view) => ({
+      name: view.name,
+      type: view.type,
+      technical: Boolean(view.technical),
+      visibleProperties: (view.fields || []).filter((id) => available.has(id)).map((id) => nameOf(schema, id)),
+      hiddenProperties: [...available].filter((id) => !(view.fields || []).includes(id)).map((id) => nameOf(schema, id)),
+      coverProperty: view.cover ? nameOf(schema, view.cover) : null,
+      filter: view.filter ? { property: nameOf(schema, view.filter.field), equals: view.filter.equals } : null,
+      groupBy: view.group ? nameOf(schema, view.group) : null,
+      sorts: (view.sorts || []).map((s) => ({ property: nameOf(schema, s.field), direction: s.direction }))
+    }));
+    return { database: schema.database, primaryKey: nameOf(schema, schema.primaryKey), views };
+  }
+  function nameOf(schema, id) {
+    const field = schema.fields.find((f) => f.id === id);
+    if (field) return field.name;
+    return TECHNICAL_NAMES[id] || id;
+  }
+  function buildNotionDiffReport(byMedia, options = {}) {
+    const lines = [];
+    lines.push("# Notion \u8FC1\u79FB\u5DEE\u5F02\u62A5\u544A");
+    lines.push("");
+    lines.push("## 0. \u5148\u8BF4\u6E05\u695A Notion \u7684\u9650\u5236\uFF08\u51B3\u5B9A\u4E86\u4E0B\u9762\u7684\u505A\u6CD5\uFF09");
+    lines.push("");
+    lines.push("- Notion \u7684 CSV \u5BFC\u5165**\u53EA\u4F1A\u65B0\u5EFA\u6570\u636E\u5E93**\uFF0C\u4E0D\u4F1A\u6309\u67D0\u4E2A\u5217\u53BB\u66F4\u65B0\u5DF2\u6709\u8BB0\u5F55\u3002");
+    lines.push('  \u6240\u4EE5\u5DF2\u5BFC\u5165\u7684\u8BB0\u5F55\u4E0D\u80FD\u9760"\u518D\u5BFC\u4E00\u6B21 CSV"\u8986\u76D6\uFF0C\u53EA\u80FD\uFF1A\u65B0\u5EFA\u5E93 \u2192 \u6309\u300C\u6761\u76EEID\u300D\u6838\u5BF9 \u2192 \u5220\u65E7\u5E93\u3002');
+    lines.push("  \u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u5220\u5E93\uFF1B\u672C\u62A5\u544A\u5C31\u662F\u6838\u5BF9\u6E05\u5355\u3002");
+    lines.push("- \u9875\u9762**\u6B63\u6587**\u4E0D\u662F CSV \u80FD\u8868\u8FBE\u7684\u4E1C\u897F\uFF1ACSV \u7684\u6BCF\u4E00\u683C\u90FD\u4F1A\u53D8\u6210\u9875\u9762\u5C5E\u6027\uFF0C");
+    lines.push("  \u800C\u5BCC\u6587\u672C\u5C5E\u6027\u6709\u957F\u5EA6\u4E0A\u9650\u3002\u56E0\u6B64\u65E5\u8BB0\u6B63\u6587\u8D70 `\u8C46\u74E3\u65E5\u8BB0/*.md`\uFF08\u5BFC\u5165\u540E\u662F\u771F\u6B63\u7684\u9875\u9762\u5185\u5BB9\uFF09\uFF0C");
+    lines.push("  CSV \u53EA\u4FDD\u7559\u6807\u9898/\u53D1\u5E03\u65F6\u95F4/\u539F\u6587\u94FE\u63A5\u7B49\u5143\u6570\u636E\u3002**\u6CA1\u6709\u4EFB\u4F55\u6B63\u6587\u88AB\u622A\u65AD\u3002**");
+    lines.push("");
+    lines.push("## 1. \u5217\u540D\u6620\u5C04\uFF08\u65E7\u53CC\u8BED\u8868\u5934 \u2192 \u65B0\u4E2D\u6587\u5217\uFF09");
+    lines.push("");
+    lines.push("| \u65E7\u5217\u540D\uFF08\u2264 v2.4.0 \u5BFC\u51FA\uFF09 | \u53D6\u6570\u5B57\u6BB5 | \u65B0\u5E93\u4E2D\u7684\u5217 |");
+    lines.push("| --- | --- | --- |");
+    for (const [legacy, id] of Object.entries(LEGACY_HEADER_MAP)) {
+      const found = [];
+      for (const media of Object.keys(NOTION_SCHEMAS)) {
+        const schema = notionSchemaOf(media);
+        const field = schema.exportable.find((f) => f.id === id);
+        if (field) found.push(`${schema.database}\xB7${field.name}`);
+      }
+      lines.push(`| ${legacy} | ${id} | ${found.length ? found.join("\u3001") : "\uFF08\u8BE5\u5E93\u4E0D\u518D\u5C55\u793A\uFF09"} |`);
+    }
+    lines.push("");
+    lines.push("## 2. \u5404\u5E93\u672C\u6B21\u6570\u636E\u91CF");
+    lines.push("");
+    lines.push("| \u5E93 | \u6761\u76EE | \u5DF2\u8865\u8BE6\u60C5 | \u4EC5\u5217\u8868\u9875 | \u8865\u6293\u5931\u8D25 | \u5F85\u8865\u6293 |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const [media, items] of Object.entries(byMedia || {})) {
+      const schema = notionSchemaOf(media);
+      if (!schema || !items || !items.length) continue;
+      const s = summarizeFetchStatuses(items);
+      lines.push(
+        `| ${schema.database} | ${s.total} | ${s.counts.completed} | ${s.counts.skipped} | ${s.counts.failed} | ${s.counts.pending + s.counts.running} |`
+      );
+    }
+    lines.push("");
+    lines.push("## 3. \u672C\u6B21\u62FF\u4E0D\u5230\u3001\u4E14**\u4E0D\u4F1A\u7528\u5360\u4F4D\u503C\u586B**\u7684\u5B57\u6BB5");
+    lines.push("");
+    for (const media of Object.keys(NOTION_SCHEMAS)) {
+      const schema = notionSchemaOf(media);
+      if (!schema.planned.length) continue;
+      lines.push(`- ${schema.database}\uFF1A${schema.planned.map((f) => f.name).join("\u3001")}\uFF08\u89E3\u6790\u5668\u5F53\u524D\u53D6\u4E0D\u5230\uFF0C\u5F85\u771F\u5B9E\u9875\u9762\u6837\u672C\u786E\u8BA4\u9009\u62E9\u5668\u540E\u542F\u7528\uFF09`);
+    }
+    lines.push("");
+    lines.push("## 4. \u5EFA\u8BAE\u5BFC\u5165\u987A\u5E8F");
+    lines.push("");
+    lines.push("1. \u5148\u65B0\u5EFA\u4E00\u4E2A\u7A7A\u5E93\uFF08\u540D\u5B57\u7528 CSV \u6587\u4EF6\u540D\uFF09\uFF0C\u5BFC\u5165 CSV\uFF1B");
+    lines.push("2. \u65E5\u8BB0\u5E93\u53E6\u7528\u300C\u5BFC\u5165 Markdown\u300D\u628A `\u8C46\u74E3\u65E5\u8BB0/*.md` \u704C\u8FDB\u6B63\u6587\uFF08\u4E00\u7BC7\u4E00\u4E2A\u9875\u9762\uFF09\uFF1B");
+    lines.push("3. \u6309 `notion-views.json` \u5EFA\u89C6\u56FE\uFF1AGallery \u7528\u5C01\u9762\u5217\uFF0C\u6D4F\u89C8\u89C6\u56FE\u9690\u85CF\u300C\u6761\u76EEID / \u6293\u53D6\u72B6\u6001 / \u6293\u53D6\u9519\u8BEF\u300D\uFF1B");
+    lines.push("4. \u6838\u5BF9\u65B0\u5E93\u884C\u6570\u4E0E\u672C\u62A5\u544A\u7B2C 2 \u8282\u4E00\u81F4\u540E\uFF0C\u518D\u5220\u65E7\u5E93\u3002");
+    const note = fetchStatusNote(options.summary || summarizeFetchStatuses(Object.values(byMedia || {}).flat()));
+    if (note) {
+      lines.push("");
+      lines.push("## 5. \u672C\u8F6E\u6293\u53D6\u8D26\u76EE");
+      lines.push("");
+      lines.push(note);
+    }
+    return lines.join("\n");
+  }
+  function buildNotionBundle(byMedia, options = {}) {
+    const medias = Object.keys(MEDIA_OF_GROUP).filter((m) => Array.isArray(byMedia?.[m]) && byMedia[m].length);
+    const files = [];
+    const views = {};
+    for (const media of medias) {
+      const csv = buildNotionCsv(media, byMedia[media], options);
+      files.push({ fileName: csv.fileName, content: csv.content });
+      views[media] = buildNotionViewConfig(media);
+      if (PAGE_DIRS[media]) {
+        for (const page of buildDiaryPageFiles(byMedia[media], { ...options, dir: PAGE_DIRS[media] })) {
+          files.push({ fileName: page.fileName, content: page.content });
+        }
+      }
+    }
+    const allItems = medias.flatMap((m) => byMedia[m]);
+    const summary = summarizeFetchStatuses(allItems);
+    files.push({
+      fileName: "notion-views.json",
+      content: JSON.stringify(
+        { schemaNote: "Notion \u65E0\u6CD5\u7528 CSV \u5EFA\u89C6\u56FE\uFF1B\u8FD9\u4EFD\u914D\u7F6E\u662F\u7167\u7740\u70B9/\u6216\u4EA4\u7ED9 Notion API \u7684\u6E05\u5355", databases: views },
+        null,
+        2
+      )
+    });
+    files.push({ fileName: "NOTION-\u5BFC\u5165\u6307\u5357.md", content: buildNotionDiffReport(pick(byMedia, medias), { note: true, summary, version: options.version }) });
+    files.push({ fileName: "NOTION-\u5B57\u6BB5\u767D\u540D\u5355.md", content: buildNotionMigrationPlan(medias) });
+    return { files, summary, medias };
+  }
+  function pick(byMedia, medias) {
+    const out = {};
+    for (const m of medias) out[m] = byMedia[m];
+    return out;
+  }
+  function assertNotionBundleIntegrity(bundle) {
+    const problems = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const file of bundle.files) {
+      if (seen.has(file.fileName)) problems.push(`\u91CD\u540D\u6587\u4EF6\uFF1A${file.fileName}`);
+      seen.add(file.fileName);
+    }
+    for (const media of bundle.medias) {
+      const schema = notionSchemaOf(media);
+      const names = schema.exportable.map((f) => f.name);
+      if (new Set(names).size !== names.length) problems.push(`${schema.database} \u5217\u540D\u91CD\u590D`);
+      for (const name of names) {
+        if (name.includes(" / ")) problems.push(`${schema.database} \u5217\u540D\u4ECD\u662F\u53CC\u8BED\u8868\u5934\uFF1A${name}`);
+      }
+      if (media === "note") {
+        const ids = schema.fields.map((f) => f.id);
+        for (const banned of DIARY_BANNED_FIELD_IDS) {
+          if (ids.includes(banned)) problems.push(`\u65E5\u8BB0\u5E93\u51FA\u73B0\u5A92\u4F53\u5B57\u6BB5\uFF1A${banned}`);
+        }
+      }
+    }
+    if (problems.length) throw new Error(`Notion \u4EA4\u4ED8\u81EA\u68C0\u5931\u8D25\uFF1A
+- ${problems.join("\n- ")}`);
+    return true;
+  }
+
   // src/xlsx-builder.mjs
   function buildXlsx(rows, headers) {
     const escapeXml = (text) => cleanXmlControlChars(
@@ -5392,6 +6495,13 @@ var doubanExporter = (() => {
     entries.unshift({ name: "douban-markdown/README.txt", data: utf8Bytes(readme) });
     return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: "application/zip" };
   }
+  function resolveNotionMediaKind(selectedMedia, items) {
+    const want = String(selectedMedia || "").toLowerCase();
+    if (!NOTION_SCHEMAS[want]) return "";
+    const kinds = new Set((items || []).map((it) => String(resolveItemMediaType(it) || "").toLowerCase()));
+    if (kinds.size !== 1 || !kinds.has(want)) return "";
+    return want;
+  }
   function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options = {}) {
     const validation = validateSelectedFields(selectedFields);
     if (!validation.valid) {
@@ -5406,9 +6516,11 @@ var doubanExporter = (() => {
     const base = `douban-${selectedMedia}-${mode}-${datePart}`;
     const includeNoteFields = sortedItems.some(isNoteItem);
     const includeBroadcastFields = sortedItems.some(isBroadcastItem);
+    const medias = [...new Set(sortedItems.map((i) => resolveItemMediaType(i)))];
     const headerOptions = {
       includeNoteFields,
       includeBroadcastFields,
+      medias,
       columnLabels: options && options.columnLabels ? options.columnLabels : null
     };
     const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
@@ -5424,13 +6536,41 @@ var doubanExporter = (() => {
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
-      const notionRows = buildNotionRows(sortedItems, headerOptions);
-      const notionCsv = createCsvText(notionRows, notionHeaders);
-      downloads.notion = {
-        fileName: `${base}.notion.csv`,
-        content: notionCsv,
-        mimeType: "text/csv;charset=utf-8;"
-      };
+      const groupMedia = resolveNotionMediaKind(selectedMedia, sortedItems);
+      if (groupMedia) {
+        const csv = buildNotionCsv(groupMedia, sortedItems, {
+          selectedFields: selectedFields && selectedFields.size ? selectedFields : null
+        });
+        assertNotionBundleIntegrity({ files: [{ fileName: csv.fileName, content: csv.content }], medias: [groupMedia] });
+        downloads.notion = {
+          fileName: csv.fileName,
+          content: csv.content,
+          mimeType: "text/csv;charset=utf-8;",
+          perDatabase: true,
+          database: NOTION_SCHEMAS[groupMedia].database,
+          columns: csv.columns
+        };
+        if (PAGE_DIRS[groupMedia]) {
+          const bundle = buildNotionBundle({ [groupMedia]: sortedItems }, { columnLabels: headerOptions.columnLabels });
+          assertNotionBundleIntegrity(bundle);
+          downloads.notion.bundle = {
+            fileName: `${base}.notion.zip`,
+            content: createZip(bundle.files.map((f) => ({ name: f.fileName, data: f.content }))),
+            mimeType: "application/zip",
+            fileCount: bundle.files.length
+          };
+        }
+      } else {
+        const notionRows = buildNotionRows(sortedItems, headerOptions);
+        const notionCsv = createCsvText(notionRows, notionHeaders);
+        downloads.notion = {
+          fileName: `${base}.notion.csv`,
+          content: notionCsv,
+          mimeType: "text/csv;charset=utf-8;",
+          perDatabase: false,
+          mixedBatch: true
+        };
+      }
     }
     if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN)) {
       const obsidianFiles = buildObsidianMd(sortedItems, { fields: selectedFields, now: nowIso });
@@ -6602,8 +7742,10 @@ var doubanExporter = (() => {
         </button>
       </div>
       <div id="douban-media-export-panel-body" style="margin-top:8px;"></div>
+      <div id="douban-media-export-panel-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(panel);
+      mountDiagnosticRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -6649,8 +7791,10 @@ var doubanExporter = (() => {
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
+      <div id="douban-media-export-overlay-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(overlay);
+      mountDiagnosticRow(overlay);
       setupCollapsibleBox(overlay, {
         bodySelector: "#douban-media-export-overlay-body",
         toggleSelector: "#douban-media-export-overlay-toggle",
@@ -7218,6 +8362,12 @@ ${storageNotice}` : message;
       return items;
     }
     function httpGetText(url) {
+      return httpGetTextRaw(url).then((html) => {
+        recordPageSample(url, html);
+        return html;
+      });
+    }
+    function httpGetTextRaw(url) {
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -7327,6 +8477,160 @@ ${storageNotice}` : message;
         );
         await sleep(backoffMs);
         return fetchWithRetry(url, attempt + 1);
+      }
+    }
+    const DIAGNOSTIC_SAMPLE_LIMIT = 12;
+    const DIAGNOSTIC_SAMPLE_BYTES = 3e5;
+    const diagnosticSamples = [];
+    function classifySampleUrl(url) {
+      const u = String(url || "");
+      if (/\/subject\/\d+/.test(u)) {
+        if (/book\.douban/.test(u)) return "book-detail";
+        if (/movie\.douban/.test(u)) return "movie-detail";
+        if (/music\.douban/.test(u)) return "music-detail";
+        return "subject-detail";
+      }
+      if (/\/note\/\d+/.test(u)) return "note-detail";
+      if (/\/status\/\d+/.test(u)) return "broadcast-detail";
+      if (/\/statuses/.test(u)) return "broadcast-list";
+      if (/\/notes/.test(u)) return "note-list";
+      if (/\/collect|\/do|\/wish/.test(u)) return "subject-list";
+      return "other";
+    }
+    function recordPageSample(url, html) {
+      try {
+        const text = String(html || "");
+        if (!text) return;
+        const kind = classifySampleUrl(url);
+        const sameKind = diagnosticSamples.filter((x) => x.kind === kind);
+        if (sameKind.length >= 4) {
+          const oldest = sameKind[0];
+          const i = diagnosticSamples.indexOf(oldest);
+          if (i >= 0) diagnosticSamples.splice(i, 1);
+        }
+        while (diagnosticSamples.length >= DIAGNOSTIC_SAMPLE_LIMIT) diagnosticSamples.shift();
+        const existing = diagnosticSamples.findIndex((x) => x.url === url);
+        if (existing >= 0) diagnosticSamples.splice(existing, 1);
+        diagnosticSamples.push({
+          url,
+          kind,
+          capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          bytes: text.length,
+          truncated: text.length > DIAGNOSTIC_SAMPLE_BYTES,
+          html: text.slice(0, DIAGNOSTIC_SAMPLE_BYTES)
+        });
+      } catch (_) {
+      }
+    }
+    function diagnosticSummary() {
+      const byKind = {};
+      for (const x of diagnosticSamples) byKind[x.kind] = (byKind[x.kind] || 0) + 1;
+      return {
+        version: SCRIPT_VERSION,
+        collectedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+        pageUrl: typeof location !== "undefined" ? location.href : "",
+        samples: diagnosticSamples.map((x) => ({ url: x.url, kind: x.kind, bytes: x.bytes, truncated: x.truncated, capturedAt: x.capturedAt })),
+        byKind,
+        archives: (() => {
+          try {
+            const info = collectArchiveEntries();
+            return { count: info.totals.count, items: info.totals.items, bytes: info.totals.bytes, corrupt: info.corrupt.length, storageUnavailable: Boolean(info.storageUnavailable) };
+          } catch (_) {
+            return { error: "\u8BFB\u4E0D\u51FA\u5B58\u6863" };
+          }
+        })()
+      };
+    }
+    function buildDiagnosticZip() {
+      const summary = diagnosticSummary();
+      const entries = [
+        {
+          name: "README.txt",
+          data: [
+            "\u8C46\u74E3\u5BFC\u51FA\u5DE5\u5177 \xB7 \u8BCA\u65AD\u5305",
+            "",
+            `\u7248\u672C\uFF1A${summary.version}`,
+            `\u751F\u6210\u65F6\u95F4\uFF1A${summary.collectedAt}`,
+            `\u5F53\u524D\u9875\u9762\uFF1A${summary.pageUrl}`,
+            `\u6D4F\u89C8\u5668\uFF1A${summary.userAgent}`,
+            "",
+            "\u8FD9\u4E2A\u5305\u662F\u7528\u6765\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u7684\uFF1A",
+            "\xB7 this-page.html     \u2014\u2014 \u4F60\u70B9\u6309\u94AE\u65F6\u6240\u5728\u9875\u9762\u7684\u539F\u59CB HTML",
+            "\xB7 samples/NN-*.html  \u2014\u2014 \u672C\u8F6E\u6293\u53D6\u5B9E\u9645\u62FF\u5230\u7684\u8C46\u74E3\u9875\u9762\uFF08\u5217\u8868\u9875 / \u8BE6\u60C5\u9875\u5404\u7559\u51E0\u4EFD\uFF09",
+            "\xB7 summary.json       \u2014\u2014 \u6837\u672C\u6E05\u5355\u4E0E\u672C\u5730\u65AD\u70B9\u5B58\u6863\u6982\u51B5",
+            "",
+            `\u672C\u8F6E\u5171\u7559\u4E86 ${summary.samples.length} \u4EFD\u9875\u9762\u6837\u672C\uFF08\u4E0A\u9650 ${DIAGNOSTIC_SAMPLE_LIMIT} \u4EFD\uFF0C\u5355\u4EFD\u4E0A\u9650 ${DIAGNOSTIC_SAMPLE_BYTES} \u5B57\u7B26\uFF0C\u8D85\u51FA\u4F1A\u622A\u65AD\u5E76\u5728 summary.json \u91CC\u6807 truncated\uFF09\u3002`,
+            "\u6837\u672C\u91CC\u542B\u4F60\u81EA\u5DF1\u7684 Cookie \u65E0\u5173\u5185\u5BB9\uFF0C\u4F46\u4F1A\u5E26\u7528\u6237\u540D\u4E0E\u6761\u76EE\u94FE\u63A5 \u2014\u2014 \u53EA\u53D1\u7ED9\u8981\u5E2E\u4F60\u6392\u9519\u7684\u4EBA\u3002"
+          ].join("\n")
+        },
+        { name: "summary.json", data: JSON.stringify(summary, null, 2) },
+        {
+          name: "this-page.html",
+          data: (() => {
+            try {
+              return String(document.documentElement?.outerHTML || "").slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+            } catch (_) {
+              return "\uFF08\u8BFB\u4E0D\u5230\u5F53\u524D\u9875\u9762 DOM\uFF09";
+            }
+          })()
+        }
+      ];
+      diagnosticSamples.forEach((x, i) => {
+        const slug = String(x.url).replace(/^https?:\/\//, "").replace(/[^\w.\/-]+/g, "_").slice(-90);
+        entries.push({ name: `samples/${String(i + 1).padStart(2, "0")}-${x.kind}-${slug}.html`, data: x.html });
+      });
+      const seen = /* @__PURE__ */ new Set();
+      const safe = entries.filter((e) => {
+        if (seen.has(e.name)) return false;
+        seen.add(e.name);
+        return true;
+      });
+      return { fileName: `douban-diagnostic-${SCRIPT_VERSION}.zip`, mimeType: "application/zip", files: safe };
+    }
+    function mountDiagnosticRow(panel) {
+      const foot = panel.querySelector("[data-dbx-diag-foot]");
+      if (!foot || foot.dataset.mounted) return;
+      foot.dataset.mounted = "1";
+      const line = document.createElement("div");
+      line.style.cssText = "display:flex;gap:6px;align-items:center;";
+      const hint = document.createElement("span");
+      hint.style.cssText = "flex:1;";
+      hint.textContent = "\u67D0\u5217\u6293\u4E0D\u5230\uFF1F\u5148\u628A\u771F\u5B9E\u9875\u9762\u6837\u672C\u53D1\u7ED9\u5E2E\u4F60\u6392\u9519\u7684\u4EBA";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "douban-diagnostic-button";
+      btn.textContent = "\u5BFC\u51FA\u8BCA\u65AD\u5305";
+      btn.style.cssText = "border:1px solid #bcd;background:#f4f8ff;color:#2b6cb0;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;";
+      btn.addEventListener("click", () => downloadDiagnosticPackage());
+      line.appendChild(hint);
+      line.appendChild(btn);
+      foot.appendChild(line);
+    }
+    function setDiagnosticNote(text) {
+      try {
+        const host = document.querySelector("[data-dbx-diag-foot]");
+        if (!host) return;
+        let note = host.querySelector("[data-dbx-diag-note]");
+        if (!note) {
+          note = document.createElement("div");
+          note.setAttribute("data-dbx-diag-note", "1");
+          note.style.cssText = "margin-top:6px;color:#2b6cb0;";
+          host.appendChild(note);
+        }
+        note.textContent = text;
+      } catch (_) {
+      }
+    }
+    function downloadDiagnosticPackage() {
+      try {
+        const pkg = buildDiagnosticZip();
+        const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), "application/zip");
+        triggerDownload(url, pkg.fileName);
+        setDiagnosticNote(`\u5DF2\u5BFC\u51FA ${pkg.fileName}\uFF08\u542B ${Math.max(0, pkg.files.length - 3)} \u4EFD\u9875\u9762\u6837\u672C\uFF09`);
+      } catch (error) {
+        console.warn("[\u8C46\u74E3\u5907\u4EFD] \u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A", error);
+        alert(`\u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A${error?.message || error}`);
       }
     }
     function cleanInfoLabel(label) {
@@ -7618,6 +8922,15 @@ ${storageNotice}` : message;
         )?.textContent || qs(
           ".related_info .indent",
           doc
+        )?.textContent || // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
+        // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
+        // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
+        qs(
+          '#link-report [property="v:summary"]',
+          doc
+        )?.textContent || qs(
+          '[property="v:summary"]',
+          doc
         )?.textContent
       ) || "";
       let creators = "";
@@ -7634,6 +8947,16 @@ ${storageNotice}` : message;
       let genre = "";
       let binding = "";
       let edition = "";
+      let pages = "";
+      let series = "";
+      let medium = "";
+      let discCount = "";
+      let originalTitle = "";
+      let language = "";
+      let director = "";
+      let writers = "";
+      let casts = "";
+      let imdb = "";
       if (media === "book") {
         author = extractBookAuthor(
           infoMap,
@@ -7683,6 +9006,27 @@ ${storageNotice}` : message;
             "Edition"
           ]
         );
+        pages = getInfoValue(
+          infoMap,
+          [
+            "\u9875\u6570",
+            "Pages"
+          ]
+        );
+        series = getInfoValue(
+          infoMap,
+          [
+            "\u4E66\u7CFB",
+            "\u4ECE\u4E66"
+          ]
+        );
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u539F\u4F5C\u540D",
+            "\u539F\u6587\u540D"
+          ]
+        );
         genre = "";
       }
       if (media === "movie") {
@@ -7711,10 +9055,30 @@ ${storageNotice}` : message;
           /[()]/g,
           ""
         ) || "";
-        creators = getInfoValue(
+        director = getInfoValue(
           infoMap,
-          ["\u5BFC\u6F14"]
-        ) || item.intro || "";
+          ["\u5BFC\u6F14", "Director"]
+        );
+        writers = getInfoValue(
+          infoMap,
+          ["\u7F16\u5267", "Writer", "Writers"]
+        );
+        casts = getInfoValue(
+          infoMap,
+          ["\u4E3B\u6F14", "Actor", "Actors", "\u6F14\u5458"]
+        );
+        creators = director || writers || casts || item.intro || "";
+        imdb = getInfoValue(
+          infoMap,
+          ["IMDb"]
+        );
+        language = getInfoValue(
+          infoMap,
+          [
+            "\u8BED\u8A00",
+            "Language"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -7725,10 +9089,7 @@ ${storageNotice}` : message;
         dateText = releaseDates.join(" / ") || yearText || "";
         year = (yearText.match(/\d{4}/) || [""])[0] || (dateText.match(/\d{4}/) || [""])[0];
         publisherOrStudio = countryOrRegion;
-        identifier = getInfoValue(
-          infoMap,
-          ["IMDb"]
-        );
+        identifier = imdb;
         genre = genres.join(" / ");
       }
       if (media === "music") {
@@ -7783,6 +9144,20 @@ ${storageNotice}` : message;
           infoMap,
           ["\u6D41\u6D3E"]
         );
+        medium = getInfoValue(
+          infoMap,
+          [
+            "\u4ECB\u8D28",
+            "Format"
+          ]
+        );
+        discCount = getInfoValue(
+          infoMap,
+          [
+            "\u5531\u7247\u6570",
+            "\u789F\u7247\u6570"
+          ]
+        );
       }
       return {
         ...item,
@@ -7808,8 +9183,21 @@ ${storageNotice}` : message;
         genre: normalizeText(genre),
         binding: normalizeText(binding),
         edition: normalizeText(edition),
+        pages: normalizeText(pages),
+        series: normalizeText(series),
+        medium: normalizeText(medium),
+        discCount: normalizeText(discCount),
+        director: normalizeText(director),
+        writers: normalizeText(writers),
+        casts: normalizeText(casts),
+        imdb: normalizeText(imdb),
+        originalTitle: normalizeText(originalTitle),
+        language: normalizeText(language),
         rawInfo: infoMap,
-        fetchStatus: "ok",
+        // 状态词表只有 pending/running/completed/failed/skipped；写 "ok" 会被
+        // normalizeFetchStatus 归到 pending，看起来就像"没抓过"。真正的 completed
+        // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
+        fetchStatus: "skipped",
         fetchError: "",
         encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
       };
@@ -7909,6 +9297,7 @@ ${storageNotice}` : message;
         items,
         worker: async (item) => {
           try {
+            if (markEnrichmentRunning(item)) await flushCheckpoint(false);
             const out = await enrichItem(item);
             settled.push(out);
             await flushCheckpoint(false);
@@ -8053,13 +9442,30 @@ ${storageNotice}` : message;
         };
       }
       if (selectedFormats.has(EXPORT_FORMATS.NOTION) && pureDownloads.notion) {
-        downloads.notion = {
-          fileName: `${base}.notion.csv`,
-          url: createBlobUrl(
-            pureDownloads.notion.content,
-            "text/csv;charset=utf-8;"
-          )
-        };
+        const bundle = pureDownloads.notion.bundle;
+        if (bundle) {
+          downloads.notion = {
+            fileName: bundle.fileName,
+            url: createBlobUrl(bundle.content, "application/zip"),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+            // zip 形态：正文走 .md 页面，CSV 只是属性表
+            bundle,
+            // 不再为 zip 里已经装着的那份 CSV 额外建一个 Blob URL：
+            // 多建等于白占内存，也会被 E2E 的"每个交付物恰好一个 URL"抓到（E2E.35）。
+            csvFileName: pureDownloads.notion.fileName
+          };
+        } else {
+          downloads.notion = {
+            fileName: pureDownloads.notion.fileName || `${base}.notion.csv`,
+            url: createBlobUrl(
+              pureDownloads.notion.content,
+              "text/csv;charset=utf-8;"
+            ),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database
+          };
+        }
       }
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
         const bundle = pureDownloads.obsidian.bundle;
@@ -8265,10 +9671,24 @@ ${storageNotice}` : message;
         { label: "\u5E7F\u64AD\u4E13\u5C5E\u5217", ids: BROADCAST_FIELD_IDS }
       ];
     }
-    function filledFieldsNote(filled) {
-      if (!filled || !filled.length) return "";
-      const parts = filled.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001");
-      return `\u65B9\u6848\u91CC\u6CA1\u63D0\u53CA${parts}\uFF0C\u5DF2\u6309\u672C\u6B21\u5185\u5BB9\u81EA\u52A8\u8865\u9F50`;
+    function filledFieldsNote(reconcile) {
+      const filled = reconcile && reconcile.filled || [];
+      const partial = reconcile && reconcile.partial || [];
+      const omitted = reconcile && reconcile.omitted || [];
+      const parts = [];
+      if (filled.length) {
+        parts.push(
+          `\u65B9\u6848\u91CC\u6CA1\u63D0\u53CA${filled.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001")}\uFF0C\u5DF2\u6309\u672C\u6B21\u5185\u5BB9\u81EA\u52A8\u8865\u9F50`
+        );
+      }
+      if (partial.length) {
+        parts.push(
+          `\u65B9\u6848\u6CA1\u6709\u63D0\u53CA${partial.map((g) => g.label).join("\u3001")}\uFF0C\u4F46\u6B63\u6587\u4E0E\u53D1\u5E03\u65F6\u95F4\u4E22\u4E86\u5C31\u7B49\u4E8E\u6CA1\u5907\u4EFD\u5185\u5BB9\uFF0C\u5DF2\u4FDD\u7559\uFF1B\u5176\u4F59\u4E13\u5C5E\u5217\u6309\u65B9\u6848\u7701\u7565`
+        );
+      } else if (omitted.length) {
+        parts.push(`\u65B9\u6848\u672A\u5305\u542B${omitted.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001")}\uFF0C\u672C\u6B21\u5DF2\u7701\u7565`);
+      }
+      return parts.join("\uFF1B");
     }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
@@ -8281,7 +9701,7 @@ ${storageNotice}` : message;
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
-      const note = filledFieldsNote(reconcile.filled);
+      const note = filledFieldsNote(reconcile);
       return {
         fields,
         formats: plan.formats,
@@ -8326,7 +9746,7 @@ ${storageNotice}` : message;
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            const fillNote = filledFieldsNote(reconcile.filled);
+            const fillNote = filledFieldsNote(reconcile);
             noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002` + (fillNote ? `\uFF08${fillNote}\uFF09` : "");
           }
         }
@@ -8554,6 +9974,18 @@ ${storageNotice}` : message;
           if (!selectedFormats.has(fmt)) continue;
           const entry = downloads[fmt];
           if (!entry) continue;
+          if (fmt === EXPORT_FORMATS.NOTION && entry.bundle && entry.bundle.url) {
+            triggerDownload(entry.bundle.url, entry.bundle.fileName);
+            delivered.push({
+              format: fmt,
+              fileName: entry.bundle.fileName,
+              url: entry.bundle.url,
+              note: `${entry.database || "Notion"} \u5206\u5E93 / ${entry.bundle.fileCount || 0} \u4E2A\u6587\u4EF6`
+            });
+            releaseObjectUrl(entry.bundle.url, OBJECT_URL_RELEASE_GRACE_MS);
+            await sleep(600);
+            continue;
+          }
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
             if (entry.bundle && entry.bundle.url) {
               triggerDownload(entry.bundle.url, entry.bundle.fileName);
@@ -9141,10 +10573,12 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         if (abortAll) break;
       }
+      let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
         const pendingSubjects = state.items.filter(
-          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
         );
+        enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
           setOverlayStatus(`\u5217\u8868\u6293\u53D6\u5B8C\u6210\uFF0C\u5F00\u59CB\u8865\u5168 ${pendingSubjects.length} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\uFF08\u6BCF\u6761 \u22652 \u79D2\uFF09...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
@@ -9154,8 +10588,18 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           if (blocked) abortAll = abortAll || `\u9047\u5230\u98CE\u63A7\uFF1A${blocked}`;
           if (cancelled) abortAll = abortAll || "\u7528\u6237\u505C\u6B62";
         }
+      } else {
+        const changed = markEnrichmentSkipped(state.items, repackOnly ? "repack_only" : "enrich_off");
+        enrichment = {
+          enabled: false,
+          reason: repackOnly ? "\u53EA\u91CD\u65B0\u6253\u5305\uFF08\u6CBF\u7528\u5DF2\u6709\u5B58\u6863\uFF09" : "\u672C\u8F6E\u672A\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D",
+          marked: changed
+        };
+        if (changed) {
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        }
       }
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -9181,7 +10625,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`\u6CA1\u6709\u6293\u5230\u4EFB\u4F55\u6761\u76EE${abortAll ? `\uFF08${abortAll}\uFF09` : ""}\u3002\u53EF\u4EE5\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u9875\u9762\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u5148\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u8C46\u74E3\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`);
@@ -9218,6 +10662,29 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           if (!grouped.has(group)) grouped.set(group, []);
           grouped.get(group).push(item);
         }
+        const dedupeReports = {};
+        for (const [group, list] of grouped) {
+          const { items: deduped, report } = dedupeItems(list);
+          grouped.set(group, deduped);
+          dedupeReports[group] = report;
+        }
+        const dedupeCombined = {
+          mergedCount: 0,
+          sameTitleGroups: 0,
+          conflicts: 0,
+          statusViolations: 0
+        };
+        const dedupeDoc = [];
+        for (const [group, report] of Object.entries(dedupeReports)) {
+          if (!report) continue;
+          dedupeCombined.mergedCount += report.mergedCount;
+          dedupeCombined.sameTitleGroups += report.sameTitleGroups.length;
+          dedupeCombined.conflicts += report.conflicts.length;
+          dedupeCombined.statusViolations += report.statusViolations.length;
+          if (report.mergedCount || report.conflicts.length || report.sameTitleGroups.length || report.statusViolations.length) {
+            dedupeDoc.push(renderDedupeReport(report, { scope: group }));
+          }
+        }
         const manifestTotals = {};
         for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
           const groupItems = grouped.get(group) || [];
@@ -9251,6 +10718,31 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         if (!entries.length) {
           throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
         }
+        entries.push({
+          name: `${baseName}/reports/dedupe-report.md`,
+          data: dedupeDoc.length ? dedupeDoc.join("\n\n---\n\n") : "# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A\n\n\u5404\u7C7B\u522B\u5747\u672A\u53D1\u73B0\u540C ID \u91CD\u590D\u3001\u540C\u540D\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002\n",
+          kind: "report"
+        });
+        if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
+          const notionBundle = buildNotionBundle(Object.fromEntries(grouped), {
+            version: SCRIPT_VERSION,
+            selectedFields: selectedFields && selectedFields.size ? selectedFields : null
+          });
+          assertNotionBundleIntegrity(notionBundle);
+          for (const file of notionBundle.files) {
+            if (file.fileName.endsWith(".csv")) continue;
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: file.fileName.endsWith(".json") ? "config" : "report" });
+          }
+          for (const file of notionBundle.files.filter((f) => f.fileName.endsWith(".md") && !f.fileName.startsWith("NOTION"))) {
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: "markdown" });
+          }
+        }
         const manifest = buildBackupManifest({
           profile: profileStamp(),
           tasks,
@@ -9262,7 +10754,9 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           filterLabel: filter && filter.active ? filter.label : "\u5168\u90E8\u65F6\u95F4",
           storageLevel: state.persistLevel || "full",
           errors: warnings,
-          countsByDir: manifestTotals
+          countsByDir: manifestTotals,
+          enrichment: enrichment || null,
+          dedupe: dedupeCombined
         });
         const readme = buildBackupReadme(manifest);
         const listed = [
@@ -9285,9 +10779,11 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         setOverlayStatus(
           `\u4E00\u952E\u5907\u4EFD\u5B8C\u6210${incomplete ? "\uFF08\u90E8\u5206\u5B8C\u6210\uFF09" : ""}\u3002
 \u6761\u76EE\uFF1A${items.length}\uFF08${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("\u3001")}\uFF09
+${formatFetchSummary(summarizeFetchStatuses(items))}
 \u538B\u7F29\u5305\uFF1A${fileName}
 \u5185\u542B ${packed.files.length} \u4E2A\u6587\u4EF6\uFF0C\u53E6\u6709 MANIFEST.json / README.txt
-` + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
+` + (fetchStatusNote(manifest.fetchStatus) ? `\u8BF4\u660E\uFF1A${fetchStatusNote(manifest.fetchStatus)}
+` : "") + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
 ${warnings.map((w) => `\xB7 ${w}`).join("\n")}
 ` : "") + (incomplete ? "\u82E5\u6709\u7C7B\u522B\u6CA1\u8DD1\u5B8C\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002\n" : "") + (storageNotice ? `${storageNotice}
 ` : "")

@@ -45,6 +45,17 @@ export const DIARY_BANNED_FIELD_IDS = [
   'cover',
   'mediaType',
   'status',
+  // 第 9 轮新拆出的角色/版本字段同样是"媒体的"，日记库里一概不许出现
+  'director',
+  'writers',
+  'casts',
+  'imdb',
+  'binding',
+  'pages',
+  'series',
+  'edition',
+  'medium',
+  'discCount',
 ];
 
 /**
@@ -58,7 +69,7 @@ export const NOTION_SCHEMAS = {
     database: '豆瓣书籍',
     primaryKey: 'subjectId',
     views: [
-      { name: '全部书籍', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'author', 'pubYear', 'genre'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
+      { name: '全部书籍', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'author', 'pubYear', 'publisher'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
       { name: '封面墙', type: 'gallery', cover: 'cover', fields: ['title', 'author', 'myRating', 'status'] },
       { name: '想读', type: 'table', filter: { field: 'status', equals: '想读' }, fields: ['title', 'author', 'doubanRating', 'link'] },
       { name: '同步排错（技术）', type: 'table', technical: true, fields: ['subjectId', 'fetchStatus', 'fetchError', 'encodingStatus', 'markedAt'] },
@@ -73,8 +84,10 @@ export const NOTION_SCHEMAS = {
       { name: '出版日期', id: 'dateText' },
       { name: '出版年份', id: 'year', type: 'number' },
       { name: 'ISBN', id: 'identifier' },
-      { name: '国家/地区', id: 'countryOrRegion', available: false },
-      { name: '流派/类型', id: 'genre' },
+      { name: '原作名', id: 'originalTitle' },
+      { name: '装帧', id: 'binding' },
+      { name: '页数', id: 'pages' },
+      { name: '丛书', id: 'series' },
       { name: '内容简介', id: 'summary' },
       { name: '封面', id: 'cover', type: 'url' },
       { name: '豆瓣链接', id: 'link', type: 'url', required: true },
@@ -86,7 +99,7 @@ export const NOTION_SCHEMAS = {
     database: '豆瓣影视',
     primaryKey: 'subjectId',
     views: [
-      { name: '全部影视', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'director', 'year', 'genre'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
+      { name: '全部影视', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'director', 'casts', 'year', 'genre'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
       { name: '海报墙', type: 'gallery', cover: 'cover', fields: ['title', 'director', 'myRating', 'status'] },
       { name: '想看', type: 'table', filter: { field: 'status', equals: '想看' }, fields: ['title', 'director', 'doubanRating', 'link'] },
       { name: '同步排错（技术）', type: 'table', technical: true, fields: ['subjectId', 'fetchStatus', 'fetchError', 'encodingStatus', 'markedAt'] },
@@ -95,16 +108,19 @@ export const NOTION_SCHEMAS = {
       { name: '标题', id: 'title', required: true },
       { name: '观看状态', id: 'status', required: true },
       // 导演/编剧/主演：解析器目前只给出笼统的"创作者"，拆三个角色要等真实页面样本确认选择器
-      { name: '导演', id: 'creators', role: 'director', available: false },
-      { name: '编剧', id: 'director', available: false },
-      { name: '主演', id: 'casts', available: false },
+      // 第 9 轮：三个角色各自取 #info 里独立的 `<span class="pl">`，
+      // 不再把导演塞进「创作者」让"编剧=导演、主演=空"。
+      { name: '导演', id: 'director', role: 'director' },
+      { name: '编剧', id: 'writers', role: 'writer' },
+      { name: '主演', id: 'casts', role: 'cast' },
       { name: '豆瓣评分', id: 'doubanRating', type: 'number' },
       { name: '我的评分', id: 'myRating', type: 'number' },
       { name: '上映日期', id: 'dateText' },
       { name: '年份', id: 'year', type: 'number' },
       { name: '制片国家/地区', id: 'countryOrRegion' },
       { name: '类型', id: 'genre' },
-      { name: 'IMDb', id: 'imdb', available: false },
+      { name: '语言', id: 'language' },
+      { name: 'IMDb', id: 'imdb' },
       { name: '内容简介', id: 'summary' },
       { name: '海报', id: 'cover', type: 'url' },
       { name: '豆瓣链接', id: 'link', type: 'url', required: true },
@@ -130,9 +146,12 @@ export const NOTION_SCHEMAS = {
       { name: '唱片厂牌', id: 'publisherOrStudio' },
       { name: '发行日期', id: 'dateText' },
       { name: '发行年份', id: 'year', type: 'number' },
-      { name: '国家/地区', id: 'countryOrRegion', available: false },
+      { name: '唱片国家/地区', id: 'countryOrRegion' },
       { name: '流派', id: 'genre' },
+      { name: '介质', id: 'medium' },
+      { name: '唱片数', id: 'discCount' },
       { name: '条形码', id: 'identifier' },
+      { name: '曲目列表', id: 'tracklist', available: false, reason: '需要"每首歌一行"的数据模型，本轮未实现，先不拿半截字符串凑一列' },
       { name: '专辑简介', id: 'summary' },
       { name: '封面', id: 'cover', type: 'url' },
       { name: '豆瓣链接', id: 'link', type: 'url', required: true },
@@ -200,16 +219,10 @@ export const LEGACY_HEADER_MAP = Object.fromEntries(
   FIELD_SCHEMA.filter((f) => f.notionKey).map((f) => [f.notionKey, f.id]),
 );
 
-/** 抓取状态的对外口径（任务书 §一-7：语义必须明确，失败不得冒充成功） */
-export const FETCH_STATUS_LABELS = {
-  pending: '待补抓详情',
-  running: '补抓中',
-  completed: '已补详情',
-  failed: '补抓失败',
-  // 新增：用户主动只备份列表页（关着「补全书影音详情页」跑完的一批）
-  // 与"排队还没抓"是两件事，混在 pending 里就会被读成"抓取坏了"。
-  skipped: '仅列表页（未补详情）',
-};
+// 抓取状态的对外口径只有一份真源（src/fetch-status.mjs）。
+// 这里曾经复制过一份字面量 —— 两处漂移的后果是"Notion 显示 pending、UI 显示待补抓"，
+// 所以改成再导出，任何口径调整只需改一个文件。
+export { FETCH_STATUS_LABELS } from './fetch-status.mjs';
 
 /** 状态映射严格分媒体（任务书 §四）：不同媒体不得共用一套状态词 */
 export const STATUS_VOCABULARY = {

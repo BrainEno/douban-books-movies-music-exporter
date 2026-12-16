@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<!--
+  详情页夹具（结构手工整理，非抓包快照）：沙箱不能访问 douban.com，
+  这里按 movie.douban.com/subject/xxx/ 的线上 DOM 形状复刻关键点：
+    · h1 里的标题 + `<span class="year">(年份)</span>`
+    · #info 里每个字段一个 `<span class="pl">标签:</span>`，值到下一个 <br/> 为止
+    · 导演 / 编剧 / 主演 是**三个独立字段**，多个链接之间用 " / " 分隔
+    · IMDb 在 #info 里（值是一个外站链接）
+    · 评分在 strong[property="v:average"]，类型在 [property="v:genre"]
+  字段与线上不一致时，本文件的断言就该失败——这正是它存在的意义。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>千与千寻 Spirited Away (2001)</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1><span property="v:name">千与千寻</span> <span property="v:alternateName">千と千尋の神隠し</span> <span class="year">(2001)</span></h1>
+    <div id="mainpic"><a href="https://movie.douban.com/subject/300001/photos"><img src="https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1910813120.jpg" width="145" alt="千与千寻 海报"/></a></div>
+    <div id="info">
+      <span class="pl">导演:</span> <a href="https://movie.douban.com/celebrity/1054443/">宫崎骏</a><br/>
+      <span class="pl">编剧:</span> <a href="https://movie.douban.com/celebrity/1023221/">宫崎骏</a><br/>
+      <span class="pl">主演:</span> <a href="https://movie.douban.com/celebrity/1000001/">柊瑠美</a> / <a href="https://movie.douban.com/celebrity/1000002/">入野自由</a> / <a href="https://movie.douban.com/celebrity/1000003/">夏木真理</a><br/>
+      <span class="pl">类型:</span> <span property="v:genre">动画</span> / <span property="v:genre">奇幻</span> / <span property="v:genre">冒险</span><br/>
+      <span class="pl">制片国家/地区:</span> 日本<br/>
+      <span class="pl">语言:</span> 日语<br/>
+      <span class="pl">上映日期:</span> <span property="v:initialReleaseDate" content="2001-07-20(日本)">2001-07-20(日本)</span><br/>
+      <span class="pl">片长:</span> 125 分钟<br/>
+      <span class="pl">又名:</span> 神隐少女(台) / Spirited Away<br/>
+      <span class="pl">IMDb:</span> <a href="https://www.imdb.com/title/tt0245429/" target="_blank">tt0245429</a><br/>
+    </div>
+    <div class="related_info">
+      <div id="link-report">
+        <div class="intro">
+          <div property="v:summary" class="">
+            千寻和爸爸妈妈一同驱车前往新家，在郊外的小路上不慎进入了神秘的隧道……
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="rating_self clearfix">
+      <strong class="ll rating_num" property="v:average">9.4</strong>
+      <span property="v:best" content="10.0"></span>
+      <span class="rating_people"><span property="v:votes">1034521</span> 人评价</span>
+    </div>
+  </div>
+</div>
+</body>
+</html>

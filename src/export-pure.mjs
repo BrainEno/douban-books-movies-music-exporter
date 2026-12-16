@@ -207,6 +207,22 @@ export const FIELD_SCHEMA = [
   { id: 'summary', label: '摘要 / Summary', spreadsheetKey: 'summary', notionKey: 'Summary' },
   { id: 'cover', label: '封面链接 / Cover URL', spreadsheetKey: 'cover', notionKey: 'Cover URL' },
   { id: 'link', label: '条目链接 / Douban URL', spreadsheetKey: 'link', notionKey: 'Douban URL' },
+  // 第 9 轮 §二：详情页真正能拿到、但原来根本没进模型的字段。
+  // 电影拆成 导演 / 编剧 / 主演 三个角色（旧实现只有笼统「创作者」，
+  // 于是"编剧"列着导演的名字、"主演"永远空）；书页有 装帧/页数/丛书；
+  // 音乐页有 介质/唱片数；IMDb 单列，不再和 ISBN/条形码挤在「identifier」里。
+  { id: 'originalTitle', appliesTo: ['book'], label: '原作名 / Original Title', spreadsheetKey: 'originalTitle', notionKey: 'Original Title' },
+  { id: 'language', appliesTo: ['movie'], label: '语言 / Language', spreadsheetKey: 'language', notionKey: 'Language' },
+  { id: 'director', appliesTo: ['movie'], label: '导演 / Director', spreadsheetKey: 'director', notionKey: 'Director' },
+  { id: 'writers', appliesTo: ['movie'], label: '编剧 / Writer', spreadsheetKey: 'writers', notionKey: 'Writer' },
+  { id: 'casts', appliesTo: ['movie'], label: '主演 / Cast', spreadsheetKey: 'casts', notionKey: 'Cast' },
+  { id: 'imdb', appliesTo: ['movie'], label: 'IMDb 编号 / IMDb ID', spreadsheetKey: 'imdb', notionKey: 'IMDb ID' },
+  { id: 'binding', appliesTo: ['book'], label: '装帧 / Binding', spreadsheetKey: 'binding', notionKey: 'Binding' },
+  { id: 'pages', appliesTo: ['book'], label: '页数 / Pages', spreadsheetKey: 'pages', notionKey: 'Pages' },
+  { id: 'series', appliesTo: ['book'], label: '丛书 / Series', spreadsheetKey: 'series', notionKey: 'Series' },
+  { id: 'edition', appliesTo: ['book'], label: '版次 / Edition', spreadsheetKey: 'edition', notionKey: 'Edition' },
+  { id: 'medium', appliesTo: ['music'], label: '介质 / Format', spreadsheetKey: 'medium', notionKey: 'Format' },
+  { id: 'discCount', appliesTo: ['music'], label: '唱片数 / Discs', spreadsheetKey: 'discCount', notionKey: 'Discs' },
   { id: 'subjectId', label: '条目ID / Subject ID', spreadsheetKey: 'subjectId', notionKey: 'Subject ID' },
   { id: 'rawInfo', label: '原始信息 / Raw Info', spreadsheetKey: 'rawInfo', notionKey: 'Raw Info' },
   { id: 'encodingStatus', label: '编码状态 / Encoding Status', spreadsheetKey: 'encodingStatus', notionKey: 'Encoding Status' },
@@ -265,8 +281,15 @@ export function effectiveSchema(options) {
   // 各自只在对应类型的行上有值——这比"为了少两列而丢掉正文"要好。
   const includeNote = Boolean(options && options.includeNoteFields);
   const includeBroadcast = Boolean(options && options.includeBroadcastFields);
-  if (!includeNote && !includeBroadcast) return FIELD_SCHEMA;
-  const merged = FIELD_SCHEMA.concat(
+  // 媒体专属列（导演 / 装帧 / 介质 …）只在批次里真有那种条目时出现。
+  // 不这么做的话，"只导出书"的 CSV 会挂着 导演/编剧/主演/介质 四列永久空白 ——
+  // 正是这一轮要消掉的"空列墙"。options.medias 缺省时一律保留（宁可多列也不悄悄丢字段）。
+  const medias = options && options.medias ? new Set(options.medias) : null;
+  const scoped = medias
+    ? FIELD_SCHEMA.filter((f) => !f.appliesTo || f.appliesTo.some((m) => medias.has(m)))
+    : FIELD_SCHEMA;
+  if (!includeNote && !includeBroadcast) return scoped;
+  const merged = scoped.concat(
     includeNote ? NOTE_FIELD_SCHEMA : [],
     includeBroadcast ? BROADCAST_FIELD_SCHEMA : []
   );
@@ -374,14 +397,56 @@ export function getNotionHeaders(selectedFields, options) {
  * @param {Array<{label:string, ids:Iterable<string>}>} groups 条件字段组
  * @returns {{fields:Set<string>, filled:Array<{label:string, ids:string[]}>}}
  */
-export function reconcileProfileFields(profileFields, allowedIds, groups = []) {
+/** 判断"方案是不是全选型"的阈值：方案声明的通用字段数 ÷ 通用字段总数 */
+export const EXHAUSTIVE_PLAN_RATIO = 0.6;
+
+/**
+ * "内容本身"的字段：日记/广播的正文与发布时间。
+ * 它们和"多一列元数据"不是一个量级 —— 少了 ISBN 只是少一列，
+ * 少了正文就是这份备份没有内容（任务书 §六-1 要求正文在所有格式里都在）。
+ * 所以即便用户用的是轻量方案，这两个字段也会被带回来，并在提示里说明。
+ */
+export const CONTENT_ESSENTIAL_FIELD_IDS = ['bodyMarkdown', 'publishedAt'];
+
+/**
+ * 方案字段集合与"这一批才存在的专属列"对账（REPORT.md §9 第 5 条 + 第二轮任务书 §五）。
+ *
+ * 真机现象有两种，方向相反，都必须成立：
+ *   · 在书影音场景下建的**全选型**方案（27 字段）拿去导广播，
+ *     广播专属列被静默裁掉 —— 用户只看到"少了 4 列"，不知道是方案干的。→ 该补。
+ *   · 用户故意建的**轻量**方案（只勾 书名/年份）拿去导日记，
+ *     如果为了"内容完整"硬塞回 6 列，就等于推翻了他的显式选择。→ 不该补，但要说。
+ *
+ * 区分这两者的不是字段组，而是**方案自己像不像"全都要"**：
+ * 声明的字段覆盖了通用字段的绝大多数 → 它没提这一组，只是因为当时这组还不存在/没看见；
+ * 只声明了很少字段 → 那是刻意的取舍，尊重它，但必须把省略说出来（绝不静默）。
+ *
+ * @param {Iterable<string>} profileFields 方案里的字段 id
+ * @param {Iterable<string>} allowedIds 本次真的能导出的字段 id
+ * @param {Array<{label:string, ids:Iterable<string>}>} groups 条件字段组
+ * @param {{baselineIds?: Iterable<string>, ratio?: number}} [options]
+ *        baselineIds = 判断"全选型"的分母（默认通用 FIELD_SCHEMA 的 id）
+ * @returns {{fields:Set<string>, filled:Array<{label:string, ids:string[]}>,
+ *            omitted:Array<{label:string, ids:string[]}>, exhaustive:boolean}}
+ */
+export function reconcileProfileFields(profileFields, allowedIds, groups = [], options = {}) {
   const allowed = new Set(allowedIds || []);
   // declared = 方案自己选的；result = 加上补齐之后的。
   // 两者必须分开判断：日记组与广播组共用 bodyMarkdown / images 这类 id，
   // 拿"补齐后"的集合去问"方案提没提过这组"，会让前一组补齐把后一组误判成已表态。
   const declared = new Set([...(profileFields || [])].filter((id) => allowed.has(id)));
+  // 一个字段都没声明 = 这不是一份方案（损坏/异常数据），不替用户猜他想要什么
+  if (!declared.size) return { fields: new Set(), filled: [], partial: [], omitted: [], exhaustive: false };
   const result = new Set(declared);
+  // 已经处理过的字段（跨组共享时用，避免同一条正文被两组各报一次）
+  const covered = new Set();
   const filled = [];
+  const omitted = [];
+  let filledPartial;
+  const baseline = new Set(options.baselineIds || FIELD_SCHEMA.map((f) => f.id));
+  const baselineKnown = [...baseline].filter((id) => allowed.has(id) || declared.has(id));
+  const hit = [...declared].filter((id) => baseline.has(id)).length;
+  const exhaustive = baseline.size > 0 && declared.size > 0 && hit / Math.max(1, baselineKnown.length || baseline.size) >= (options.ratio || EXHAUSTIVE_PLAN_RATIO);
   const idSets = groups.map((g) => new Set((g && g.ids) || []));
   groups.forEach((group, index) => {
     const ids = [...(group && group.ids ? group.ids : [])].filter((id) => allowed.has(id));
@@ -397,10 +462,23 @@ export function reconcileProfileFields(profileFields, allowedIds, groups = []) {
     const exclusive = ids.filter((id) => !shared.has(id));
     const probe = exclusive.length ? exclusive : ids;
     if (probe.some((id) => declared.has(id))) return; // 方案对这组表过态 → 尊重它
-    for (const id of ids) result.add(id);
+    if (!exhaustive) {
+      // 轻量方案：整组尊重它的取舍，但**正文与发布时间例外**（丢了就等于没备份内容）。
+      // 例外也要说出来，不然用户仍然是在猜"这列哪来的"。
+      // 只处理**还没被前面那组带进来**的字段：日记组与广播组共用 bodyMarkdown/publishedAt，
+      // 不去重就会出现"广播专属列也被补了正文"这种重复又误导的提示。
+      const fresh = ids.filter((id) => !covered.has(id));
+      const essential = fresh.filter((id) => CONTENT_ESSENTIAL_FIELD_IDS.includes(id));
+      const rest = fresh.filter((id) => !essential.includes(id));
+      for (const id of essential) { result.add(id); covered.add(id); }
+      if (essential.length) (filledPartial ||= []).push({ label: group.label || '专属字段', ids: essential });
+      if (rest.length) omitted.push({ label: group.label || '专属字段', ids: rest });
+      return;
+    }
+    for (const id of ids) { result.add(id); covered.add(id); }
     filled.push({ label: group.label || '专属字段', ids });
   });
-  return { fields: result, filled };
+  return { fields: result, filled, partial: filledPartial || [], omitted, exhaustive };
 }
 
 export function validateSelectedFields(selectedFields) {
@@ -505,10 +583,18 @@ export function itemStateKey(item) {
 // 抓取状态的"新旧"排序：completed > failed > pending > 未知。
 const FETCH_STATUS_RANK = { pending: 0, failed: 1, completed: 2 };
 
-export function fetchStatusRank(item) {
+/**
+ * 合并用的"谁的抓取状态更可信"排序（参数是**条目**）。
+ * 注意：src/fetch-status.mjs 里有个同名函数，参数是**状态值**，两者不是一回事，
+ * 读代码时极易拿错。这里改名 itemFetchRank，旧名留作别名以防外部引用断掉。
+ */
+export function itemFetchRank(item) {
   const status = String((item && item.fetchStatus) || '').toLowerCase();
   return status in FETCH_STATUS_RANK ? FETCH_STATUS_RANK[status] : -1;
 }
+
+/** @deprecated 条目用 itemFetchRank；状态值用 fetch-status.mjs 的 fetchStatusRank */
+export { itemFetchRank as fetchStatusRank };
 
 // 是否应当用 newItem 覆盖已存在的 oldItem，判定顺序（自上而下短路）：
 //   1) 抓取状态等级：completed > failed > pending > 未知
@@ -519,8 +605,8 @@ export function fetchStatusRank(item) {
 //   4) 以上全部并列 → 保留已在 state 中的条目（分页去重语义，同一页出现两次同一条目
 //      不应来回覆盖；test_export.mjs #10 依赖该行为）。
 export function shouldReplaceStateItem(oldItem, newItem) {
-  const rankOld = fetchStatusRank(oldItem);
-  const rankNew = fetchStatusRank(newItem);
+  const rankOld = itemFetchRank(oldItem);
+  const rankNew = itemFetchRank(newItem);
   if (rankNew !== rankOld) return rankNew > rankOld;
 
   const hasDetailOld = String((oldItem && (oldItem.title || oldItem.link)) || '') !== '';

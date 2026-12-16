@@ -109,6 +109,20 @@ import {
   PROFILE_SCHEMA_VERSION,
 } from './export-profile.mjs';
 import { createProfileUi } from './profile-ui.mjs';
+// 第二阶段（任务书 §一/§四/§五）：抓取状态语义、去重合并、Notion 分库交付各自成模块。
+// 放在入口层接线而不是塞进 export-pure，是因为这三件事的口径要能被独立单测钉住，
+// 而入口层只负责"把结果如实带到产物与 UI 上"。
+import {
+  markEnrichmentSkipped,
+  markEnrichmentRunning,
+  summarizeFetchStatuses,
+  fetchStatusNote,
+  formatFetchSummary,
+  isDetailFetched,
+  isDetailEnrichable,
+} from './fetch-status.mjs';
+import { dedupeItems, renderDedupeReport } from './dedupe.mjs';
+import { buildNotionBundle, assertNotionBundleIntegrity } from './notion-builder.mjs';
 
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
@@ -665,8 +679,13 @@ import {
         </button>
       </div>
       <div id="douban-media-export-panel-body" style="margin-top:8px;"></div>
+      <div id="douban-media-export-panel-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(panel);
+      // 诊断包入口挂在**面板外壳**上，而不是某个会被 innerHTML 重画的正文区里：
+      // 换页面、切视图、抓取结束后重画控制面，这个出口都得一直在 —— 排错时最怕的就是
+      // "刚才那个按钮没了"。
+      mountDiagnosticRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -712,8 +731,12 @@ import {
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
+      <div id="douban-media-export-overlay-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(overlay);
+      // 单页导出跑完时用户看到的是这个浮层，不是左侧面板 —— 诊断入口两边都得有，
+      // 否则"抓完发现某列空了"的那一刻正好是唯一需要它的时刻。
+      mountDiagnosticRow(overlay);
       setupCollapsibleBox(overlay, {
         bodySelector: "#douban-media-export-overlay-body",
         toggleSelector: "#douban-media-export-overlay-toggle",
@@ -1311,6 +1334,14 @@ import {
     }
     // P1-13：不再伪装 UA。GM_xmlhttpRequest 用真实浏览器指纹请求才最不容易被风控。
     function httpGetText(url) {
+      return httpGetTextRaw(url).then((html) => {
+        // 样本采集放在**唯一的取数出口**上：列表页、下一页、详情页、日记页都从这里过，
+        // 只挂在 fetchWithRetry 上会漏掉第一页与翻页（那些正是"改版"最先暴露的地方）。
+        recordPageSample(url, html);
+        return html;
+      });
+    }
+    function httpGetTextRaw(url) {
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -1427,6 +1458,173 @@ import {
         return fetchWithRetry(url, attempt + 1);
       }
     }
+    // ---------- 页面样本与诊断包（第 9 轮 §八） ----------
+    //
+    // 为什么脚本自己要做这件事：豆瓣一改版，"某一列抓不到"就只有一份真实页面能说明白。
+    // 让用户 F12 → Copy outerHTML 是不现实的（他们已经在自动化环境里被 chrome-extension
+    // 与"另存网页"折腾过一轮了），所以把样本采集放在抓取链路上，面板上一个按钮打包带走。
+    // 上限是硬要求：样本**绝不无界增长**，宁少不多。
+    const DIAGNOSTIC_SAMPLE_LIMIT = 12;
+    const DIAGNOSTIC_SAMPLE_BYTES = 300000;
+    const diagnosticSamples = [];
+    function classifySampleUrl(url) {
+      const u = String(url || '');
+      if (/\/subject\/\d+/.test(u)) {
+        if (/book\.douban/.test(u)) return 'book-detail';
+        if (/movie\.douban/.test(u)) return 'movie-detail';
+        if (/music\.douban/.test(u)) return 'music-detail';
+        return 'subject-detail';
+      }
+      if (/\/note\/\d+/.test(u)) return 'note-detail';
+      if (/\/status\/\d+/.test(u)) return 'broadcast-detail';
+      if (/\/statuses/.test(u)) return 'broadcast-list';
+      if (/\/notes/.test(u)) return 'note-list';
+      if (/\/collect|\/do|\/wish/.test(u)) return 'subject-list';
+      return 'other';
+    }
+    function recordPageSample(url, html) {
+      try {
+        const text = String(html || '');
+        if (!text) return;
+        const kind = classifySampleUrl(url);
+        // 同类样本只留最近几份，不同类之间互不挤占（否则详情页会把列表页全顶掉）
+        const sameKind = diagnosticSamples.filter((x) => x.kind === kind);
+        if (sameKind.length >= 4) {
+          const oldest = sameKind[0];
+          const i = diagnosticSamples.indexOf(oldest);
+          if (i >= 0) diagnosticSamples.splice(i, 1);
+        }
+        while (diagnosticSamples.length >= DIAGNOSTIC_SAMPLE_LIMIT) diagnosticSamples.shift();
+        const existing = diagnosticSamples.findIndex((x) => x.url === url);
+        if (existing >= 0) diagnosticSamples.splice(existing, 1);
+        diagnosticSamples.push({
+          url,
+          kind,
+          capturedAt: new Date().toISOString(),
+          bytes: text.length,
+          truncated: text.length > DIAGNOSTIC_SAMPLE_BYTES,
+          html: text.slice(0, DIAGNOSTIC_SAMPLE_BYTES),
+        });
+      } catch (_) {
+        // 采集失败绝不能影响抓取本身
+      }
+    }
+    function diagnosticSummary() {
+      const byKind = {};
+      for (const x of diagnosticSamples) byKind[x.kind] = (byKind[x.kind] || 0) + 1;
+      return {
+        version: SCRIPT_VERSION,
+        collectedAt: new Date().toISOString(),
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        pageUrl: typeof location !== 'undefined' ? location.href : '',
+        samples: diagnosticSamples.map((x) => ({ url: x.url, kind: x.kind, bytes: x.bytes, truncated: x.truncated, capturedAt: x.capturedAt })),
+        byKind,
+        archives: (() => {
+          try {
+            const info = collectArchiveEntries();
+            return { count: info.totals.count, items: info.totals.items, bytes: info.totals.bytes, corrupt: info.corrupt.length, storageUnavailable: Boolean(info.storageUnavailable) };
+          } catch (_) {
+            return { error: '读不出存档' };
+          }
+        })(),
+      };
+    }
+    function buildDiagnosticZip() {
+      const summary = diagnosticSummary();
+      const entries = [
+        {
+          name: 'README.txt',
+          data: [
+            '豆瓣导出工具 · 诊断包',
+            '',
+            `版本：${summary.version}`,
+            `生成时间：${summary.collectedAt}`,
+            `当前页面：${summary.pageUrl}`,
+            `浏览器：${summary.userAgent}`,
+            '',
+            '这个包是用来定位「某一列抓不到」的：',
+            '· this-page.html     —— 你点按钮时所在页面的原始 HTML',
+            '· samples/NN-*.html  —— 本轮抓取实际拿到的豆瓣页面（列表页 / 详情页各留几份）',
+            '· summary.json       —— 样本清单与本地断点存档概况',
+            '',
+            `本轮共留了 ${summary.samples.length} 份页面样本（上限 ${DIAGNOSTIC_SAMPLE_LIMIT} 份，单份上限 ${DIAGNOSTIC_SAMPLE_BYTES} 字符，超出会截断并在 summary.json 里标 truncated）。`,
+            '样本里含你自己的 Cookie 无关内容，但会带用户名与条目链接 —— 只发给要帮你排错的人。',
+          ].join('\n'),
+        },
+        { name: 'summary.json', data: JSON.stringify(summary, null, 2) },
+        {
+          name: 'this-page.html',
+          data: (() => {
+            try {
+              return String(document.documentElement?.outerHTML || '').slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+            } catch (_) {
+              return '（读不到当前页面 DOM）';
+            }
+          })(),
+        },
+      ];
+      diagnosticSamples.forEach((x, i) => {
+        const slug = String(x.url).replace(/^https?:\/\//, '').replace(/[^\w.\/-]+/g, '_').slice(-90);
+        entries.push({ name: `samples/${String(i + 1).padStart(2, '0')}-${x.kind}-${slug}.html`, data: x.html });
+      });
+      const seen = new Set();
+      const safe = entries.filter((e) => {
+        if (seen.has(e.name)) return false;
+        seen.add(e.name);
+        return true;
+      });
+      return { fileName: `douban-diagnostic-${SCRIPT_VERSION}.zip`, mimeType: 'application/zip', files: safe };
+    }
+    function mountDiagnosticRow(panel) {
+      const foot = panel.querySelector('[data-dbx-diag-foot]');
+      if (!foot || foot.dataset.mounted) return;
+      foot.dataset.mounted = '1';
+      const line = document.createElement('div');
+      line.style.cssText = 'display:flex;gap:6px;align-items:center;';
+      const hint = document.createElement('span');
+      hint.style.cssText = 'flex:1;';
+      hint.textContent = '\u67d0\u5217\u6293\u4e0d\u5230\uff1f\u5148\u628a\u771f\u5b9e\u9875\u9762\u6837\u672c\u53d1\u7ed9\u5e2e\u4f60\u6392\u9519\u7684\u4eba';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'douban-diagnostic-button';
+      btn.textContent = '\u5bfc\u51fa\u8bca\u65ad\u5305';
+      btn.style.cssText = 'border:1px solid #bcd;background:#f4f8ff;color:#2b6cb0;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;';
+      btn.addEventListener('click', () => downloadDiagnosticPackage());
+      line.appendChild(hint);
+      line.appendChild(btn);
+      foot.appendChild(line);
+    }
+
+    function setDiagnosticNote(text) {
+      try {
+        const host = document.querySelector('[data-dbx-diag-foot]');
+        if (!host) return;
+        let note = host.querySelector('[data-dbx-diag-note]');
+        if (!note) {
+          note = document.createElement('div');
+          note.setAttribute('data-dbx-diag-note', '1');
+          note.style.cssText = 'margin-top:6px;color:#2b6cb0;';
+          host.appendChild(note);
+        }
+        note.textContent = text;
+      } catch (_) {
+        // 反馈失败不影响下载本身
+      }
+    }
+    function downloadDiagnosticPackage() {
+      try {
+        const pkg = buildDiagnosticZip();
+        const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), 'application/zip');
+        triggerDownload(url, pkg.fileName);
+        // 反馈写在诊断入口那一行，**不要覆盖状态区**：那里正显示着"导出完成 / 抓了多少条"，
+        // 用户点诊断包往往就在导出完之后，把结论冲掉等于毁掉刚拿到的信息。
+        setDiagnosticNote(`已导出 ${pkg.fileName}（含 ${Math.max(0, pkg.files.length - 3)} 份页面样本）`);
+      } catch (error) {
+        console.warn('[豆瓣备份] 诊断包导出失败：', error);
+        alert(`诊断包导出失败：${error?.message || error}`);
+      }
+    }
+
     function cleanInfoLabel(label) {
       return normalizeText(label).replace(/[：:]\s*$/, "").replace(/\s+/g, "").trim();
     }
@@ -1724,8 +1922,18 @@ import {
         )?.textContent || qs(
           ".related_info .indent",
           doc
-        )?.textContent
-      ) || "";
+        )?.textContent ||
+          // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
+          // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
+          // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
+          qs(
+            '#link-report [property="v:summary"]',
+            doc
+          )?.textContent || qs(
+            '[property="v:summary"]',
+            doc
+          )?.textContent
+        ) || "";
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -1740,6 +1948,16 @@ import {
       let genre = "";
       let binding = "";
       let edition = "";
+      let pages = "";
+      let series = "";
+      let medium = "";
+      let discCount = "";
+      let originalTitle = "";
+      let language = "";
+      let director = "";
+      let writers = "";
+      let casts = "";
+      let imdb = "";
       if (media === "book") {
         author = extractBookAuthor(
           infoMap,
@@ -1789,6 +2007,30 @@ import {
             "Edition"
           ]
         );
+        // 第 9 轮：页数与丛书是 #info 里真实存在的标签（`<span class="pl">页数:</span>`
+        // / `丛书:`），以前根本没取，导出模型却列着「流派/类型」这种书页拿不到的字段。
+        pages = getInfoValue(
+          infoMap,
+          [
+            "\u9875\u6570",
+            "Pages"
+          ]
+        );
+        series = getInfoValue(
+          infoMap,
+          [
+            "\u4E66\u7CFB",
+            "\u4ECE\u4E66"
+          ]
+        );
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u539F\u4F5C\u540D",
+            "\u539F\u6587\u540D"
+          ]
+        );
+        // 豆瓣书页没有「类型/流派」字段。宁可留空，也不要拿丛书名或标签去冒充类型。
         genre = "";
       }
       if (media === "movie") {
@@ -1817,10 +2059,34 @@ import {
           /[()]/g,
           ""
         ) || "";
-        creators = getInfoValue(
+        // 第 9 轮：导演 / 编剧 / 主演 是三个不同的角色，旧实现只取了导演塞进「创作者」，
+        // 于是 Notion 里「主演」永远是空的、编剧列着导演名字。豆瓣电影页 #info 里
+        // 就是三个独立的 `<span class="pl">`，逐个取即可（多个链接由 extractInfoMap 拼成 "A / B"）。
+        director = getInfoValue(
           infoMap,
-          ["\u5BFC\u6F14"]
-        ) || item.intro || "";
+          ["\u5BFC\u6F14", "Director"]
+        );
+        writers = getInfoValue(
+          infoMap,
+          ["\u7F16\u5267", "Writer", "Writers"]
+        );
+        casts = getInfoValue(
+          infoMap,
+          ["\u4E3B\u6F14", "Actor", "Actors", "\u6F14\u5458"]
+        );
+        // creators 保留给旧格式（表格/JSON 的「创作者」列）——等于导演，不是三种人混一锅
+        creators = director || writers || casts || item.intro || "";
+        imdb = getInfoValue(
+          infoMap,
+          ["IMDb"]
+        );
+        language = getInfoValue(
+          infoMap,
+          [
+            "\u8BED\u8A00",
+            "Language"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -1831,10 +2097,7 @@ import {
         dateText = releaseDates.join(" / ") || yearText || "";
         year = (yearText.match(/\d{4}/) || [""])[0] || (dateText.match(/\d{4}/) || [""])[0];
         publisherOrStudio = countryOrRegion;
-        identifier = getInfoValue(
-          infoMap,
-          ["IMDb"]
-        );
+        identifier = imdb;
         genre = genres.join(" / ");
       }
       if (media === "music") {
@@ -1890,6 +2153,20 @@ import {
           infoMap,
           ["\u6D41\u6D3E"]
         );
+        medium = getInfoValue(
+          infoMap,
+          [
+            "\u4ECB\u8D28",
+            "Format"
+          ]
+        );
+        discCount = getInfoValue(
+          infoMap,
+          [
+            "\u5531\u7247\u6570",
+            "\u789F\u7247\u6570"
+          ]
+        );
       }
       return {
         ...item,
@@ -1915,8 +2192,21 @@ import {
         genre: normalizeText(genre),
         binding: normalizeText(binding),
         edition: normalizeText(edition),
+        pages: normalizeText(pages),
+        series: normalizeText(series),
+        medium: normalizeText(medium),
+        discCount: normalizeText(discCount),
+        director: normalizeText(director),
+        writers: normalizeText(writers),
+        casts: normalizeText(casts),
+        imdb: normalizeText(imdb),
+        originalTitle: normalizeText(originalTitle),
+        language: normalizeText(language),
         rawInfo: infoMap,
-        fetchStatus: "ok",
+        // 状态词表只有 pending/running/completed/failed/skipped；写 "ok" 会被
+        // normalizeFetchStatus 归到 pending，看起来就像"没抓过"。真正的 completed
+        // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
+        fetchStatus: "skipped",
         fetchError: "",
         encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
       };
@@ -2039,6 +2329,12 @@ import {
         items,
         worker: async (item) => {
           try {
+            // 发请求之前先写 running 并落盘一次。
+            // 差别很具体：旧代码在"请求发出但没返回"时条目仍是 pending，
+            // 用户中途关页面再回来，看不出这条是"没轮到"还是"抓到一半断了"；
+            // 现在 running 会被存档记住，续传时它仍是待补（不是 completed），
+            // 而账目里能区分"排队中"与"上一轮被中断"。
+            if (markEnrichmentRunning(item)) await flushCheckpoint(false);
             const out = await enrichItem(item);
             settled.push(out);
             await flushCheckpoint(false);
@@ -2195,13 +2491,33 @@ import {
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.NOTION) && pureDownloads.notion) {
-        downloads.notion = {
-          fileName: `${base}.notion.csv`,
-          url: createBlobUrl(
-            pureDownloads.notion.content,
-            "text/csv;charset=utf-8;"
-          ),
-        };
+        // 分库时用库名当文件名（豆瓣书籍.csv / 豆瓣日记.csv）：
+        // Notion 的 CSV 导入拿文件名当数据库名，用 douban-book-collect-….notion.csv
+        // 就得每次导入后手动改名——一个 3 秒的动作，做 5 次就很烦。
+        const bundle = pureDownloads.notion.bundle;
+        if (bundle) {
+          downloads.notion = {
+            fileName: bundle.fileName,
+            url: createBlobUrl(bundle.content, "application/zip"),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+            // zip 形态：正文走 .md 页面，CSV 只是属性表
+            bundle,
+            // 不再为 zip 里已经装着的那份 CSV 额外建一个 Blob URL：
+            // 多建等于白占内存，也会被 E2E 的"每个交付物恰好一个 URL"抓到（E2E.35）。
+            csvFileName: pureDownloads.notion.fileName,
+          };
+        } else {
+          downloads.notion = {
+            fileName: pureDownloads.notion.fileName || `${base}.notion.csv`,
+            url: createBlobUrl(
+              pureDownloads.notion.content,
+              "text/csv;charset=utf-8;"
+            ),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+          };
+        }
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
@@ -2467,10 +2783,25 @@ import {
       ];
     }
     /** 补齐说明 → 一句人话（自动直导走 overlay 状态，字段对话框走 notice） */
-    function filledFieldsNote(filled) {
-      if (!filled || !filled.length) return "";
-      const parts = filled.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001");
-      return `\u65b9\u6848\u91cc\u6ca1\u63d0\u53ca${parts}\uff0c\u5df2\u6309\u672c\u6b21\u5185\u5bb9\u81ea\u52a8\u8865\u9f50`;
+    function filledFieldsNote(reconcile) {
+      const filled = (reconcile && reconcile.filled) || [];
+      const partial = (reconcile && reconcile.partial) || [];
+      const omitted = (reconcile && reconcile.omitted) || [];
+      const parts = [];
+      if (filled.length) {
+        parts.push(
+          `\u65b9\u6848\u91cc\u6ca1\u63d0\u53ca${filled.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001")}\uff0c\u5df2\u6309\u672c\u6b21\u5185\u5bb9\u81ea\u52a8\u8865\u9f50`,
+        );
+      }
+      if (partial.length) {
+        // 轻量方案下唯一被破例带回来的东西：正文与时间。必须说明，不然像脚本自作主张
+        parts.push(
+          `\u65b9\u6848\u6ca1\u6709\u63d0\u53ca${partial.map((g) => g.label).join("\u3001")}\uff0c\u4f46\u6b63\u6587\u4e0e\u53d1\u5e03\u65f6\u95f4\u4e22\u4e86\u5c31\u7b49\u4e8e\u6ca1\u5907\u4efd\u5185\u5bb9\uff0c\u5df2\u4fdd\u7559\uff1b\u5176\u4f59\u4e13\u5c5e\u5217\u6309\u65b9\u6848\u7701\u7565`,
+        );
+      } else if (omitted.length) {
+        parts.push(`\u65b9\u6848\u672a\u5305\u542b${omitted.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001")}\uff0c\u672c\u6b21\u5df2\u7701\u7565`);
+      }
+      return parts.join("\uff1b");
     }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
@@ -2484,7 +2815,7 @@ import {
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
-      const note = filledFieldsNote(reconcile.filled);
+      const note = filledFieldsNote(reconcile);
       return {
         fields,
         formats: plan.formats,
@@ -2539,7 +2870,7 @@ import {
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            const fillNote = filledFieldsNote(reconcile.filled);
+            const fillNote = filledFieldsNote(reconcile);
             noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`
               + (fillNote ? `\uff08${fillNote}\uff09` : "");
           }
@@ -2811,6 +3142,19 @@ import {
           if (!selectedFormats.has(fmt)) continue;
           const entry = downloads[fmt];
           if (!entry) continue;
+          if (fmt === EXPORT_FORMATS.NOTION && entry.bundle && entry.bundle.url) {
+            // 日记/广播：一个 zip（CSV + 正文页面 + 视图配置 + 导入指南）
+            triggerDownload(entry.bundle.url, entry.bundle.fileName);
+            delivered.push({
+              format: fmt,
+              fileName: entry.bundle.fileName,
+              url: entry.bundle.url,
+              note: `${entry.database || "Notion"} 分库 / ${entry.bundle.fileCount || 0} 个文件`,
+            });
+            releaseObjectUrl(entry.bundle.url, OBJECT_URL_RELEASE_GRACE_MS);
+            await sleep(600);
+            continue;
+          }
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
             if (entry.bundle && entry.bundle.url) {
               triggerDownload(entry.bundle.url, entry.bundle.fileName);
@@ -3476,10 +3820,15 @@ import {
       }
 
       // 详情页补抓（可选）：复用同一个闸门与令牌，不新建并发系统
+      let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
+        // 待补清单的口径来自 fetch-status：只要不是 completed 就还要抓
+        //（旧代码写死 !== "completed" 但没排除"本轮决定不抓"的语义，两者在这里等价，
+        //  区别是现在 skipped 条目也会被这轮增量补上，正是任务书 §七-3 要的行为）
         const pendingSubjects = state.items.filter(
-          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
         );
+        enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
           setOverlayStatus(`列表抓取完成，开始补全 ${pendingSubjects.length} 个条目的详情页（每条 ≥2 秒）...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
@@ -3489,9 +3838,21 @@ import {
           if (blocked) abortAll = abortAll || `遇到风控：${blocked}`;
           if (cancelled) abortAll = abortAll || "用户停止";
         }
+      } else {
+        // 关键修复（真机误判的直接来源）：这一轮根本没发详情页请求，
+        // 却把 1,797 条留在 pending，Notion 里看起来就像"抓取全坏了"。
+        const changed = markEnrichmentSkipped(state.items, repackOnly ? "repack_only" : "enrich_off");
+        enrichment = {
+          enabled: false,
+          reason: repackOnly ? "只重新打包（沿用已有存档）" : "本轮未勾选「补全书影音详情页」",
+          marked: changed,
+        };
+        if (changed) {
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        }
       }
 
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -3517,7 +3878,7 @@ import {
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`没有抓到任何条目${abortAll ? `（${abortAll}）` : ""}。可以稍后重试；若页面提示需要登录，请先在浏览器里登录豆瓣，再点一次「一键全量备份」从断点继续。`);
@@ -3557,6 +3918,32 @@ import {
           if (!grouped.has(group)) grouped.set(group, []);
           grouped.get(group).push(item);
         }
+        // 去重（任务书 §四）：每个类别内部按 Subject ID 合并同一条目的多来源记录。
+        // 合并只发生在**交付副本**上，state 不动 —— 存档是续抓的依据，
+        // 在这里改它会连带影响下次运行的断点判定。
+        const dedupeReports = {};
+        for (const [group, list] of grouped) {
+          const { items: deduped, report } = dedupeItems(list);
+          grouped.set(group, deduped);
+          dedupeReports[group] = report;
+        }
+        const dedupeCombined = {
+          mergedCount: 0,
+          sameTitleGroups: 0,
+          conflicts: 0,
+          statusViolations: 0,
+        };
+        const dedupeDoc = [];
+        for (const [group, report] of Object.entries(dedupeReports)) {
+          if (!report) continue;
+          dedupeCombined.mergedCount += report.mergedCount;
+          dedupeCombined.sameTitleGroups += report.sameTitleGroups.length;
+          dedupeCombined.conflicts += report.conflicts.length;
+          dedupeCombined.statusViolations += report.statusViolations.length;
+          if (report.mergedCount || report.conflicts.length || report.sameTitleGroups.length || report.statusViolations.length) {
+            dedupeDoc.push(renderDedupeReport(report, { scope: group }));
+          }
+        }
         const manifestTotals = {};
         for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
           const groupItems = grouped.get(group) || [];
@@ -3593,7 +3980,37 @@ import {
         if (!entries.length) {
           throw new Error("所选格式没有生成任何文件");
         }
-        const manifest = buildBackupManifest({
+        // 去重报告必须落在包里（§四-4「对无法判定的重复条目输出可审计的处理报告」），
+        // 而不是只在控制台滚一行。
+        entries.push({
+          name: `${baseName}/reports/dedupe-report.md`,
+          data: dedupeDoc.length
+            ? dedupeDoc.join("\n\n---\n\n")
+            : "# 去重与冲突处理报告\n\n各类别均未发现同 ID 重复、同名冲突或跨媒体状态污染。\n",
+          kind: "report",
+        });
+        // Notion 分库交付（任务书 §五/§七）：视图配置 + 导入指南 + 正文页面文件。
+        if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
+          const notionBundle = buildNotionBundle(Object.fromEntries(grouped), {
+            version: SCRIPT_VERSION,
+            selectedFields: selectedFields && selectedFields.size ? selectedFields : null,
+          });
+          assertNotionBundleIntegrity(notionBundle);
+          for (const file of notionBundle.files) {
+            // CSV 本身由上面的分类别产物给出（同一套列口径），这里只补它做不到的部分
+            if (file.fileName.endsWith(".csv")) continue;
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: file.fileName.endsWith(".json") ? "config" : "report" });
+          }
+          for (const file of notionBundle.files.filter((f) => f.fileName.endsWith(".md") && !f.fileName.startsWith("NOTION"))) {
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: "markdown" });
+          }
+        }        const manifest = buildBackupManifest({
           profile: profileStamp(),
           tasks,
           items,
@@ -3604,7 +4021,9 @@ import {
           filterLabel: filter && filter.active ? filter.label : "全部时间",
           storageLevel: state.persistLevel || "full",
           errors: warnings,
-          countsByDir: manifestTotals
+          countsByDir: manifestTotals,
+          enrichment: enrichment || null,
+          dedupe: dedupeCombined,
         });
         const readme = buildBackupReadme(manifest);
         const listed = [
@@ -3627,7 +4046,9 @@ import {
         setOverlayStatus(
           `一键备份完成${incomplete ? "（部分完成）" : ""}。\n` +
           `条目：${items.length}（${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("、")}）\n` +
+          `${formatFetchSummary(summarizeFetchStatuses(items))}\n` +
           `压缩包：${fileName}\n内含 ${packed.files.length} 个文件，另有 MANIFEST.json / README.txt\n` +
+          (fetchStatusNote(manifest.fetchStatus) ? `说明：${fetchStatusNote(manifest.fetchStatus)}\n` : "") +
           (warnings.length ? `注意事项：\n${warnings.map((w) => `· ${w}`).join("\n")}\n` : "") +
           (incomplete ? "若有类别没跑完，再点一次「一键全量备份」会从断点继续。\n" : "") +
           (storageNotice ? `${storageNotice}\n` : "")

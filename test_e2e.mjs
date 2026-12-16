@@ -119,7 +119,10 @@ class MockStorage {
   getItem(key) {
     return this.store.has(key) ? this.store.get(key) : null;
   }
-  setItem(key, value) {
+  setItem(rawKey, value) {
+    // 与真 localStorage 对齐：键强制成字符串。否则测试驱动传错 key 时 Map 里会留下
+    // undefined，后面的 states() 直接崩在驱动里，看起来像产品的错。
+    const key = String(rawKey);
     this.calls += 1;
     const bytes = String(value).length;
     let itemsLen = -1;
@@ -203,6 +206,7 @@ class MockStorage {
   states() {
     const out = [];
     for (const [k, v] of this.store) {
+      if (typeof k !== 'string') continue; // 防御：见 setItem 的字符串化
       if (k.startsWith('douban_media_export_state:')) {
         try {
           out.push({ key: k, state: JSON.parse(v) });
@@ -800,7 +804,12 @@ await test('E2E.3 全格式导出：5 类文件均成功产生下载', () => {
   // Obsidian 的交付物变了：不再是散落的单个 .md，而是**一个 zip**（内含每个条目一篇 .md、
   // 每类型一个 .base 表格视图、以及整包只声明一次来源的 README.txt）。
   // 这正是 REPORT.md §9 第 9 条要的形态，所以这里进包里核对结构，而不是只看文件名。
-  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.json', '.obsidian.zip']) {
+  // 第 9 轮 §五：Notion 不再是"一份 .notion.csv 全库混装"，而是**每库一个 CSV，
+  // 文件名就是库名**（豆瓣书籍.csv / 豆瓣影视.csv …），因为 Notion 导入时用文件名当库名，
+  // 用户不必再手动重命名。所以这里按库名核对，而不是按 .notion.csv 后缀。
+  assert.ok(s2.byName('.csv').some((f) => /^豆瓣书籍\.csv$/.test(f.fileName)),
+    `应交付以库名命名的 Notion CSV（豆瓣书籍.csv），实际：${s2.downloads.map((d) => d.fileName).join(', ')}`);
+  for (const ext of ['.csv', '.xlsx', '.json', '.obsidian.zip']) {
     assert.ok(s2.byName(ext).length >= 1, `应生成 ${ext} 文件，实际：${s2.downloads.map((d) => d.fileName).join(', ')}`);
   }
   const obsParsed = parseZip(s2.firstByName('.obsidian.zip').bytes);
@@ -1621,20 +1630,27 @@ await test('E2E.27 mammoth（真实 docx 读取库）能打开端到端产出的
   assert.match(r.value, /搬家/, '标签应读得回来');
 });
 
-await test('E2E.28 日记导出的 Notion CSV 必须带正文/标签列（审计缺陷的回归防线）', () => {
+await test('E2E.28 日记的 Notion 交付必须带正文与标签，且表头是纯中文', () => {
   assertDriven(s14, '场景 14');
-  const notion = (s14.files || []).find((f) => /\.notion\.csv$/.test(f.fileName));
-  assert.ok(notion && notion.content, `应产出 .notion.csv，实际：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
-  // 列名沿用本仓库既有约定：表头写中英双语 label（Notion 导入后属性名即"正文 / Body"），
-  // 与 E2E.10 断言 "条目ID / Subject ID" 是同一套。
-  const rows = csvTable(notion.content);
-  const header = Object.keys(rows[0] || {});
-  for (const col of ['正文 / Body', '标签 / Tags', '发布时间 / Published At']) {
-    assert.ok(header.includes(col), `Notion CSV 表头应含「${col}」（否则日记导入 Notion 后是空页），实际：${JSON.stringify(header.slice(0, 8))}`);
+  // 第 9 轮 §三/§五：日记正文**不进 Notion 属性**（富文本属性约 2000 字上限，
+  // 塞进去就是静默截断）。交付形态改为：一个 .notion.zip = 属性 CSV（含显式标注的
+  // 正文摘要列）+ 每篇一页的 豆瓣日记/*.md。断言也随之从"CSV 里有整篇正文"
+  // 改成"摘要在 CSV、全文在页面"，强度不降：两处都要读得回正文。
+  const notion = notionDeliverable(s14);
+  assert.equal(notion.kind, 'zip', `日记应交付 .notion.zip（属性 CSV + 每条一页），实际：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0] || [];
+  assert.ok(!header.some((h) => /\/[A-Za-z]/.test(h)), `Notion 表头不该是中英双语（"正文 / Body"），实际：${header.join(' | ')}`);
+  for (const col of ['正文摘要', '标签', '发布时间']) {
+    assert.ok(header.includes(col), `属性 CSV 表头应含「${col}」，实际：${JSON.stringify(header.slice(0, 10))}`);
   }
-  const bodyCell = (rows[0] || {})['正文 / Body'] || '';
-  assert.match(bodyCell, /堆积了三年/, '正文单元格必须真的有正文内容');
-  assert.match((rows[0] || {})['标签 / Tags'] || '', /搬家/, '标签列必须有值');
+  const bodyIdx = header.indexOf('正文摘要');
+  assert.ok(String((rows[1] || [])[bodyIdx] || '').length > 4, '摘要列要真的有内容，不是空串');
+  assert.equal(notion.pages.length >= 2, true, `包内应每篇日记一个 .md，实际：${notion.pages.map((x) => x.name).join(', ')}`);
+  assert.ok(notion.pages.some((x) => /豆瓣日记\//.test(x.name)), '页面文件应在 豆瓣日记/ 目录下');
+  const full = notion.pages.map((x) => x.text).join('\n');
+  assert.match(full, /堆积了三年/, '正文全文必须能在页面里读回来');
+  assert.match(full, /搬家/, '标签要进页面');
 });
 
 await test('E2E.29 表格 CSV 在日记导出里同样带正文列，书影音导出不带（避免空列噪声）', () => {
@@ -1898,9 +1914,11 @@ await test('E2E.36 面板明确选了 Notion：历史（表格+Markdown）不得
   assert.ok(hit, '前置：驱动器应看到格式对话框');
   assert.deepEqual(hit.checked, ['notion'], `对话框应只勾 notion（面板的本次选择），实际 ${JSON.stringify(hit.checked)}`);
   assert.ok(/面板|你在面板/.test(hit.notice), `提示应说明勾选来自面板选择，实际：${hit.notice}`);
-  const csvFiles = s16panel.downloads.filter((d) => /\.csv$/.test(d.fileName));
-  assert.equal(csvFiles.length, 1, `只应下载 Notion CSV 一份，实际：${s16panel.downloads.map((d) => d.fileName).join(', ')}`);
-  assert.ok(/\.notion\.csv$/.test(csvFiles[0].fileName), '下载的必须是 .notion.csv');
+  // 日记勾 Notion 时的交付物是一份 .notion.zip（属性 CSV 在包里），仍然只有一份文件
+  const hits = s16panel.downloads.filter((d) => /\.notion\.zip$|^豆瓣.+\.csv$/.test(d.fileName));
+  assert.equal(hits.length, 1, `只应下载 Notion 产物一份，实际：${s16panel.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.ok(/\.notion\.zip$/.test(hits[0].fileName) || /^豆瓣.+\.csv$/.test(hits[0].fileName),
+    `下载的必须是 Notion 交付物，实际 ${hits[0].fileName}`);
 }, 'PR#7-3');
 
 await test('E2E.37 面板留在默认「全部导出」时仍沿用历史（记忆功能不能被优先级修死）', () => {
@@ -2253,14 +2271,19 @@ await test('E2E.47 页面结构不是广播列表时必须报结构问题（不�
 await test('E2E.48 六种格式都产出，且广播正文在每一种产物里都活着', async () => {
   assertDriven(sBcAll, '广播全格式');
   const names = sBcAll.downloads.map((d) => d.fileName);
-  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.obsidian.zip', '.docx', '.json']) {
+  for (const ext of ['.csv', '.notion.zip', '.xlsx', '.obsidian.zip', '.docx', '.json']) {
     assert.ok(names.some((n) => n.endsWith(ext)), `缺少 ${ext} 产物：${names.join(', ')}`);
   }
   const csv = sBcAll.byName('.csv')[0].content;
   assert.ok(csv.includes('广播内容 / Body') || csv.includes('正文 / Body'), 'CSV 应有广播正文列');
   assert.ok(csv.includes('这个说法有意思'), 'CSV 应含广播文本（转播按语）');
-  const notion = sBcAll.byName('.notion.csv')[0].content;
-  assert.ok(notion.includes('动态类型 / Activity'), 'Notion CSV 应有活动类型列');
+  // 广播同日记：正文走页面文件，属性 CSV 只留标注过的摘要列（§三-4 禁止静默截断）
+  const notion = notionDeliverable(sBcAll);
+  const bcHeader = (parseCsvRows(notion.csv)[0] || []).join('|');
+  assert.ok(/动态类型/.test(bcHeader), `Notion 属性表应有活动类型列，实际：${bcHeader}`);
+  assert.ok(!/\/[A-Za-z]/.test(bcHeader), `Notion 表头不该中英双语：${bcHeader}`);
+  assert.ok(notion.pages.length >= 10, `广播应每条一页，实际 ${notion.pages.length} 页`);
+  assert.ok(notion.pages.some((x) => x.text.includes('植物是需要谈话的')), '转发原文要在页面里读得回来');
   const json = JSON.parse(sBcAll.byName('.json')[0].content);
   assert.equal(json.length, 11, `两页去重后应 11 条，实际 ${json.length}`);
   const reshare = json.find((x) => x.broadcastId === '4004');
@@ -2749,11 +2772,21 @@ await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接�
   const refetched = sBkResume.requests.filter((u) => /book\.douban\.com|movie\.douban\.com/.test(u));
   assert.deepEqual(refetched, [], `已完成的类别不该重抓，实际重抓：${refetched.join(' ')}`);
   assert.equal(sBkResume.dialogSteps.includes('resume'), true, '应先问「继续/重新/直接打包」');
-  const rManifest = backupZipArtifacts(sBkResume).manifest;
+  const resumeArt = backupZipArtifacts(sBkResume);
+  const artNames = resumeArt.names;
+  const artParsed = resumeArt.parsed;
+  const rManifest = resumeArt.manifest;
   const bookRow = rManifest.tasks.find((t) => t.key === 'book-collect');
   assert.equal(bookRow.status, 'done');
   assert.equal(bookRow.pages, 2, '续跑要沿用存档里的第 2 页记账，而不是从零重算');
-  assert.equal(rManifest.totals.byDir.books, 4, '已存档的书条目仍要进包');
+  // 第 9 轮 §四：存档里同一 Subject ID 的重复行会按"终态优先"合并，
+  // 所以 4 条输入进包是 3 条 —— 合并必须发生在**报告里可见**的地方，不能悄悄丢数据。
+  assert.equal(rManifest.totals.byDir.books, 3, `已存档的书条目去重后进包（4 输入 → 3 输出）`);
+  const dedupeName = artNames.find((n) => n.endsWith('reports/dedupe-report.md'));
+  assert.ok(dedupeName, `包里应有去重报告，实际报告目录：${artNames.filter((n) => /reports\//.test(n)).join(', ') || '（无）'}`);
+  const dedupeMd = zipEntryText(artParsed, dedupeName);
+  assert.match(dedupeMd, /同 ID 合并 1 次/, `去重报告要写清合并了几次：${dedupeMd.slice(0, 400)}`);
+  assert.match(dedupeMd, /100001/, '被合并的条目 ID 要能在报告里查到');
   assert.equal(backupZipArtifacts(sBkResume).names.some((n) => n.includes('/books/')), true);
 
   assertDriven(sBkRepack, '一键备份直接打包');
@@ -2764,6 +2797,324 @@ await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接�
   assert.deepEqual(Object.keys(pManifest.totals.byDir).sort(), ['books', 'broadcasts', 'notes'], `打包目录应与存档里真有条目的类别一致：${JSON.stringify(pManifest.totals.byDir)}`);
   assert.equal(sBkRepack.dialogSteps.includes('resume'), true, '有存档时要先问用户怎么处理，不能直接开抓');
 });
+
+// ============================================================
+// 第 9 轮：Notion 交付物的读取 helper
+//
+// 分库以后 Notion 的产物有两种形状：书/影/音是**每库一个 CSV**（文件名就是库名，
+// 免得用户导入后还要手动重命名），日记/广播是一个 **.notion.zip**（属性 CSV +
+// 每条一页的 .md —— Notion 富文本属性有约 2000 字上限，长正文只能走页面）。
+// 断言必须接受这两种形状，否则一改交付格式就会假红。
+// ============================================================
+
+function notionDeliverable(run) {
+  const zip = run.files.find((f) => f.fileName.endsWith('.notion.zip'));
+  if (zip) {
+    const pkg = parseZip(zip.bytes);
+    assert.deepEqual(pkg.errors, [], 'Notion 交付包必须是合法 zip');
+    const csvEntry = pkg.entries.find((e) => e.name.endsWith('.csv'));
+    const viewsEntry = pkg.entries.find((e) => e.name.endsWith('notion-views.json'));
+    const guideEntry = pkg.entries.find((e) => /NOTION-.*\.md$/.test(e.name));
+    return {
+      kind: 'zip',
+      pkg,
+      csvName: csvEntry ? csvEntry.name : '',
+      csv: csvEntry ? zipEntryText(pkg, csvEntry.name) : '',
+      views: viewsEntry ? zipEntryText(pkg, viewsEntry.name) : '',
+      guide: guideEntry ? zipEntryText(pkg, guideEntry.name) : '',
+      pages: pkg.entries.filter((e) => e.name.endsWith('.md') && !/NOTION-/.test(e.name))
+        .map((e) => ({ name: e.name, text: zipEntryText(pkg, e.name) })),
+    };
+  }
+  const csv = run.files.find((f) => /^豆瓣.+\.csv$/.test(f.fileName) || f.fileName.endsWith('.notion.csv'));
+  assert.ok(csv, `应交付 Notion CSV，实际：${run.files.map((f) => f.fileName).join(', ') || '（无）'}`);
+  return { kind: 'csv', csvName: csv.fileName, csv: csv.content, pages: [], views: '', guide: '' };
+}
+
+/** 带引号感知的 CSV 解析（正文摘要里出现逗号/引号是常态，split(',') 会切碎） */
+function parseCsvRows(text) {
+  const body = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = '';
+  let quoted = false;
+  let cur = [];
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quoted) {
+      if (ch === '"') { if (body[i + 1] === '"') { row += '"'; i += 1; } else quoted = false; }
+      else row += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ',') { cur.push(row); row = ''; }
+    else if (ch === '\n') { cur.push(row); rows.push(cur); cur = []; row = ''; }
+    else if (ch !== '\r') row += ch;
+  }
+  if (row || cur.length) { cur.push(row); rows.push(cur); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ''));
+}
+
+// ============================================================
+// 第 9 轮 §一：补详情开/关两种情况的账目（真实链路上验，不信单元层的说法）
+// ============================================================
+
+let sBkNoEnrich, sBkIncremental;
+try {
+  sBkNoEnrich = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: {
+      ...BK_ROUTES_FULL,
+      '/subject/100001/': loadFixture('book-detail-100001.html'),
+      '/subject/100002/': loadFixture('book-detail-100002.html'),
+      '/subject/100003/': loadFixture('book-detail-100003.html'),
+    },
+    formats: ['notion', 'json'],
+    // 把「补全书影音详情页」取消勾选：这一轮**一个详情页都不该发**，
+    // 而产物必须老实说"只抓了列表页"，不能写成"待补抓 pending"糊弄人。
+    dialogPlan: [
+      { key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全书影音详情页/ },
+    ],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkIncremental = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: {
+      ...BK_ROUTES_FULL,
+      '/subject/100002/': loadFixture('book-detail-100002.html'),
+      '/subject/100003/': loadFixture('book-detail-100003.html'),
+    },
+    formats: ['json', 'notion'],
+    // 这次**勾上**「补全书影音详情页」：只该发给没抓过的条目
+    dialogPlan: [
+      { key: 'resume', heading: /检测到上一次备份的进展/, label: /继续抓取未完成部分/ },
+      { key: 'scope', heading: /选择范围/, label: /开始备份/ },
+    ],
+    seedState: {
+      key: BK_BACKUP_KEY,
+      value: (() => {
+        const seed = backupSeedState(['book-collect', 'book-wish', 'movie-collect', 'movie-wish', 'music-collect', 'music-wish', 'notes', 'broadcasts']);
+        // 存档里两类状态并存：100001 已补过详情（不该再抓），100002/100003 是"上次只备了列表页"
+        seed.items = [
+          { media: 'book', mediaType: 'book', subjectId: '100001', title: '已补过的书', link: 'https://book.douban.com/subject/100001/', status: '读过', fetchStatus: 'completed', creators: '老数据', markedAt: '2020-01-01', myRating: 5, comment: '我写的简评' },
+          { media: 'book', mediaType: 'book', subjectId: '100002', title: '活着', link: 'https://book.douban.com/subject/100002/', status: '读过', fetchStatus: 'skipped', markedAt: '2021-02-02', myRating: 4 },
+          { media: 'book', mediaType: 'book', subjectId: '100003', title: '许三观卖血记', link: 'https://book.douban.com/subject/100003/', status: '想读', fetchStatus: 'pending' },
+        ];
+        seed.visitedStarts = [];
+        return seed;
+      })(),
+    },
+    budgetMs: 60000,
+    timerClampMs: 30,
+  });
+} catch (err) {
+  console.log(`  [基础设施] 补详情开/关场景未能跑完：${String(err && err.message).split('\n')[0]}`);
+  console.log(err && err.stack ? `  [基础设施] ${err.stack.split('\n').slice(0, 4).join(' | ')}` : '');
+}
+
+await test('E2E.75 关着「补详情」跑完：条目记成 skipped，产物说"仅列表页"而不是 pending', () => {
+  assertDriven(sBkNoEnrich, '一键备份（关补详情）');
+  const detailHits = sBkNoEnrich.requests.filter((u) => /\/subject\/\d+/.test(u));
+  assert.equal(detailHits.length, 0, `取消勾选后一个详情页都不该请求，实际：${detailHits.join(' ')}`);
+  const art = backupZipArtifacts(sBkNoEnrich);
+  const counts = art.manifest.fetchStatus.counts;
+  assert.ok(counts.skipped > 0, `书影音条目应记为 skipped（仅列表页），实际 ${JSON.stringify(counts)}`);
+  assert.equal(counts.pending, 0, `不该再有"排队中 pending"的假象：${JSON.stringify(counts)}`);
+  assert.equal(art.manifest.fetchStatus.scope, 'subject-detail', '这本账要写清只统计走详情页补抓的条目');
+  const readme = zipEntryText(art.parsed, art.names.find((n) => n.endsWith('README.txt')));
+  assert.ok(/列表页|未补详情|仅列表页/.test(readme), `README 要说明这轮没补详情页：${readme.slice(0, 400)}`);
+  // 每库一个 CSV，文件名就是库名（Notion 用文件名当库名），且表头是纯中文
+  const notionCsvs = art.names.filter((n) => /豆瓣(书籍|影视|音乐|日记|广播)\.csv$/.test(n));
+  assert.ok(notionCsvs.length >= 3, `应交付按库拆分的 CSV，实际：${art.names.filter((n) => n.endsWith('.csv')).join(', ')}`);
+  const bookCsv = art.names.find((n) => n.endsWith('豆瓣书籍.csv'));
+  const headerLine = parseCsvRows(zipEntryText(art.parsed, bookCsv))[0].join('|');
+  assert.ok(!/\/[A-Za-z]/.test(headerLine), `表头不该是"标题 / Name"这种中英双语：${headerLine}`);
+  assert.ok(art.names.some((n) => n.endsWith('notion/notion-views.json')), '包里应有分库视图定义');
+  assert.ok(art.names.some((n) => /NOTION-.*\.md$/.test(n)), '包里应有导入指南');
+});
+
+await test('E2E.76 勾上「补详情」续跑：只补没抓过的条目，已抓的不重抓、用户数据不被覆盖', () => {
+  assertDriven(sBkIncremental, '一键备份（续跑补详情）');
+  const detailHits = sBkIncremental.requests.filter((u) => /\/subject\/\d+/.test(u));
+  const hitIds = detailHits.map((u) => (u.match(/\/subject\/(\d+)/) || [])[1]).filter(Boolean);
+  assert.ok(!hitIds.includes('100001'), `已 completed 的条目不得重抓，实际请求：${detailHits.join(' ')}`);
+  assert.deepEqual([...new Set(hitIds)].sort(), ['100002', '100003'], `应只补 skipped/pending 两条，实际：${detailHits.join(' ')}`);
+  const art = backupZipArtifacts(sBkIncremental);
+  const jsonName = art.names.find((n) => n.includes('/books/data/') && n.endsWith('.json'));
+  const rows = JSON.parse(zipEntryText(art.parsed, jsonName));
+  const done = rows.find((r) => r.subjectId === '100002');
+  assert.equal(done.fetchStatus, 'completed', '补抓成功后状态要落 completed');
+  assert.ok(done.summary && String(done.summary).length > 4, `详情页字段要真的进产物：${JSON.stringify(done.summary)}`);
+  assert.equal(done.myRating, 4, '用户自己的评分不能被一轮补抓覆盖');
+  assert.equal(done.markedAt, '2021-02-02', '标记日期要保住');
+  const kept = rows.find((r) => r.subjectId === '100001');
+  assert.equal(kept.comment, '我写的简评', '已抓过条目的简评一个字都不该动');
+  assert.equal(kept.creators, '老数据', '没重抓就不该被详情页数据改写');
+  assert.equal(art.manifest.fetchStatus.counts.completed, 3, JSON.stringify(art.manifest.fetchStatus.counts));
+  assert.equal(art.manifest.fetchStatus.counts.skipped, 0, '补抓后不应再有"仅列表页"');
+});
+
+// ============================================================
+// 场景 25：诊断包（页面样本）按钮 —— §八 要求的"能把真实页面发出来"
+// ============================================================
+
+console.log('\n--- 场景 25：诊断包 ---');
+
+let sDiagnostic = null;
+let diagClicked = false;
+try {
+  sDiagnostic = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['json'],
+    probe: (w, ctx) => {
+      // 必须等本轮抓完再点：诊断包的内容就是"这一轮抓到的页面"，
+      // 页面刚加载、一个请求都没发的时候点，包里没有样本是理所当然的。
+      if (diagClicked) return null;
+      if (!/导出完成|已导出本轮完成的/.test(String(ctx.status || ''))) return null;
+      const btn = w.document.getElementById('douban-diagnostic-button');
+      if (!btn) return null;
+      btn.click();
+      diagClicked = true;
+      return { kind: 'diagnostic', status: String(ctx.status || '').slice(0, 40) };
+    },
+    budgetMs: 30000,
+    timerClampMs: 30,
+  });
+} catch (e) {
+  console.log(`  ! [基础设施] 场景 25 执行异常：${e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e}`);
+}
+
+await test('E2E.79 面板上的「导出诊断包」交出一个可读的 zip（含真实抓取到的页面样本）', () => {
+  assertDriven(sDiagnostic, '场景 25（诊断包）');
+  assert.ok(diagClicked, '面板里应出现「导出诊断包」按钮（第 9 轮 §八：样本不能只靠用户手动另存网页）');
+  const pkgFile = (sDiagnostic.files || []).find((f) => /^douban-diagnostic-.*\.zip$/.test(f.fileName));
+  assert.ok(pkgFile && pkgFile.bytes, `应下载到诊断包 zip，实际：${sDiagnostic.files.map((f) => f.fileName).join(', ') || '（无）'}`);
+  const pkg = parseZip(pkgFile.bytes);
+  assert.deepEqual(pkg.errors, [], '诊断包必须是合法 zip');
+  const names = pkg.entries.map((e) => e.name);
+  assert.ok(names.includes('README.txt'), `应有说明文件：${names.join(', ')}`);
+  assert.ok(names.includes('summary.json'), '应有样本清单');
+  assert.ok(names.includes('this-page.html'), '应含当前页面');
+  const samples = names.filter((n) => n.startsWith('samples/') && n.endsWith('.html'));
+  assert.ok(samples.length >= 1, `应含本轮抓取到的页面样本：${names.join(', ')}`);
+  const readme = zipEntryText(pkg, 'README.txt');
+  assert.ok(/版本：/.test(readme), 'README 要写清是哪个版本产出的样本');
+  const summary = JSON.parse(zipEntryText(pkg, 'summary.json'));
+  assert.equal(summary.samples.length, samples.length, 'summary.json 的清单必须与包内样本一致');
+  assert.ok(Object.keys(summary.byKind).length >= 1 && summary.samples.length <= 12, '样本数量必须受上限约束');
+  // 样本得是**真页面**，不是空壳：列表夹具里的标记要能在样本里读回来
+  const listSample = samples.find((n) => /subject-list|other/.test(n));
+  const anyHtml = zipEntryText(pkg, listSample || samples[0]);
+  // 样本必须是**原始 HTML**（带标签与属性），不是解析后的文本
+  assert.ok(/<\/?html|class="pl"|property="v:average"|grid-view/.test(anyHtml), `样本页应是原始 HTML，实际开头：${anyHtml.slice(0, 80)}`);
+  assert.ok(!/^\s*$/.test(anyHtml), '样本页不该是空壳');
+  // 上限：同类样本不会无限堆（每类 ≤4）
+  for (const kind of Object.keys(summary.byKind)) {
+    assert.ok(summary.byKind[kind] <= 4, `${kind} 类样本 ${summary.byKind[kind]} 份，超过每类 4 份的上限`);
+  }
+});
+
+// ============================================================
+
+console.log('\n--- 场景 24：电影/音乐详情页字段 ---');
+
+const MOVIE_ROLES_URL =
+  `https://movie.douban.com/people/test/collect?${EXPORT_FLAG_PARAM}` +
+  '&start=0&mode=list&media=movie&export_mode=collect&source_id=test&format=all';
+const MUSIC_ROLES_URL =
+  `https://music.douban.com/people/test/collect?${EXPORT_FLAG_PARAM}` +
+  '&start=0&mode=list&media=music&export_mode=collect&source_id=test&format=all';
+
+let sRolesMovie, sRolesMusic;
+try {
+  sRolesMovie = await runBrowserExport({
+    url: MOVIE_ROLES_URL,
+    listHtml: loadFixture('movie-roles-list.html'),
+    routes: { '/subject/300001/': loadFixture('movie-detail-300001.html') },
+    formats: ['json', 'spreadsheet', 'notion'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sRolesMusic = await runBrowserExport({
+    url: MUSIC_ROLES_URL,
+    listHtml: loadFixture('music-roles-list.html'),
+    routes: { '/subject/600001/': loadFixture('music-detail-600001.html') },
+    formats: ['json', 'spreadsheet', 'notion'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+} catch (e) {
+  sRolesMovie = sRolesMovie || null;
+  sRolesMusic = null;
+  console.log(`  ! [基础设施] 场景 24 执行异常：${e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e}`);
+}
+
+function jsonItemsOf(run) {
+  assertDriven(run, '场景 24（电影/音乐详情）');
+  const f = run.files.find((x) => x.fileName.endsWith('.json'));
+  assert.ok(f && f.content, `应交付 JSON，实际：${run.files.map((x) => x.fileName).join(', ') || '（无）'}`);
+  const parsed = JSON.parse(f.content);
+  const arr = Array.isArray(parsed) ? parsed : (parsed.items || []);
+  assert.ok(arr.length >= 1, 'JSON 里应有条目');
+  return arr;
+}
+
+await test('E2E.77 电影详情页：导演/编剧/主演/IMDb 拆成四个不同字段（不再只有一个"创作者"）', () => {
+  const items = jsonItemsOf(sRolesMovie);
+  const hit = items.filter((i) => String(i.subjectId) === '300001');
+  assert.equal(hit.length, 1, `夹具里的 300001 应被抓到，实际 subjectId：${items.map((i) => i.subjectId).join(', ')}`);
+  const m = hit[0];
+  assert.equal(m.fetchStatus, 'completed', '详情页抓成功要落 completed');
+  assert.equal(m.director, '宫崎骏', `导演取错：${JSON.stringify(m.director)}`);
+  assert.equal(m.writers, '宫崎骏', `编剧取错：${JSON.stringify(m.writers)}`);
+  assert.ok(String(m.casts).includes('柊瑠美') && String(m.casts).includes('入野自由'),
+    `主演要多个演员都在（旧实现根本没有这一列）：${JSON.stringify(m.casts)}`);
+  assert.equal(m.imdb, 'tt0245429', `IMDb 取错：${JSON.stringify(m.imdb)}`);
+  assert.equal(m.language, '日语', `语言取错：${JSON.stringify(m.language)}`);
+  assert.equal(m.countryOrRegion, '日本', `制片国家/地区取错：${JSON.stringify(m.countryOrRegion)}`);
+  assert.equal(m.genre, '动画 / 奇幻 / 冒险', `类型取错：${JSON.stringify(m.genre)}`);
+  assert.equal(m.doubanRating, '9.4', '豆瓣评分要来自 v:average');
+  assert.ok(String(m.summary).includes('隧道'), `简介要来自 v:summary：${JSON.stringify(m.summary)}`);
+  assert.equal(m.year, '2001', `年份要从 h1 .year 取：${JSON.stringify(m.year)}`);
+  // 三个角色必须是三个字段：主演绝不能等于导演（旧实现把导演塞进"创作者"，
+  // 于是"主演"整列是空的）
+  assert.notEqual(m.casts, m.director, '主演与主演不能是同一个值');
+  assert.ok(!/宫崎骏/.test(String(m.casts)), '主演里不该混进导演');
+});
+
+await test('E2E.78 音乐详情页：条形码/厂牌/介质/唱片数都是真字段，且进 Notion 列', () => {
+  const items = jsonItemsOf(sRolesMusic);
+  const hit = items.filter((i) => String(i.subjectId) === '600001');
+  assert.equal(hit.length, 1, `夹具里的 600001 应被抓到，实际：${items.map((i) => i.subjectId).join(', ')}`);
+  const mu = hit[0];
+  assert.equal(mu.fetchStatus, 'completed');
+  assert.equal(mu.identifier, '4710149613527', `条形码取错：${JSON.stringify(mu.identifier)}`);
+  assert.equal(mu.publisherOrStudio, '阿尔发音乐', `厂牌取错：${JSON.stringify(mu.publisherOrStudio)}`);
+  assert.equal(mu.medium, 'CD', `介质取错：${JSON.stringify(mu.medium)}`);
+  assert.equal(mu.discCount, '1', `唱片数取错：${JSON.stringify(mu.discCount)}`);
+  assert.equal(mu.genre, '流行', `流派取错：${JSON.stringify(mu.genre)}`);
+  assert.equal(mu.countryOrRegion, '中国台湾', `唱片地区取错：${JSON.stringify(mu.countryOrRegion)}`);
+  assert.equal(mu.dateText, '2001-09-14', `发行时间取错：${JSON.stringify(mu.dateText)}`);
+  assert.equal(mu.creators, '周杰伦', `表演者取错：${JSON.stringify(mu.creators)}`);
+  // 介质曾经被当成"国家/地区"导出（P1-17），这里再钉一次
+  assert.notEqual(mu.countryOrRegion, mu.medium, '介质不得再被写进国家/地区列');
+
+  const notion = notionDeliverable(sRolesMusic);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0];
+  assert.ok(notion.csvName.includes('豆瓣音乐'), `音乐库文件应叫 豆瓣音乐.csv，实际 ${notion.csvName}`);
+  for (const col of ['条形码', '唱片厂牌', '介质', '流派', '专辑名称']) {
+    assert.ok(header.includes(col), `Notion 表头应含 ${col}，实际：${header.join(' | ')}`);
+  }
+  const idx = header.indexOf('条形码');
+  const dataRow = rows.slice(1).find((r) => String(r[idx] || '').includes('4710149613527'));
+  assert.ok(dataRow, `条形码要真的落到 Notion 行里，实际第一行：${JSON.stringify(rows[1])}`);
+});
+
 
 await test('E2E.65 分页链接指向别的用户：停在本类别，不顺着链接去抓别人的资料', () => {
   assertDriven(sBkForeign, '跨用户分页守卫');
@@ -3051,9 +3402,12 @@ await test('E2E.71 日记的六种产物里都不含页面脚本/样式（Obsidi
   assert.ok(csv && csv.content, '应有表格 CSV');
   texts.push(['表格 CSV', csv.content]);
 
-  const notion = (s15allFormats.files || []).find((f) => /\.notion\.csv$/.test(f.fileName));
-  assert.ok(notion && notion.content, '应有 Notion CSV');
-  texts.push(['Notion CSV', notion.content]);
+  // Notion 侧同样要查（日记的正文交付在 zip 里的 .md 页面），只修 Obsidian 等于没修
+  const notionDel = notionDeliverable(s15allFormats);
+  assert.ok(notionDel.csv, `应有 Notion 属性表，实际下载：${(s15allFormats.files || []).map((f) => f.fileName).join(', ')}`);
+  texts.push(['Notion CSV', notionDel.csv]);
+  assert.ok(notionDel.pages.length >= 1, '日记应交付正文页面文件');
+  for (const page of notionDel.pages) texts.push([`Notion 页面 ${page.name}`, page.text]);
 
   const json = s15allFormats.firstByName('.json');
   if (json && json.content) texts.push(['JSON', json.content]);

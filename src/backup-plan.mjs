@@ -17,6 +17,12 @@
 // ============================================================
 
 import { TIME_FILTER_MODES } from './time-filter.mjs';
+import {
+  summarizeFetchStatuses,
+  summarizeDetailStatuses,
+  fetchStatusNote,
+  formatFetchSummary,
+} from './fetch-status.mjs';
 
 /** 备份任务键：同时用作断点存档里的分片键，改名等于让老存档作废 */
 export const BACKUP_TASKS = Object.freeze({
@@ -246,6 +252,19 @@ export function buildBackupManifest(input = {}) {
     byMedia[media] = (byMedia[media] || 0) + 1;
   }
   const failedItems = items.filter((i) => i && i.fetchStatus === 'failed').length;
+  // 抓取账目（任务书 §九-10）：光有一个 fetchFailed 数字不够 ——
+  // 用户必须能一眼看出"元数据为空是因为这轮就没抓详情页"，而不是以为失败了 1,797 条。
+  // 这本账只算书/影/音（见 fetch-status 的 summarizeDetailStatuses 注释）；
+  // 日记与广播的行数在 totals.byMedia 里照常计，不混进"详情页补抓"的账
+  const fetchAccounting = summarizeDetailStatuses(items);
+  const fetchSubjects = items.filter((i) => i && i.media !== 'note' && i.media !== 'broadcast' && i.mediaType !== 'note' && i.mediaType !== 'broadcast');
+  const fetchByMediaType = {};
+  for (const media of ['book', 'movie', 'music']) {
+    const list = fetchSubjects.filter((i) => (i.media || i.mediaType) === media);
+    if (!list.length) continue;
+    const acc = summarizeFetchStatuses(list);
+    fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
+  }
   const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === 'broadcast' || i.media === 'note')).length;
   return {
     kind: 'douban-personal-export',
@@ -269,6 +288,23 @@ export function buildBackupManifest(input = {}) {
       fetchFailed: failedItems,
       undated: undatedItems,
     },
+    // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
+    fetchStatus: {
+      counts: fetchAccounting.counts,
+      scope: 'subject-detail',
+      excludedRows: (input.items || []).length - fetchAccounting.total,
+      total: fetchAccounting.total,
+      attempted: fetchAccounting.attempted,
+      successRate: fetchAccounting.successRate,
+      summaryLine: formatFetchSummary(fetchAccounting),
+      note: fetchStatusNote(fetchAccounting),
+      byMedia: fetchByMediaType,
+      topFailureReasons: fetchAccounting.topReasons.map(([reason, count]) => ({ reason, count })),
+    },
+    // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
+    // 而不是半年后靠猜（任务书 §七-3）。
+    enrichment: input.enrichment || null,
+    dedupe: input.dedupe || null,
     tasks: tasks.map((t) => ({
       key: t.key,
       label: t.label,
@@ -290,7 +326,11 @@ export function buildBackupManifest(input = {}) {
       finishedAt: t.finishedAt || null,
     })),
     // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-    incomplete: tasks.some((t) => t.status === 'failed' || t.status === 'partial' || t.status === 'skipped') || failedItems > 0,
+    // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
+    // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
+    // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
+    // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
+    incomplete: tasks.some((t) => t.status === 'failed' || t.status === 'partial' || t.status === 'skipped') || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
     warnings: input.errors || [],
     files: [],
   };
@@ -425,6 +465,32 @@ export function buildBackupReadme(manifest) {
   lines.push('抓取情况');
   for (const t of manifest.tasks || []) {
     lines.push(`  ${t.label}：${t.status}（${t.items} 条 / ${t.pages} 页）${t.error ? ` — ${t.error}` : ''}${t.stoppedBy ? ` — 停止原因：${t.stoppedBy}` : ''}`);
+  }
+  const acct = manifest.fetchStatus;
+  if (acct) {
+    lines.push('详情页补抓');
+    lines.push(`  ${acct.summaryLine}`);
+    for (const [media, c] of Object.entries(acct.byMedia || {})) {
+      lines.push(`  ${media}: 已补 ${c.completed} / 失败 ${c.failed} / 仅列表页 ${c.skipped} / 待补 ${c.pending + c.running}（共 ${c.total}）`);
+    }
+    if (acct.note) lines.push(`  说明：${acct.note}`);
+    if ((acct.topFailureReasons || []).length) {
+      lines.push('  失败原因：');
+      for (const r of acct.topFailureReasons) lines.push(`    · ${r.count} × ${r.reason}`);
+    }
+    lines.push('');
+  }
+  if (manifest.enrichment && manifest.enrichment.enabled === false) {
+    lines.push(`注意：本轮按选择**没有请求详情页**（原因：${manifest.enrichment.reason || '未勾选补抓'}）。`);
+    lines.push('     所以「作者 / 出版社 / ISBN / 国家 / 评分 / 封面 / 摘要」等元数据为空是预期行为，不是抓取失败。');
+    lines.push('     要补齐：再点一次「一键全量备份」并勾选「补全书影音详情页」，已补过的条目不会重抓。');
+    lines.push('');
+  }
+  if (manifest.dedupe) {
+    const d = manifest.dedupe;
+    lines.push('去重与冲突');
+    lines.push(`  同 ID 合并 ${d.mergedCount} 次；同名不同 ID 保留 ${d.sameTitleGroups} 组；待人工裁定 ${d.conflicts} 项（详见 reports/dedupe-report.md）`);
+    lines.push('');
   }
   lines.push('');
   if (manifest.incomplete) {

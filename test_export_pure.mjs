@@ -37,6 +37,7 @@ import {
   applyColumnLabels,
   COLUMN_LABEL_MAX,
   reconcileProfileFields,
+  CONTENT_ESSENTIAL_FIELD_IDS,
   BROADCAST_FIELD_IDS,
 } from './src/export-pure.mjs';
 
@@ -502,8 +503,11 @@ const GROUPS = [
   { label: '广播专属列', ids: BROADCAST_FIELD_IDS },
 ];
 
-await test('H.1 方案只字未提广播组 → 整组补齐，并回报补了哪些', () => {
-  const { fields, filled } = reconcileProfileFields(['title', 'status'], BC_ALLOWED, GROUPS);
+/** 真机 §9-5 的那份方案是在书影音场景下建的"全都要"：27 字段、覆盖全部通用列 */
+const FULL_PLAN = FIELD_SCHEMA.map((f) => f.id);
+
+await test('H.1 全选型方案没提广播组 → 整组补齐，并回报补了哪些（REPORT §9-5）', () => {
+  const { fields, filled } = reconcileProfileFields(FULL_PLAN, BC_ALLOWED, GROUPS);
   assert.ok(fields.has('title') && fields.has('status'));
   for (const id of BROADCAST_FIELD_IDS) {
     if (BC_ALLOWED.includes(id)) assert.ok(fields.has(id), `应补齐 ${id}`);
@@ -524,11 +528,45 @@ await test('H.2 方案提到过这组独有的字段 → 视为显式选择，�
   assert.ok(!fields.has('repost'), '用户只要了 activityLabel，repost 不该被塞回来');
 });
 
-await test('H.2b 共享字段不算表态：日记方案拿去导广播，广播列仍要补齐', () => {
-  const allowed = ['title', 'status', ...BROADCAST_FIELD_IDS];
-  const { fields, filled } = reconcileProfileFields(['title', 'bodyMarkdown', 'images'], allowed, GROUPS);
+await test('H.2b 共享字段不算表态：全选的日记方案拿去导广播，广播列仍要补齐', () => {
+  const allowed = [...FIELD_SCHEMA.map((f) => f.id), 'title', 'status', ...BROADCAST_FIELD_IDS];
+  // 声明里只提了 bodyMarkdown / images（这两列日记与广播共用），没说 activityLabel/repost/broadcastId
+  const declared = [...FIELD_SCHEMA.map((f) => f.id), 'bodyMarkdown', 'images'];
+  const { fields, filled } = reconcileProfileFields(declared, allowed, GROUPS);
   assert.ok(filled.some((g) => g.label === '广播专属列'), JSON.stringify(filled));
   ['activityLabel', 'repost', 'broadcastId'].forEach((id) => assert.ok(fields.has(id), id));
+});
+
+await test('H.5 轻量方案（只勾两列）不推翻用户取舍，但正文/时间必须留下（任务书 §六-1）', () => {
+  const allowed = [...FIELD_SCHEMA.map((f) => f.id), ...NOTE_FIELD_IDS];
+  const { fields, filled, partial, omitted, exhaustive } = reconcileProfileFields(['title', 'year'], allowed, GROUPS);
+  assert.equal(exhaustive, false, '两列方案不该被当成"全都要"');
+  assert.deepEqual(filled, [], '轻量方案不得整组补齐');
+  assert.equal(partial.length, 1, `共用的正文不该被两组各报一次：${JSON.stringify(partial)}`);
+  assert.equal(partial[0].label, '日记专属列');
+  assert.deepEqual([...partial[0].ids].sort(), ['bodyMarkdown', 'publishedAt']);
+  assert.ok(fields.has('bodyMarkdown') && fields.has('publishedAt'), '正文与发布时间丢了就等于没备份内容');
+  assert.ok(!fields.has('tags') && !fields.has('images'), `装饰性专属列应尊重方案省略，实际：${[...fields].join(',')}`);
+  const omittedIds = omitted.flatMap((g) => g.ids);
+  assert.ok(omittedIds.includes('tags') && omittedIds.includes('images'), JSON.stringify(omitted));
+  for (const id of CONTENT_ESSENTIAL_FIELD_IDS) {
+    assert.ok(!omittedIds.includes(id), `正文/时间不该被算进"已省略"：${omittedIds.join(',')}`);
+  }
+});
+
+await test('H.6 阈值判定看"通用字段覆盖度"，不看绝对列数', () => {
+  const allowed = [...FIELD_SCHEMA.map((f) => f.id), ...NOTE_FIELD_IDS];
+  const many = FIELD_SCHEMA.filter((f) => f.id !== 'price' && f.id !== 'binding').map((f) => f.id);
+  assert.equal(reconcileProfileFields(many, allowed, GROUPS).exhaustive, true);
+  assert.equal(reconcileProfileFields(['title', 'status', 'comment', 'year'], allowed, GROUPS).exhaustive, false);
+});
+
+await test('H.7 空方案（异常数据）不猜用户意图，也不崩', () => {
+  const r = reconcileProfileFields([], [...FIELD_SCHEMA.map((f) => f.id), ...NOTE_FIELD_IDS], GROUPS);
+  assert.equal(r.exhaustive, false, '一个字段都没声明 ≠ 全都要');
+  assert.deepEqual([...r.fields], [], '空方案不得自动塞正文列');
+  assert.deepEqual(r.partial, []);
+  assert.deepEqual(r.omitted, []);
 });
 
 await test('H.3 交集仍然生效：方案里本次导不出的字段不会混进来', () => {
@@ -539,6 +577,61 @@ await test('H.3 交集仍然生效：方案里本次导不出的字段不会混�
 await test('H.4 没给分组 / 空输入也不炸', () => {
   assert.deepEqual([...reconcileProfileFields(['title'], ['title']).fields], ['title']);
   assert.deepEqual([...reconcileProfileFields(null, null, GROUPS).fields], []);
+});
+
+// ============================================================
+// 第 9 轮 §二/§六：媒体专属列只在批次里真有那种条目时出现
+// ============================================================
+
+console.log('\n--- J. 媒体专属列的作用域 ---');
+
+await test('J.1 只导书时不得出现 导演/介质 这类永久空列', () => {
+  const headers = getSpreadsheetHeaders(null, { medias: ['book'] });
+  const keys = headers.map((h) => h.key);
+  for (const k of ['director', 'writers', 'casts', 'imdb', 'language', 'medium', 'discCount']) {
+    assert.ok(!keys.includes(k), `书籍批次不该带出 ${k} 列`);
+  }
+  for (const k of ['binding', 'pages', 'series', 'originalTitle']) {
+    assert.ok(keys.includes(k), `书籍批次应带出 ${k} 列`);
+  }
+});
+
+await test('J.2 电影批次带出三个角色列，音乐批次带出 介质/唱片数', () => {
+  assert.deepEqual(
+    getSpreadsheetHeaders(null, { medias: ['movie'] })
+      .map((h) => h.key)
+      .filter((k) => ['director', 'writers', 'casts', 'imdb'].includes(k)),
+    ['director', 'writers', 'casts', 'imdb'],
+  );
+  assert.deepEqual(
+    getSpreadsheetHeaders(null, { medias: ['music'] })
+      .map((h) => h.key)
+      .filter((k) => ['medium', 'discCount'].includes(k)),
+    ['medium', 'discCount'],
+  );
+});
+
+await test('J.3 没传 medias（未知批次）时一律保留，宁可多列也不悄悄丢字段', () => {
+  const keys = getSpreadsheetHeaders(null, {}).map((h) => h.key);
+  for (const k of ['director', 'binding', 'medium']) {
+    assert.ok(keys.includes(k), `${k} 不该在未知批次里消失`);
+  }
+});
+
+await test('J.4 混合批次（书+影）两侧专属列都在，且没有重复列', () => {
+  const headers = getSpreadsheetHeaders(null, { medias: ['book', 'movie'] });
+  const keys = headers.map((h) => h.key);
+  assert.ok(keys.includes('director') && keys.includes('binding'));
+  assert.ok(!keys.includes('medium'), '音乐列不该混进来');
+  assert.equal(new Set(keys).size, keys.length, '表头不得有重复列');
+});
+
+await test('J.5 日记/广播扩展列与媒体作用域互不影响', () => {
+  const keys = getSpreadsheetHeaders(null, { medias: ['note'], includeNoteFields: true }).map((h) => h.key);
+  assert.ok(keys.includes('bodyMarkdown') && keys.includes('publishedAt'));
+  for (const k of ['director', 'medium', 'binding']) {
+    assert.ok(!keys.includes(k), `日记批次不该带出 ${k}`);
+  }
 });
 
 // ============================================================

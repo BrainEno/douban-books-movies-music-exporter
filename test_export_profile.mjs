@@ -288,7 +288,9 @@ await test('D.2 定制后的摘要把每一项差异都点出来，格式用中�
     { fields: ['title', 'comment'], formats: ['notion', 'docx'], time: { mode: 'year', year: 2024 }, scope: ['book-collect', 'notes'], enrich: false, columnLabels: { title: '书名' } },
     { allFieldIds: ALL_FIELDS, allFormats: ALL_FORMATS, formatLabels: { notion: 'Notion CSV', docx: 'Word 文档' } },
   );
-  assert.ok(text.includes('2/24 字段'), text);
+  // 分母必须跟着取数 schema 走：写死 24 的断言在字段增加时会红成"业务缺陷"，
+  // 而它其实只是在说"这轮多导了 12 个详情页字段"。
+  assert.ok(text.includes(`2/${ALL_FIELDS.length} 字段`), `${text}（应含 2/${ALL_FIELDS.length} 字段）`);
   assert.ok(text.includes('Notion CSV、Word 文档'), text);
   assert.ok(!text.includes('docx'), '不许把内部 key 暴露给用户');
   assert.ok(text.includes('2024 年'));

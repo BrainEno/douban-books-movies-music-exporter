@@ -42,6 +42,11 @@ const REQUIRED_IMPORTS = {
     // 面板上就没有方案条，用户看得到功能没接线和没实现长得一模一样。
     'export-profile',
     'profile-ui',
+    // 第 9 轮：抓取状态词表 / 去重 / Notion 交付层都必须在入口真的接上。
+    // 少了这三行，"代码写了但没接"和"根本没写"在面板上长得一模一样。
+    'fetch-status',
+    'dedupe',
+    'notion-builder',
   ],
   'src/export-builder.mjs': [
     'xlsx-builder',
@@ -49,6 +54,8 @@ const REQUIRED_IMPORTS = {
     'zip-builder',
     'export-pure',
     'note-parser',
+    'notion-builder',
+    'notion-schema',
   ],
 };
 
@@ -63,6 +70,10 @@ const BUNDLE_SYMBOLS = {
   'state': 'createSerializedTask',
   'fetch-scheduler': 'createRateGate',
   'dialog': 'resolveFormatSelection',
+  'fetch-status': 'summarizeFetchStatuses',
+  'dedupe': 'renderDedupeReport',
+  'notion-builder': 'buildNotionCsv',
+  'notion-schema': 'buildNotionMigrationPlan',
   'list-scope': 'pickListScope',
   'time-filter': 'decideStopPaging',
   'broadcast-parser': 'parseBroadcastItems',

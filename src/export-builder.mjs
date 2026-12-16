@@ -29,6 +29,13 @@ import {
   buildNoteFileName,
   normalizeFileBaseName,
 } from './note-parser.mjs';
+import { buildNotionCsv, buildNotionBundle, assertNotionBundleIntegrity, PAGE_DIRS } from './notion-builder.mjs';
+import { notionSchemaOf, NOTION_SCHEMAS } from './notion-schema.mjs';
+import { summarizeFetchStatuses, fetchStatusNote } from './fetch-status.mjs';
+import { dedupeItems, renderDedupeReport } from './dedupe.mjs';
+
+export { buildNotionCsv, notionSchemaOf, summarizeFetchStatuses, fetchStatusNote, dedupeItems, renderDedupeReport };
+
 import {
   escapeObsidianInline,
   toSingleLine,
@@ -368,6 +375,27 @@ export function buildMarkdownBundle(files, baseName, meta = {}) {
 }
 
 /**
+ * 判断这批条目能不能按 Notion 分库出表。
+ * 规则：selectedMedia 是已知媒体，**且**这批条目实际都属于它，才分库。
+ * 只满足前者不行——备份的 misc 组、清单页导出的混合结果都会假分成"某一类"，
+ * 然后导出一堆空列（这正是任务书要修的现象）。
+ */
+function resolveNotionMediaKind(selectedMedia, items) {
+  const want = String(selectedMedia || '').toLowerCase();
+  if (!NOTION_SCHEMAS[want]) return '';
+  const kinds = new Set((items || []).map((it) => String(resolveItemMediaType(it) || '').toLowerCase()));
+  if (kinds.size !== 1 || !kinds.has(want)) return '';
+  return want;
+}
+
+function resolveNotionGroupMedia(items) {
+  const kinds = new Set((items || []).map((it) => String(resolveItemMediaType(it) || '').toLowerCase()));
+  if (kinds.size !== 1) return '';
+  const only = [...kinds][0];
+  return NOTION_SCHEMAS[only] ? only : '';
+}
+
+/**
  * @param {object} [options]
  *   - columnLabels: {fieldId: 新列名} —— 来自导出方案（profile）。
  *     只改表头文字，不改取数键（rows 仍按 spreadsheetKey / notionKey 取值），
@@ -392,9 +420,11 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   const includeNoteFields = sortedItems.some(isNoteItem);
   // 广播同理：只有本次条目里真的有广播时才加那 10 列
   const includeBroadcastFields = sortedItems.some(isBroadcastItem);
+  const medias = [...new Set(sortedItems.map((i) => resolveItemMediaType(i)))];
   const headerOptions = {
     includeNoteFields,
     includeBroadcastFields,
+    medias,
     columnLabels: options && options.columnLabels ? options.columnLabels : null,
   };
   const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
@@ -414,13 +444,48 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
-    const notionRows = buildNotionRows(sortedItems, headerOptions);
-    const notionCsv = createCsvText(notionRows, notionHeaders);
-    downloads.notion = {
-      fileName: `${base}.notion.csv`,
-      content: notionCsv,
-      mimeType: 'text/csv;charset=utf-8;',
-    };
+    // 分库交付（任务书 §二/§五）：这批条目只属于一种媒体时，用它**自己那套字段白名单**
+    // 出表——中文列名、数值/日期归一、技术列排到最后。
+    // 混装批次（selectedMedia='all'/'mixed'）仍走通用双语表头：Notion 一次导入只建一个库，
+    // 把书和日记塞进同一张表正是用户要摆脱的东西，所以这里绝不分库假装成功。
+    const groupMedia = resolveNotionMediaKind(selectedMedia, sortedItems);
+    if (groupMedia) {
+      const csv = buildNotionCsv(groupMedia, sortedItems, {
+        selectedFields: selectedFields && selectedFields.size ? selectedFields : null,
+      });
+      assertNotionBundleIntegrity({ files: [{ fileName: csv.fileName, content: csv.content }], medias: [groupMedia] });
+      downloads.notion = {
+        fileName: csv.fileName,
+        content: csv.content,
+        mimeType: 'text/csv;charset=utf-8;',
+        perDatabase: true,
+        database: NOTION_SCHEMAS[groupMedia].database,
+        columns: csv.columns,
+      };
+      // 日记/广播的正文不是 CSV 能表达的东西（属性有长度上限，塞进去就是静默截断）。
+      // 所以这两种类型的 Notion 交付是一个 zip：CSV + 每篇一个 .md 页面 + 视图配置 + 导入指南。
+      // 书影音仍是单文件 CSV —— 能一文件解决就别让用户多解压一层（零配置也要好用）。
+      if (PAGE_DIRS[groupMedia]) {
+        const bundle = buildNotionBundle({ [groupMedia]: sortedItems }, { columnLabels: headerOptions.columnLabels });
+        assertNotionBundleIntegrity(bundle);
+        downloads.notion.bundle = {
+          fileName: `${base}.notion.zip`,
+          content: createZip(bundle.files.map((f) => ({ name: f.fileName, data: f.content }))),
+          mimeType: 'application/zip',
+          fileCount: bundle.files.length,
+        };
+      }
+    } else {
+      const notionRows = buildNotionRows(sortedItems, headerOptions);
+      const notionCsv = createCsvText(notionRows, notionHeaders);
+      downloads.notion = {
+        fileName: `${base}.notion.csv`,
+        content: notionCsv,
+        mimeType: 'text/csv;charset=utf-8;',
+        perDatabase: false,
+        mixedBatch: true,
+      };
+    }
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN)) {

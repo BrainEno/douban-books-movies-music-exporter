@@ -637,16 +637,39 @@ await test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退�
   assert.equal(out.obsidian.files.length, 1);
 });
 
-await test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含', () => {
+await test('I.7 日记导出的 CSV 表头含正文列；Notion 走分库中文列', () => {
   const noteOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet', 'notion']));
   const noteCsv = noteOut.spreadsheet.content;
-  assert.match(noteCsv, /正文 \/ Body/, '日记 CSV 表头应含正文列');
+  assert.match(noteCsv, /正文 \/ Body/, '通用 CSV 仍是双语表头（Book Management System 依赖它，不能动）');
   assert.match(noteCsv, /箱子/, 'CSV 里应有正文内容');
-  assert.match(noteOut.notion.content, /标签 \/ Tags/);
+  // Notion 侧改了口径（任务书 §五-5「列名不该是 标题 / Name 这种中英混排」）：
+  // 日记库现在只出自己的列，且文件名就是库名，导入即可当数据库用。
+  assert.equal(noteOut.notion.perDatabase, true, '单一媒体的 Notion 导出必须分库');
+  assert.match(noteOut.notion.fileName, /^豆瓣日记\.csv$/);
+  assert.match(noteOut.notion.content, /"标签"/);
+  // 只看表头行：正文/链接里出现 " / " 是正常的，混进列名才是要拦的东西
+  const noteHeaderLine = noteOut.notion.content.replace(/^\uFEFF/, '').split('\r\n')[0];
+  assert.ok(!noteHeaderLine.includes(' / '), `Notion 列名不该再是双语表头：${noteHeaderLine}`);
+  // §二-D 的黑名单：日记库不得出现媒体字段
+  for (const banned of ['ISBN', '出版社', '定价', '豆瓣评分', '我的评分', '国家/地区', '媒体类型']) {
+    assert.ok(!noteHeaderLine.includes(`"${banned}"`), `日记库表头不该有媒体列 ${banned}：${noteHeaderLine}`);
+  }
+  // 正文不进 CSV 属性：长日记会被 Notion 静默截断（§三-4）
+  assert.ok(!noteOut.notion.columns.includes('正文'), '正文必须走页面文件，不是属性列');
 
   const bookOut = createDownloads([BOOK_X], 'book', 'collect', defaultFields(), new Set(['spreadsheet', 'notion']));
   assert.ok(!/正文 \/ Body/.test(bookOut.spreadsheet.content), '书影音 CSV 不应出现空的正文列');
-  assert.ok(!/标签 \/ Tags/.test(bookOut.notion.content), '书影音 Notion 不应出现空的标签列');
+  assert.equal(bookOut.notion.perDatabase, true);
+  assert.match(bookOut.notion.fileName, /^豆瓣书籍\.csv$/);
+  assert.ok(!bookOut.notion.columns.includes('标签'), '书籍库不该有日记专属列');
+  assert.ok(!bookOut.notion.columns.includes('唱片厂牌'), '书籍库不该有音乐专属列');
+});
+
+await test('I.7b 混装批次不分库（假分成某一类会导出一排空列）', () => {
+  const mixed = createDownloads([BOOK_X, NOTE_A], 'all', 'full', defaultFields(), new Set(['notion']));
+  assert.equal(mixed.notion.perDatabase, false, '跨媒体批次必须退回通用表');
+  assert.equal(mixed.notion.mixedBatch, true);
+  assert.match(mixed.notion.fileName, /notion\.csv$/);
 });
 
 await test('I.8 用户取消勾选"正文"后，正文列就真的不出现（勾选集必须参与过滤）', () => {

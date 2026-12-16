@@ -63,11 +63,37 @@ await test('A.2 拿不到的字段只能登记为 planned，且必须显式标 a
       assert.ok(!schema.exportable.includes(field), 'planned 字段不得出现在导出列');
     }
   }
-  // 导演/编剧/主演/IMDb 目前确实拆不出来（只有笼统的创作者），必须先登记不产出列
+  // 每一条"拿不到"都必须写原因：planned 不是垃圾桶，
+  // 没有原因的 planned 字段等于告诉不了用户"为什么这列是空的"。
+  for (const media of MEDIAS) {
+    for (const field of notionSchemaOf(media).planned) {
+      assert.ok(String(field.reason || '').length >= 8, `${media}·${field.name} 登记为计划中却没写原因`);
+    }
+  }
+});
+
+await test('A.2b 第 9 轮 §二：影视的 导演/编剧/主演/IMDb 必须已接上真字段（不再只是计划）', () => {
   const movie = notionSchemaOf('movie');
-  ['导演', '编剧', '主演', 'IMDb'].forEach((name) =>
-    assert.ok(movie.planned.some((f) => f.name === name), `电影库应把 ${name} 记为计划中`)
-  );
+  const byName = new Map(movie.exportable.map((f) => [f.name, f.id]));
+  assert.equal(byName.get('导演'), 'director');
+  assert.equal(byName.get('编剧'), 'writers');
+  assert.equal(byName.get('主演'), 'casts');
+  assert.equal(byName.get('IMDb'), 'imdb');
+  // 三个角色必须是三个不同的字段 —— 旧实现把导演同时当"导演"和"创作者"，
+  // 编剧列着导演名字、主演永远空，这正是任务书 §二 点名的毛病
+  assert.equal(new Set(['director', 'writers', 'casts']).size, 3);
+  for (const id of ['director', 'writers', 'casts', 'imdb']) {
+    assert.ok(KNOWN_IDS.has(id), `${id} 不在取数 schema 里`);
+  }
+  const book = notionSchemaOf('book');
+  for (const [name, id] of [['装帧', 'binding'], ['页数', 'pages'], ['丛书', 'series'], ['原作名', 'originalTitle']]) {
+    assert.equal(new Map(book.exportable.map((f) => [f.name, f.id])).get(name), id, `书籍应导出 ${name}`);
+  }
+  const music = notionSchemaOf('music');
+  const musicIds = new Map(music.exportable.map((f) => [f.name, f.id]));
+  assert.equal(musicIds.get('条形码'), 'identifier');
+  assert.equal(musicIds.get('唱片厂牌'), 'publisherOrStudio');
+  assert.equal(musicIds.get('介质'), 'medium');
 });
 
 await test('A.3 每库都有必填的核心列：标题类、状态类（媒体库）、原文链接', () => {
