@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<!--
+  ⚠ 合成夹具（手工整理，不是豆瓣抓包快照）：第 10 轮 §一「书籍 · 在读」列表页。
+  真机验证见 docs/REPORT-ROUND10.md 的「真机复验清单」——本文件只能证明装配层
+  会把 /do 这一档当成独立任务翻页、记账、交付，不能证明豆瓣页面结构如此。
+  结构沿用 backup-book-wish.html（grid-view > div.item + pic/info/date/comment）。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我在读的书</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1>我在读的书</h1>
+    <div class="grid-view">
+      <div class="item">
+        <div class="pic"><a href="https://book.douban.com/subject/100021/"><img src="https://img3.doubanio.com/sp/100021.jpg"/></a></div>
+        <div class="info">
+          <ul class="title"><li><a href="https://book.douban.com/subject/100021/">在读书 A</a></li></ul>
+          <div class="abstract">某作者 / 某出版社 / 2021-1 / 45.00元</div>
+          <div class="date"><span class="rating0-t"></span>2024-05-06</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="pic"><a href="https://book.douban.com/subject/100022/"><img src="https://img3.doubanio.com/sp/100022.jpg"/></a></div>
+        <div class="info">
+          <ul class="title"><li><a href="https://book.douban.com/subject/100022/">在读书 B</a></li></ul>
+          <div class="abstract">另一作者 / 另一出版社 / 2019-7 / 39.00元</div>
+          <div class="date"><span class="rating3-t"></span>2024-06-01</div>
+        </div>
+      </div>
+    </div>
+    <div class="paginator">
+      <span class="prev"><a href="?start=0">前页</a></span>
+    </div>
+  </div>
+</div>
+</body>
+</html>

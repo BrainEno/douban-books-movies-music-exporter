@@ -2147,27 +2147,223 @@ var doubanExporter = (() => {
     return `\u5DF2\u8865\u8BE6\u60C5 ${c.completed} / \u8865\u6293\u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865\u6293 ${c.pending + c.running}\uFF08\u53D1\u8FC7\u8BF7\u6C42\u7684\u6761\u76EE\u6210\u529F\u7387 ${rate}\uFF0C\u5171 ${summary.total} \u6761\uFF09`;
   }
 
+  // src/collection-status.mjs
+  var STATUS_CODES = Object.freeze(["wish", "do", "collect"]);
+  var STATUS_MEDIA = Object.freeze(["book", "movie", "music"]);
+  var MEDIA_STATUSES = Object.freeze({
+    book: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u8BFB", path: "wish", legacy: ["mark", "want", "to-read", "\u60F3\u8AAD"] }),
+      Object.freeze({ code: "do", label: "\u5728\u8BFB", path: "do", legacy: ["reading", "\u5728\u8BFB\u4E2D", "\u6B63\u5728\u8BFB"] }),
+      Object.freeze({ code: "collect", label: "\u8BFB\u8FC7", path: "collect", legacy: ["finished", "\u8BFB\u8FC7\u4E86", "\u5DF2\u8BFB"] })
+    ]),
+    movie: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u770B", path: "wish", legacy: ["mark", "want", "\u60F3\u770B\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u770B", path: "do", legacy: ["watching", "\u6B63\u5728\u770B", "\u5728\u770B\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u770B\u8FC7", path: "collect", legacy: ["finished", "\u770B\u8FC7\u4E86", "\u5DF2\u770B"] })
+    ]),
+    music: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u542C", path: "wish", legacy: ["mark", "want", "\u60F3\u542C\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u542C", path: "do", legacy: ["listening", "\u6B63\u5728\u542C", "\u5728\u542C\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u542C\u8FC7", path: "collect", legacy: ["finished", "\u542C\u8FC7\u4E86", "\u5DF2\u542C"] })
+    ])
+  });
+  var SPECIAL_STATUS_LABELS = Object.freeze({ \u8C46\u5217: "doulist" });
+  function isStatusMedia(media) {
+    return Object.prototype.hasOwnProperty.call(MEDIA_STATUSES, String(media || "").toLowerCase());
+  }
+  function statusesOf(media) {
+    return MEDIA_STATUSES[String(media || "").toLowerCase()] || [];
+  }
+  function statusCodesOf(media) {
+    return statusesOf(media).map((s) => s.code);
+  }
+  function statusLabelsOf(media) {
+    return statusesOf(media).map((s) => s.label);
+  }
+  function labelForCode(media, code) {
+    const hit = statusesOf(media).find((s) => s.code === code);
+    return hit ? hit.label : "";
+  }
+  function codeForLabel(media, raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    const list = statusesOf(media);
+    const exact = list.find((s) => s.label === value);
+    if (exact) return exact.code;
+    const alias = list.find((s) => (s.legacy || []).includes(value) || s.code === value);
+    if (alias) return alias.code;
+    const folded = value.toLowerCase();
+    const byCode = list.find((s) => s.code === folded);
+    return byCode ? byCode.code : "";
+  }
+  function normalizeCollectionStatus(media, raw) {
+    const m = String(media || "").toLowerCase();
+    const value = String(raw === void 0 || raw === null ? "" : raw).trim();
+    const base = { media: m, code: "", label: "", known: false, raw: value, reason: "" };
+    if (!isStatusMedia(m)) {
+      return { ...base, reason: SPECIAL_STATUS_LABELS[value] ? "not-media-media-status" : "media-without-status" };
+    }
+    if (!value) return { ...base, reason: "empty-status" };
+    if (SPECIAL_STATUS_LABELS[value]) return { ...base, reason: "doulist-status" };
+    const code = codeForLabel(m, value);
+    if (code) {
+      return { ...base, code, label: labelForCode(m, code), known: true, reason: "" };
+    }
+    const other = STATUS_MEDIA.filter((x) => x !== m).find((x) => codeForLabel(x, value));
+    return { ...base, reason: other ? `status-belongs-to-${other}` : "unrecognized-status" };
+  }
+  function statusTaskKey(media, code) {
+    return `${media}-${code}`;
+  }
+  function resolveStatusSelection(media, selection) {
+    const m = String(media || "").toLowerCase();
+    const all = statusCodesOf(m);
+    const unknown = [];
+    let codes = [];
+    if (selection === "all" || selection === null || selection === void 0 || selection === "") {
+      codes = [...all];
+    } else if (Array.isArray(selection)) {
+      for (const v of selection) {
+        const code = codeForLabel(m, v);
+        if (code) codes.push(code);
+        else if (String(v).trim()) unknown.push(String(v));
+      }
+    } else if (typeof selection === "object") {
+      for (const [k, on] of Object.entries(selection)) {
+        if (!on) continue;
+        const code = codeForLabel(m, k);
+        if (code) codes.push(code);
+        else unknown.push(String(k));
+      }
+    } else {
+      const code = codeForLabel(m, selection);
+      if (code) codes.push(code);
+      else unknown.push(String(selection));
+    }
+    const ordered = all.filter((c) => codes.includes(c));
+    return { codes: [...new Set(ordered)], labels: ordered.map((c) => labelForCode(m, c)), unknown };
+  }
+  function itemMatchesStatusSelection(item, selectionByMedia) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    if (!isStatusMedia(media)) return { keep: true, note: "" };
+    const selection = selectionByMedia && selectionByMedia[media];
+    if (!selection || !selection.codes || !selection.codes.length) return { keep: true, note: "" };
+    const norm = normalizeCollectionStatus(media, item.status);
+    if (!norm.known) {
+      return { keep: true, note: norm.reason ? `${media}:${norm.raw || "(\u7A7A)"}:${norm.reason}` : "" };
+    }
+    return { keep: selection.codes.includes(norm.code), note: "" };
+  }
+  function describeStatusDistribution(items) {
+    const out = {};
+    const unknown = [];
+    for (const item of items || []) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      if (!isStatusMedia(media)) continue;
+      const norm = normalizeCollectionStatus(media, item.status);
+      const bucket = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known) unknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      out[media] = out[media] || {};
+      out[media][bucket] = (out[media][bucket] || 0) + 1;
+    }
+    return { distribution: out, unknown };
+  }
+  function filterItemsByCollectionStatus(items, statusesByMedia) {
+    const list = Array.isArray(items) ? items : [];
+    const selection = {};
+    const unknown = [];
+    let applied = false;
+    for (const media of STATUS_MEDIA) {
+      if (!statusesByMedia || !(media in statusesByMedia)) continue;
+      const picked = resolveStatusSelection(media, statusesByMedia[media]);
+      selection[media] = picked;
+      for (const raw of picked.unknown) unknown.push({ media, raw });
+      if (picked.codes.length) applied = true;
+    }
+    const byMedia = {};
+    const kept = [];
+    const itemStatusUnknown = [];
+    for (const item of list) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      const bucket = byMedia[media] = byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+      bucket.total += 1;
+      const norm = normalizeCollectionStatus(media, item && item.status);
+      const slot = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known && norm.raw) {
+        itemStatusUnknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      }
+      bucket.byStatus[slot] = (bucket.byStatus[slot] || 0) + 1;
+      if (!isStatusMedia(media)) {
+        kept.push(item);
+        bucket.kept += 1;
+        continue;
+      }
+      const verdict = itemMatchesStatusSelection(item, selection);
+      if (verdict.keep) {
+        kept.push(item);
+        bucket.kept += 1;
+      } else {
+        bucket.dropped += 1;
+      }
+    }
+    const droppedCount = list.length - kept.length;
+    for (const u of itemStatusUnknown) {
+      if (!unknown.some((x) => x.media === u.media && x.raw === u.raw)) unknown.push(u);
+    }
+    return { items: kept, keptCount: kept.length, droppedCount, unknown, itemStatusUnknown, byMedia, applied };
+  }
+  function describeStatusFilter(selection, stats) {
+    const parts = [];
+    for (const media of STATUS_MEDIA) {
+      const picked = selection && selection[media];
+      if (picked && picked.codes && picked.codes.length) parts.push(`${media}:${picked.labels.join("+")}`);
+      else if (picked && !picked.codes.length) parts.push(`${media}:\u672A\u9009(\u4E0D\u7B5B)`);
+    }
+    if (!parts.length) return "\u672A\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u5168\u90E8\u5BFC\u51FA\uFF09";
+    const dropped = stats && stats.droppedCount ? `\uFF0C\u7B5B\u6389 ${stats.droppedCount} \u6761` : "";
+    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${stats ? stats.keptCount : "?"} \u6761${dropped}`;
+  }
+
   // src/backup-plan.mjs
+  var MEDIA_HOST = Object.freeze({ book: "book.douban.com", movie: "movie.douban.com", music: "music.douban.com" });
+  var TASK_MEDIA_LABEL = Object.freeze({ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50", note: "\u65E5\u8BB0", broadcast: "\u5E7F\u64AD" });
   var BACKUP_TASKS = Object.freeze({
-    BOOK_COLLECT: "book-collect",
     BOOK_WISH: "book-wish",
-    MOVIE_COLLECT: "movie-collect",
+    BOOK_DO: "book-do",
+    BOOK_COLLECT: "book-collect",
     MOVIE_WISH: "movie-wish",
-    MUSIC_COLLECT: "music-collect",
+    MOVIE_DO: "movie-do",
+    MOVIE_COLLECT: "movie-collect",
     MUSIC_WISH: "music-wish",
+    MUSIC_DO: "music-do",
+    MUSIC_COLLECT: "music-collect",
     NOTES: "notes",
     BROADCASTS: "broadcasts"
   });
-  var TASK_DEFS = Object.freeze([
-    { key: BACKUP_TASKS.BOOK_COLLECT, media: "book", mode: "collect", host: "book.douban.com", path: "collect", label: "\u4E66\u7C4D \xB7 \u8BFB\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.BOOK_WISH, media: "book", mode: "wish", host: "book.douban.com", path: "wish", label: "\u4E66\u7C4D \xB7 \u60F3\u8BFB", kind: "subject" },
-    { key: BACKUP_TASKS.MOVIE_COLLECT, media: "movie", mode: "collect", host: "movie.douban.com", path: "collect", label: "\u7535\u5F71 \xB7 \u770B\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.MOVIE_WISH, media: "movie", mode: "wish", host: "movie.douban.com", path: "wish", label: "\u7535\u5F71 \xB7 \u60F3\u770B", kind: "subject" },
-    { key: BACKUP_TASKS.MUSIC_COLLECT, media: "music", mode: "collect", host: "music.douban.com", path: "collect", label: "\u97F3\u4E50 \xB7 \u542C\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.MUSIC_WISH, media: "music", mode: "wish", host: "music.douban.com", path: "wish", label: "\u97F3\u4E50 \xB7 \u60F3\u542C", kind: "subject" },
-    { key: BACKUP_TASKS.NOTES, media: "note", mode: "note", host: "www.douban.com", path: "notes", label: "\u65E5\u8BB0", kind: "note" },
-    { key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" }
-  ]);
+  var TASK_DEFS = Object.freeze(
+    [
+      { media: "book", kind: "subject" },
+      { media: "movie", kind: "subject" },
+      { media: "music", kind: "subject" }
+    ].flatMap(
+      ({ media, kind }) => statusesOf(media).map(
+        (s) => Object.freeze({
+          key: statusTaskKey(media, s.code),
+          media,
+          mode: s.code,
+          statusCode: s.code,
+          statusLabel: s.label,
+          host: MEDIA_HOST[media],
+          path: s.path,
+          label: `${TASK_MEDIA_LABEL[media]} \xB7 ${s.label}`,
+          kind
+        })
+      )
+    ).concat([
+      Object.freeze({ key: BACKUP_TASKS.NOTES, media: "note", mode: "note", host: "www.douban.com", path: "notes", label: "\u65E5\u8BB0", kind: "note" }),
+      Object.freeze({ key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" })
+    ])
+  );
   var BACKUP_MAX_PAGES_PER_TASK = 120;
   var BACKUP_MAX_ITEMS_PER_TASK = 3600;
   function buildBackupTasks(options = {}) {
@@ -2185,6 +2381,8 @@ var doubanExporter = (() => {
       added: 0,
       duplicates: 0,
       failedPages: 0,
+      // 「这一档本来就是空的」由解析层确认（页面结构正常但零条目），与"抓失败"是两回事
+      emptyConfirmed: false,
       error: "",
       stoppedBy: "",
       startedAt: null,
@@ -2268,6 +2466,7 @@ var doubanExporter = (() => {
     if (items === 0 && failedPages >= pages) return failedPages ? "failed" : "partial";
     if (failedPages > 0) return "partial";
     if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return "partial";
+    if (items === 0 && failedPages === 0 && task.emptyConfirmed) return "done";
     if (task.status === "running" || task.status === "pending") return items > 0 ? "done" : "failed";
     if (SETTLED_STATUSES.has(task.status)) return task.status;
     return items > 0 ? "done" : "failed";
@@ -2352,6 +2551,9 @@ var doubanExporter = (() => {
       // 而不是半年后靠猜（任务书 §七-3）。
       enrichment: input.enrichment || null,
       dedupe: input.dedupe || null,
+      // 收藏状态的两道筛选（第 10 轮 §一）：抓取时选了哪些状态、交付时又筛了哪些。
+      // 没有这一段，半年后打开 zip 无法分辨"书籍 CSV 里没有在读"是**当时没勾**还是**抓漏了**。
+      statusFilter: normalizeStatusFilterStamp(input.statusFilter),
       tasks: tasks.map((t) => ({
         key: t.key,
         label: t.label,
@@ -2360,6 +2562,10 @@ var doubanExporter = (() => {
         // 只靠 key 字符串（book-collect）需要读代码才能对上，media+mode 是自解释的
         media: t.media || "",
         mode: t.mode || "",
+        // 收藏状态（第 10 轮 §一-5）：清单必须说得出"这一行是哪一个状态"，
+        // 否则三档任务并排摆着，半年后没人能分辨 movie-do 与 movie-collect 的差别
+        statusCode: t.statusCode || (t.kind === "subject" ? t.mode : ""),
+        statusLabel: t.statusLabel || (t.kind === "subject" ? labelForCode(t.media, t.statusCode || t.mode) : ""),
         status: t.status,
         pages: Number(t.pages) || 0,
         items: Number(t.items) || 0,
@@ -2367,6 +2573,7 @@ var doubanExporter = (() => {
         duplicates: Number(t.duplicates) || 0,
         failedPages: Number(t.failedPages) || 0,
         stoppedBy: t.stoppedBy || "",
+        emptyConfirmed: Boolean(t.emptyConfirmed),
         error: t.error || "",
         url: t.url || "",
         startedAt: t.startedAt || null,
@@ -2468,7 +2675,8 @@ var doubanExporter = (() => {
     lines.push("");
     lines.push("\u6293\u53D6\u60C5\u51B5");
     for (const t of manifest.tasks || []) {
-      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}`);
+      const tail = t.status === "skipped" ? " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF0C\u6CA1\u6709\u6293\u53D6" : t.emptyConfirmed || t.status === "done" && !t.items ? " \u2014 \u8BE5\u6536\u85CF\u72B6\u6001\u4E0B\u6CA1\u6709\u6761\u76EE\uFF08\u4E0D\u662F\u6293\u53D6\u5931\u8D25\uFF09" : "";
+      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}${tail}`);
     }
     const acct = manifest.fetchStatus;
     if (acct) {
@@ -2496,6 +2704,22 @@ var doubanExporter = (() => {
       lines.push(`  \u540C ID \u5408\u5E76 ${d.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${d.sameTitleGroups} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${d.conflicts} \u9879\uFF08\u8BE6\u89C1 reports/dedupe-report.md\uFF09`);
       lines.push("");
     }
+    const sf = manifest.statusFilter;
+    if (sf && (sf.fetch || sf.export)) {
+      lines.push("\u6536\u85CF\u72B6\u6001");
+      const fmt = (map) => map ? Object.entries(map).filter(([, v]) => v && v.labels).map(([media, v]) => `${media}(${v.labels.join("+") || "\u672A\u9009"})`).join(" ") : "";
+      if (sf.fetch) lines.push(`  \u6293\u53D6\u65F6\u9009\u62E9\uFF1A${fmt(sf.fetch) || "\uFF08\u65E0\u8BB0\u5F55\uFF09"}`);
+      if (sf.export && Object.keys(sf.export).length) {
+        lines.push(`  \u4EA4\u4ED8\u65F6\u518D\u7B5B\uFF1A${fmt(sf.export)}\uFF08\u4FDD\u7559 ${sf.stats ? sf.stats.kept : "?"} \u6761 / \u672A\u4EA4\u4ED8 ${sf.stats ? sf.stats.dropped : "?"} \u6761\uFF09`);
+        lines.push("  \u8BF4\u660E\uFF1A\u4EA4\u4ED8\u7B5B\u9009\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u5B58\u6863\uFF0C\u4E5F\u6CA1\u91CD\u65B0\u6293\u53D6\uFF1B\u88AB\u7B5B\u6389\u7684\u6761\u76EE\u4ECD\u5728\u6D4F\u89C8\u5668\u5B58\u6863\u91CC\uFF0C\u53EF\u6362\u4E00\u79CD\u72B6\u6001\u518D\u5BFC\u3002");
+      } else {
+        lines.push("  \u4EA4\u4ED8\u65F6\u672A\u518D\u6309\u72B6\u6001\u7B5B\uFF1A\u5305\u5185\u5C31\u662F\u672C\u6B21\u6293\u5230\u7684\u5168\u90E8\u6761\u76EE\u3002");
+      }
+      if (sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
+        lines.push(`  \u26A0 ${sf.stats.unknown.length} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF08\u5DF2\u4FDD\u7559\uFF0C\u8BE6\u89C1 MANIFEST.json \u7684 statusFilter.stats.unknown\uFF09`);
+      }
+      lines.push("");
+    }
     lines.push("");
     if (manifest.incomplete) {
       lines.push("\u26A0 \u8FD9\u4EFD\u5907\u4EFD**\u4E0D\u662F\u5B8C\u6574\u7684**\uFF1A\u4E0A\u9762\u6709\u4EFB\u52A1\u6CA1\u8DD1\u5B8C\uFF0C\u6216\u6709\u6761\u76EE\u5185\u5BB9\u4E0D\u53EF\u8BFB\u3002");
@@ -2509,9 +2733,45 @@ var doubanExporter = (() => {
     return `${lines.join("\n")}
 `;
   }
+  function normalizeStatusFilterStamp(stamp) {
+    if (!stamp) return null;
+    const translate = (map) => {
+      if (!map || typeof map !== "object") return null;
+      const out = {};
+      for (const [media, value] of Object.entries(map)) {
+        const picked = resolveStatusSelection(media, value);
+        out[media] = { codes: picked.codes, labels: picked.labels, unknown: picked.unknown };
+      }
+      return out;
+    };
+    const stats = stamp.stats ? {
+      kept: Number(stamp.stats.kept) || 0,
+      dropped: Number(stamp.stats.dropped) || 0,
+      applied: Boolean(stamp.stats.applied),
+      unknown: (stamp.stats.unknown || []).map((u) => ({ media: u.media, raw: u.raw, reason: u.reason || "", subjectId: u.subjectId || "" })),
+      byMedia: stamp.stats.byMedia || {}
+    } : null;
+    return {
+      version: 1,
+      fetch: translate(stamp.fetch),
+      export: translate(stamp.export),
+      exportSkipped: stamp.skipped || "",
+      stats,
+      note: stamp.export && Object.keys(stamp.export).length ? "\u4EA4\u4ED8\u526F\u672C\u6309 export \u7B5B\u8FC7\uFF1B\u672C\u5730\u65AD\u70B9\u5B58\u6863\u4E0E fetch \u8BB0\u5F55\u4E0D\u53D7\u5F71\u54CD\uFF08\u5BFC\u51FA\u4E0D\u662F\u5220\u9664\uFF09\u3002" : "\u4EA4\u4ED8\u672A\u6309\u6536\u85CF\u72B6\u6001\u518D\u7B5B\uFF1A\u5305\u5185\u5C31\u662F\u672C\u6B21\u6293\u5230\u7684\u5168\u90E8\u6761\u76EE\u3002"
+    };
+  }
   function defaultBackupInclude() {
     const out = {};
     for (const def of TASK_DEFS) out[def.key] = true;
+    return out;
+  }
+  function backupTasksByMedia() {
+    const out = [];
+    for (const media of ["book", "movie", "music"]) {
+      out.push({ media, label: TASK_MEDIA_LABEL[media], tasks: TASK_DEFS.filter((d) => d.media === media).map((d) => ({ ...d })) });
+    }
+    out.push({ media: "note", label: TASK_MEDIA_LABEL.note, tasks: TASK_DEFS.filter((d) => d.kind === "note").map((d) => ({ ...d })) });
+    out.push({ media: "broadcast", label: TASK_MEDIA_LABEL.broadcast, tasks: TASK_DEFS.filter((d) => d.kind === "broadcast").map((d) => ({ ...d })) });
     return out;
   }
   function backupTaskDefinitions() {
@@ -2562,8 +2822,9 @@ var doubanExporter = (() => {
     unknown: "\u672A\u77E5"
   };
   var MODE_LABEL = {
-    collect: "\u5DF2\u6807\u8BB0",
-    wish: "\u60F3\u6807",
+    collect: "\u5DF2\u5B8C\u6210",
+    do: "\u8FDB\u884C\u4E2D",
+    wish: "\u610F\u5411",
     note: "\u65E5\u8BB0",
     broadcast: "\u5E7F\u64AD",
     doulist: "\u8C46\u5217",
@@ -2571,6 +2832,8 @@ var doubanExporter = (() => {
   };
   function archiveTypeLabel(media, mode) {
     const m = MEDIA_LABEL[media] || media;
+    const label = labelForCode(media, mode);
+    if (label) return `${m} \xB7 ${label}`;
     const d = MODE_LABEL[mode];
     return d ? `${m} \xB7 ${d}` : String(m);
   }
@@ -3547,7 +3810,13 @@ var doubanExporter = (() => {
       escapable = true,
       onClose = null,
       initialFocusFirst = true,
-      mountPoint = null
+      mountPoint = null,
+      /**
+       * 提交前校验（第 10 轮 §一-4）：返回非空字符串 = 不许关闭对话框，把这段话显示给用户。
+       * 为什么放在组件里而不是调用方：调用方只能"关掉再重开一个"，那会闪一下并丢勾选状态，
+       * 用户会以为程序崩了。拦截发生在 primary 按钮的捕获阶段，因此按钮自己的关闭逻辑不会执行。
+       */
+      validate = null
     } = config;
     const uid = nextUid("dbx-dialog");
     const titleId = `${uid}-title`;
@@ -3582,6 +3851,28 @@ var doubanExporter = (() => {
       if (node && typeof node === "object" && node.nodeType) body.appendChild(node);
     }
     panel.appendChild(body);
+    const errorEl = doc.createElement("p");
+    errorEl.setAttribute("data-dbx-dialog-error", "1");
+    errorEl.setAttribute("role", "alert");
+    errorEl.setAttribute("aria-live", "polite");
+    errorEl.style.cssText = "display:none;margin:10px 0 0 0;padding:8px 10px;font-size:12px;line-height:1.5;border-radius:6px;background:#fff4e6;color:#b35c00;border:1px solid #ffd8a8;white-space:pre-line;";
+    panel.appendChild(errorEl);
+    function showError(message) {
+      const text = String(message || "");
+      if (text) {
+        errorEl.textContent = text;
+        errorEl.style.display = "block";
+        if (typeof errorEl.scrollIntoView === "function") {
+          try {
+            errorEl.scrollIntoView({ block: "nearest" });
+          } catch (_) {
+          }
+        }
+      } else {
+        errorEl.textContent = "";
+        errorEl.style.display = "none";
+      }
+    }
     const footer = doc.createElement("div");
     footer.setAttribute("data-dbx-dialog-actions", "1");
     footer.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
@@ -3594,6 +3885,27 @@ var doubanExporter = (() => {
       if (action.value !== void 0) btn.setAttribute("data-dbx-action", String(action.value));
       if (action.title) btn.title = action.title;
       if ((action.kind || "secondary") === "primary") btn.setAttribute("data-dbx-primary", "1");
+      if (typeof validate === "function" && (action.kind || "secondary") === "primary") {
+        btn.addEventListener(
+          "click",
+          (event) => {
+            let message = "";
+            try {
+              message = validate(action) || "";
+            } catch (error) {
+              message = String(error && error.message || error);
+            }
+            if (message) {
+              event.preventDefault();
+              event.stopPropagation();
+              showError(message);
+            } else {
+              showError("");
+            }
+          },
+          true
+        );
+      }
       btn.addEventListener("click", () => {
         close(CLOSE_REASON.ACTION, action);
       });
@@ -3677,6 +3989,8 @@ var doubanExporter = (() => {
       titleId,
       body,
       footer,
+      errorEl,
+      showError,
       titleEl,
       descEl,
       buttons,
@@ -4437,23 +4751,34 @@ var doubanExporter = (() => {
   }
 
   // src/dedupe.mjs
-  var STATUS_RANK = Object.freeze({
-    book: Object.freeze({ \u60F3\u8BFB: 1, \u5728\u8BFB: 2, \u8BFB\u8FC7: 3 }),
-    movie: Object.freeze({ \u60F3\u770B: 1, \u770B\u8FC7: 2 }),
-    music: Object.freeze({ \u60F3\u542C: 1, \u542C\u8FC7: 2 })
-  });
+  function buildStatusRank() {
+    const out = {};
+    for (const media of ["book", "movie", "music"]) {
+      const table = {};
+      statusesOf(media).forEach((s, i) => {
+        table[s.label] = i + 1;
+      });
+      out[media] = Object.freeze(table);
+    }
+    return Object.freeze(out);
+  }
+  var STATUS_RANK = buildStatusRank();
   function isStatusValidForMedia(media, status) {
     const table = STATUS_RANK[String(media || "").toLowerCase()];
     const value = String(status || "").trim();
     if (!value) return true;
     if (!table) return true;
-    return Object.prototype.hasOwnProperty.call(table, value);
+    return statusRank(media, value) > 0;
   }
   function statusRank(media, status) {
-    const table = STATUS_RANK[String(media || "").toLowerCase()];
+    const m = String(media || "").toLowerCase();
+    const table = STATUS_RANK[m];
     const value = String(status || "").trim();
     if (!table) return -1;
-    return Object.prototype.hasOwnProperty.call(table, value) ? table[value] : -1;
+    if (Object.prototype.hasOwnProperty.call(table, value)) return table[value];
+    const norm = normalizeCollectionStatus(m, value);
+    if (!norm.known) return -1;
+    return Object.prototype.hasOwnProperty.call(table, norm.label) ? table[norm.label] : -1;
   }
   function subjectIdFromLink(link) {
     const raw = String(link || "").trim();
@@ -4478,42 +4803,151 @@ var doubanExporter = (() => {
   function normalizeTitle(title) {
     return String(title || "").trim().toLowerCase().replace(/[《》【】\[\]()（）"'’‘“”，,。．·、!！?？:：;;\s\-—_~]/g, "");
   }
-  var USER_DATA_FIELDS = ["myRating", "comment", "markedAt"];
-  var METADATA_FIELDS = [
-    "creators",
-    "author",
-    "countryOrRegion",
-    "doubanRating",
-    "dateText",
-    "year",
-    "publisherOrStudio",
-    "identifier",
-    "price",
-    "genre",
-    "summary",
-    "cover",
-    "intro",
-    "rawInfo",
+  var USER_DATA_FIELDS = Object.freeze(["myRating", "comment", "markedAt", "tags", "labels", "privateNote", "status", "statusHistory"]);
+  var IDENTITY_FIELDS = Object.freeze([
+    "subjectId",
     "title",
+    "originalTitle",
     "link",
     "isbn",
+    "identifier",
+    "publisherOrStudio",
     "binding",
     "edition",
-    "originalTitle",
-    "subtitle"
-  ];
+    "year",
+    "dateText",
+    "medium",
+    "discCount",
+    "media"
+  ]);
+  var DESCRIPTIVE_FIELDS = Object.freeze([
+    "creators",
+    "author",
+    "director",
+    "writers",
+    "casts",
+    "artist",
+    "album",
+    "label",
+    "countryOrRegion",
+    "doubanRating",
+    "ratingCount",
+    "price",
+    "pages",
+    "series",
+    "subtitle",
+    "genre",
+    "summary",
+    "intro",
+    "cover",
+    "language",
+    "imdb",
+    "awards",
+    "trackList",
+    "rawInfo",
+    "fetchError"
+  ]);
+  var VERSION_FIELDS = Object.freeze({
+    book: Object.freeze(["subjectId", "isbn", "publisherOrStudio", "year", "dateText", "edition", "binding", "author", "creators", "originalTitle"]),
+    movie: Object.freeze(["subjectId", "originalTitle", "title", "director", "year", "dateText", "countryOrRegion"]),
+    music: Object.freeze(["subjectId", "artist", "creators", "album", "title", "year", "dateText", "label", "publisherOrStudio", "medium", "discCount"])
+  });
+  function versionKey(item) {
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const fields = VERSION_FIELDS[media] || [];
+    const parts = [];
+    for (const field of fields) {
+      const raw = item && item[field];
+      const value = Array.isArray(raw) ? raw.join("|") : String(raw === void 0 || raw === null ? "" : raw).trim();
+      if (value) parts.push(`${field}=${value.slice(0, 80)}`);
+    }
+    return parts.join(";");
+  }
+  function versionConflict(a, b) {
+    const media = String(resolveItemMediaType(a) || resolveItemMediaType(b) || "").toLowerCase();
+    const out = [];
+    for (const field of VERSION_FIELDS[media] || []) {
+      if (field === "subjectId") continue;
+      const x = String(a && a[field] || "").trim();
+      const y = String(b && b[field] || "").trim();
+      if (x && y && x !== y && !isVersionFieldCompatible(field, x, y)) out.push({ field, values: [x.slice(0, 80), y.slice(0, 80)] });
+    }
+    return out;
+  }
+  function isVersionFieldCompatible(field, a, b) {
+    if (field === "year" || field === "dateText") {
+      const ya = String(a).match(/\d{4}/);
+      const yb = String(b).match(/\d{4}/);
+      return !!(ya && yb && ya[0] === yb[0]);
+    }
+    return false;
+  }
   function isEmpty(value) {
     return value === void 0 || value === null || String(value).trim() === "";
   }
+  function canMergeById(a, b) {
+    const idA = String(a && a.subjectId || "").trim();
+    const idB = String(b && b.subjectId || "").trim();
+    if (idA && idB) return idA === idB ? { ok: true } : { ok: false, reason: "different-subject-id", values: [idA, idB] };
+    const linkA = normalizeSubjectLink(a && a.link || "");
+    const linkB = normalizeSubjectLink(b && b.link || "");
+    if (linkA && linkB) return linkA === linkB ? { ok: true } : { ok: false, reason: "different-link", values: [linkA, linkB] };
+    if (!idA && !linkA) return { ok: false, reason: "missing-key-left" };
+    if (!idB && !linkB) return { ok: false, reason: "missing-key-right" };
+    return { ok: true };
+  }
+  function stampOf(item) {
+    return Date.parse(String(item && (item.updatedAt || item.timestamp || item.markedAt) || "")) || 0;
+  }
+  function metadataTrust(existing, incoming) {
+    const rankA = fetchStatusRank(existing && existing.fetchStatus);
+    const rankB = fetchStatusRank(incoming && incoming.fetchStatus);
+    if (rankA !== rankB) return rankB > rankA ? 1 : -1;
+    const tA = stampOf(existing);
+    const tB = stampOf(incoming);
+    if (tA !== tB) return tB > tA ? 1 : -1;
+    return 0;
+  }
   function mergeSameIdItem(existing, incoming) {
+    const guard = canMergeById(existing, incoming);
+    if (!guard.ok) {
+      return {
+        item: existing,
+        rejected: true,
+        conflicts: [
+          {
+            kind: "merge-rejected",
+            media: String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase(),
+            subjectId: existing.subjectId || incoming.subjectId || "",
+            title: existing.title || incoming.title || "",
+            values: [existing.subjectId || existing.link || "(\u65E0ID)", incoming.subjectId || incoming.link || "(\u65E0ID)"],
+            decision: "kept-separate",
+            rule: guard.reason
+          }
+        ]
+      };
+    }
     const media = String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase();
     const conflicts = [];
     const keepRank = fetchStatusRank(existing.fetchStatus);
     const inRank = fetchStatusRank(incoming.fetchStatus);
     const winner = inRank > keepRank ? incoming : existing;
     const loser = winner === incoming ? existing : incoming;
+    const trust = metadataTrust(existing, incoming);
     const merged = { ...loser, ...pruneEmpty(winner) };
     merged.media = media || merged.media;
+    for (const violation of versionConflict(existing, incoming)) {
+      conflicts.push({
+        kind: "version",
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: violation.values,
+        decision: String(existing[violation.field] ?? incoming[violation.field] ?? ""),
+        rule: "identity-keep-existing-needs-review",
+        field: violation.field
+      });
+    }
     merged.fetchStatus = normalizeFetchStatus(winner.fetchStatus);
     if (merged.fetchStatus === "completed") {
       merged.fetchError = "";
@@ -4523,6 +4957,14 @@ var doubanExporter = (() => {
     merged.fetchAttempts = Math.max(Number(existing.fetchAttempts) || 0, Number(incoming.fetchAttempts) || 0);
     const rankA = statusRank(media, existing.status);
     const rankB = statusRank(media, incoming.status);
+    const normA = normalizeCollectionStatus(media, existing.status);
+    const normB = normalizeCollectionStatus(media, incoming.status);
+    if (!normA.known && String(existing.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: existing.subjectId || "", title: existing.title || "", values: [existing.status, ""], decision: existing.status, rule: "keep-as-is-unrecognized" });
+    }
+    if (!normB.known && String(incoming.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: incoming.subjectId || "", title: incoming.title || "", values: ["", incoming.status], decision: incoming.status, rule: "keep-as-is-unrecognized" });
+    }
     if (rankA >= 0 && rankB >= 0 && existing.status !== incoming.status) {
       merged.status = rankB > rankA ? incoming.status : existing.status;
       conflicts.push({
@@ -4539,7 +4981,17 @@ var doubanExporter = (() => {
     } else if (isEmpty(merged.status)) {
       merged.status = existing.status || incoming.status || "";
     }
+    let history = [];
+    for (const h of [...asArray(existing.statusHistory), ...asArray(incoming.statusHistory)]) {
+      if (h && h.status && !history.some((x) => x.status === h.status)) history.push(h);
+    }
+    history = history.sort((x, y) => (stampFromString(x.seenAt) || 0) - (stampFromString(y.seenAt) || 0));
+    for (const st of [existing.status, incoming.status]) {
+      if (String(st || "").trim() && !history.some((h) => h.status === st)) history.push({ status: st, seenAt: existing.markedAt || incoming.markedAt || "" });
+    }
+    if (history.length) merged.statusHistory = history;
     for (const field of USER_DATA_FIELDS) {
+      if (field === "status" || field === "statusHistory") continue;
       const a = existing[field];
       const b = incoming[field];
       if (isEmpty(a) && !isEmpty(b)) {
@@ -4551,7 +5003,7 @@ var doubanExporter = (() => {
         continue;
       }
       if (isEmpty(a) && isEmpty(b)) continue;
-      if (String(a).trim() === String(b).trim()) {
+      if (sameValue(a, b)) {
         merged[field] = a;
         continue;
       }
@@ -4578,18 +5030,51 @@ var doubanExporter = (() => {
         title: merged.title || "",
         values: [a, b],
         decision: a,
-        rule: "keep-existing-needs-review"
+        rule: "user-data-keep-existing-needs-review"
       });
     }
-    for (const field of METADATA_FIELDS) {
+    for (const field of IDENTITY_FIELDS) {
       const a = existing[field];
       const b = incoming[field];
-      if (isEmpty(a) && !isEmpty(b)) merged[field] = b;
-      else if (!isEmpty(a)) merged[field] = a;
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        conflicts.push({ kind: "identity", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: ["", b], decision: b, rule: "fill-empty" });
+        continue;
+      }
+      if (!isEmpty(a)) merged[field] = a;
       if (isEmpty(merged[field])) merged[field] = winner[field] ?? "";
+    }
+    for (const field of DESCRIPTIVE_FIELDS) {
+      if (field === "fetchError") continue;
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (sameValue(a, b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (trust > 0) {
+        merged[field] = b;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: b, rule: "fresher-more-credible-wins" });
+      } else if (trust < 0) {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "fresher-more-credible-wins" });
+      } else {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "equal-credibility-keep-existing-needs-review" });
+      }
     }
     if (isEmpty(merged.cover)) merged.cover = existing.cover || incoming.cover || "";
     if (isEmpty(merged.link)) merged.link = existing.link || incoming.link || "";
+    if (merged.link) merged.link = String(merged.link).split("#")[0];
     if (isEmpty(merged.title)) merged.title = existing.title || incoming.title || "";
     const sources = [
       ...asArray(existing.dedupeMergedFrom),
@@ -4598,7 +5083,17 @@ var doubanExporter = (() => {
       incoming.source
     ].filter(Boolean);
     merged.dedupeMergedFrom = [...new Set(sources)];
-    return { item: merged, conflicts };
+    return { item: merged, conflicts, rejected: false };
+  }
+  function stampFromString(value) {
+    return Date.parse(String(value || "")) || 0;
+  }
+  function sameValue(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return asArray(a).map(String).join("|") === asArray(b).map(String).join("|");
+    }
+    if (a && typeof a === "object") return JSON.stringify(a) === JSON.stringify(b);
+    return String(a).trim() === String(b).trim();
   }
   function asArray(v) {
     return Array.isArray(v) ? v : v ? [v] : [];
@@ -4642,6 +5137,7 @@ var doubanExporter = (() => {
       tally.subjectId = merged.subjectId || tally.subjectId;
       tally.statuses.push(prev.status, item.status);
       tally.sources.push(...merged.dedupeMergedFrom || []);
+      tally.versionKey = versionKey(merged);
       mergeTally.set(key, tally);
     }
     const kept = [...byKey.values(), ...anon];
@@ -4674,7 +5170,8 @@ var doubanExporter = (() => {
           subjectId: item.subjectId || "",
           title: item.title || "",
           status: item.status,
-          allowed: Object.keys(STATUS_RANK[media] || {})
+          // 报告只列标准状态词（别名不算"允许值"，否则清单看不懂）
+          allowed: statusLabelsOf(media)
         });
       }
     }
@@ -4708,7 +5205,9 @@ var doubanExporter = (() => {
     lines.push(`# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A \xB7 ${options.scope || "\u672C\u6B21\u5BFC\u51FA"}`);
     lines.push("");
     lines.push("- \u552F\u4E00\u952E\uFF1A`\u5A92\u4F53\u7C7B\u578B + Subject ID`\uFF08\u65E0 ID \u65F6\u9000\u5230\u89C4\u8303\u5316\u7684\u8C46\u74E3\u94FE\u63A5\uFF09\uFF1B**\u6807\u9898\u6C38\u4E0D\u53C2\u4E0E\u5408\u5E76**\u3002");
-    lines.push("- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002");
+    lines.push('- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F / \u6807\u7B7E\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF0C\u4E5F\u4E0D\u4F1A\u88AB"\u66F4\u65B0\u7684\u4E00\u6B21\u6293\u53D6"\u6539\u5199\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002');
+    lines.push("- \u8EAB\u4EFD/\u7248\u672C\u5B57\u6BB5\uFF08ISBN / \u51FA\u7248\u793E / \u88C5\u5E27 / \u7248\u6B21 / \u539F\u4F5C\u540D / \u5E74\u4EFD / \u4ECB\u8D28 / \u5531\u7247\u6570\uFF09\u53EA\u586B\u7A7A\u3001\u4E0D\u8986\u76D6\uFF1A\u540C\u4E00\u6761\u76EE\u4E24\u4FA7\u6253\u67B6\uFF0C\u901A\u5E38\u662F\u89E3\u6790\u4E32\u4E86\u6761\u76EE\uFF0C\u5B81\u53EF\u7559\u65E7\u503C\u4E5F\u8981\u62A5\u8B66\u3002");
+    lines.push("- \u63CF\u8FF0\u6027\u5143\u6570\u636E\uFF08\u7B80\u4ECB / \u8C46\u74E3\u8BC4\u5206 / \u5C01\u9762 / \u5BFC\u6F14\u4E3B\u6F14 / \u7C7B\u578B\u2026\uFF09\u5141\u8BB8\u88AB**\u66F4\u53EF\u4FE1\u7684\u4E00\u6B21\u6293\u53D6**\u4FEE\u6B63\uFF1A\u6293\u53D6\u72B6\u6001\u66F4\u9AD8\u3001\u6216\u540C\u7EA7\u4F46\u65F6\u95F4\u66F4\u65B0\u7684\u4E00\u65B9\u80DC\u51FA\uFF0C\u6BCF\u6B21\u8986\u76D6\u90FD\u8BB0\u8FDB\u4E0B\u8868\u3002");
     lines.push("");
     lines.push(
       `\u8F93\u5165 ${report.inputCount} \u6761 \u2192 \u8F93\u51FA ${report.outputCount} \u6761\uFF1B\u540C ID \u5408\u5E76 ${report.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${report.sameTitleGroups.length} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${report.conflicts.length} \u9879\uFF1B\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3 ${report.statusViolations.length} \u6761\uFF1B\u65E0 ID \u65E0\u94FE\u63A5\uFF08\u539F\u6837\u4FDD\u7559\uFF09${report.unkeyedKept} \u6761\u3002`
@@ -4717,11 +5216,11 @@ var doubanExporter = (() => {
     if (report.mergedGroups.length) {
       lines.push("## \u5DF2\u5408\u5E76\u7684\u540C ID \u6761\u76EE");
       lines.push("");
-      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 |");
-      lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 | \u7248\u672C\u6307\u7EB9 |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
       for (const g of report.mergedGroups) {
         lines.push(
-          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} |`
+          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} | ${cell(g.versionKey)} |`
         );
       }
       lines.push("");
@@ -4741,11 +5240,11 @@ var doubanExporter = (() => {
     if (report.sameTitleGroups.length) {
       lines.push("## \u540C\u540D\u4F46 Subject ID \u4E0D\u540C\uFF08**\u6309\u8BBE\u8BA1\u4FDD\u7559\u591A\u6761**\uFF09");
       lines.push("");
-      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406 |");
+      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406\uFF08\u4E3A\u4EC0\u4E48\u7559\u591A\u6761\uFF09 |");
       lines.push("| --- | --- | --- | --- | --- |");
       for (const g of report.sameTitleGroups) {
         lines.push(
-          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action} |`
+          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action}\uFF1A${cell(g.reason)} |`
         );
       }
       lines.push("");
@@ -4767,6 +5266,128 @@ var doubanExporter = (() => {
   }
   function cell(text) {
     return String(text === void 0 || text === null ? "" : text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+  }
+
+  // src/diagnostic-privacy.mjs
+  var PERSONAL_BODY_MARKERS = [
+    'id="link-report"',
+    'class="note"',
+    'property="og:description"',
+    'class="user-react"',
+    'id="content-note"',
+    'class="status-content"'
+  ];
+  function redactSensitive(html, options = {}) {
+    const now = options.now || /* @__PURE__ */ new Date();
+    let text = String(html === void 0 || html === null ? "" : html);
+    const redactions = [];
+    const bump = (type, count) => {
+      if (count > 0) redactions.push({ type, count });
+    };
+    const replaceAll = (re, build, type) => {
+      let count = 0;
+      text = text.replace(re, (match, ...rest) => {
+        count += 1;
+        return build(match, rest);
+      });
+      bump(type, count);
+    };
+    replaceAll(
+      /\bdbcl2\s*=\s*"?[^"<>\r\n]{4,}"?/gi,
+      () => "dbcl2=[\u5DF2\u79FB\u9664]",
+      "cookie"
+    );
+    replaceAll(/\bbid\s*=\s*"?[A-Za-z0-9+/=_-]{8,}"?/gi, () => "bid=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(/\bck\s*=\s*"?[A-Za-z0-9+/=_-]{6,}"?/gi, () => "ck=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(/\bll\s*=\s*"?%22\d{4,6}%22"?/gi, () => "ll=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(
+      /\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-xsrf-token|csrf[-_]?token)\s*[:=]\s*[^\r\n<]{4,}/gi,
+      (match, name) => `${String(name)}=[\u5DF2\u79FB\u9664]`,
+      "credential"
+    );
+    replaceAll(/\bbearer\s+[A-Za-z0-9._-]{16,}/gi, () => "Bearer [\u5DF2\u79FB\u9664]", "credential");
+    replaceAll(/1[3-9]\d{9}/g, () => "[\u5DF2\u8131\u654F:\u624B\u673A\u53F7]", "phone");
+    replaceAll(/[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}/g, () => "[\u5DF2\u8131\u654F:\u90AE\u7BB1]", "email");
+    replaceAll(
+      /<span[^>]*class="allstar\d\d"[^>]*title="[^"]*我[^"]*"[^>]*>[\s\S]{0,80}?<\/span>/gi,
+      () => '<span class="allstar">[\u5DF2\u8131\u654F:\u6211\u7684\u661F\u7EA7]</span>',
+      "my-rating-stars"
+    );
+    replaceAll(/(?:我的评分|我打过|我的标记)\s*[:：]?\s*[0-9.]{1,4}/g, () => "\u6211\u7684\u8BC4\u5206:[\u5DF2\u8131\u654F]", "my-rating");
+    replaceAll(/<div[^>]*class="short_comment"[^>]*>[\s\S]{0,600}?<\/div>/gi, () => '<div class="short_comment">[\u5DF2\u8131\u654F:\u6211\u7684\u77ED\u8BC4]</div>', "my-comment");
+    replaceAll(
+      /douban_media_export_state:[^\s"',;)<>]+/g,
+      (match) => `[\u5DF2\u8131\u654F:\u5B58\u6863\u952E ${hashKey(match.slice("douban_media_export_state:".length))}]`,
+      "state-key"
+    );
+    return { text, redactions, collectedAt: now.toISOString() };
+  }
+  function hashKey(value) {
+    const text = String(value || "");
+    let h = 5381;
+    for (let i = 0; i < text.length; i += 1) h = (h << 5) + h + text.charCodeAt(i) >>> 0;
+    return h.toString(36);
+  }
+  function looksLikePersonalBodyPage(html) {
+    const text = String(html || "");
+    return PERSONAL_BODY_MARKERS.some((marker) => text.includes(marker));
+  }
+  function stripPersonalBodies(html) {
+    let text = String(html || "");
+    const before = text.length;
+    text = text.replace(/<div[^>]+id="link-report"[\s\S]*?<\/div>\s*(?=<)/gi, '<div id="link-report">[\u65E5\u8BB0\u6B63\u6587\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]</div>').replace(/<div[^>]+class="status-content"[\s\S]*?<\/div>/gi, '<div class="status-content">[\u5E7F\u64AD\u6B63\u6587\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]</div>').replace(/<meta[^>]+property="og:description"[^>]*>/gi, '<meta property="og:description" content="[\u6B63\u6587\u6458\u8981\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]"/>');
+    return { text, removed: text.length !== before };
+  }
+  function buildDiagnosticDisclosure(input = {}) {
+    const samples = input.samples || [];
+    const lines = [];
+    lines.push("\u8C46\u74E3\u5BFC\u51FA\u5DE5\u5177 \xB7 \u8BCA\u65AD\u5305");
+    lines.push("");
+    lines.push(`\u7248\u672C\uFF1A${input.version || ""}`);
+    lines.push(`\u751F\u6210\u65F6\u95F4\uFF1A${input.collectedAt || ""}`);
+    lines.push(`\u5F53\u524D\u9875\u9762\uFF1A${input.pageUrl || ""}`);
+    lines.push(`\u6D4F\u89C8\u5668\uFF1A${input.userAgent || ""}`);
+    lines.push("");
+    lines.push("\u8FD9\u4E2A\u5305\u662F\u7528\u6765\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u7684\u3002");
+    lines.push("");
+    lines.push("\u5305\u5185\u5185\u5BB9\uFF1A");
+    lines.push("\xB7 README.txt         \u2014\u2014 \u672C\u8BF4\u660E");
+    lines.push("\xB7 summary.json       \u2014\u2014 \u6837\u672C\u6E05\u5355\u3001\u672C\u5730\u5B58\u6863\u6982\u51B5\uFF08\u53EA\u6709\u6761\u6570\u4E0E\u4F53\u79EF\uFF0C\u4E0D\u542B\u6761\u76EE\u5185\u5BB9\uFF09");
+    lines.push("\xB7 this-page.html     \u2014\u2014 \u70B9\u6309\u94AE\u65F6\u6240\u5728\u9875\u9762\u7684 HTML\uFF08\u5DF2\u6309\u4E0B\u8FF0\u89C4\u5219\u8131\u654F\uFF09");
+    lines.push("\xB7 samples/NN-*.html  \u2014\u2014 \u672C\u8F6E\u6293\u53D6\u62FF\u5230\u7684\u5217\u8868\u9875/\u8BE6\u60C5\u9875 HTML\uFF08\u5DF2\u8131\u654F\uFF09");
+    lines.push("");
+    lines.push("\u9690\u79C1\u5904\u7406\uFF08\u6BCF\u6B21\u751F\u6210\u90FD\u505A\u4E86\uFF0C\u4E0D\u9700\u8981\u4F60\u786E\u8BA4\uFF09\uFF1A");
+    lines.push("\xB7 \u4E0D\u542B Cookie\u3001dbcl2\u3001bid\u3001ck\u3001Authorization \u7B49\u4EFB\u4F55\u767B\u5F55\u51ED\u636E \u2014\u2014 \u811A\u672C\u672C\u8EAB\u4E5F\u4E0D\u628A\u8FD9\u4E9B\u5199\u8FDB\u5305\uFF1B");
+    lines.push(`\xB7 \u9875\u9762 HTML \u91CC\u7684\u624B\u673A\u53F7/\u90AE\u7BB1\u5DF2\u66FF\u6362\u4E3A\u5360\u4F4D\u7B26\uFF1B\u4E2A\u4EBA\u8BC4\u5206\u4E0E\u77ED\u8BC4\u6807\u8BB0\u4E3A [\u5DF2\u8131\u654F:\u2026]\uFF1B`);
+    lines.push("\xB7 \u5B58\u6863\u952E\uFF08\u542B\u8C46\u74E3\u7528\u6237\u540D\uFF09\u66FF\u6362\u4E3A\u77ED\u6307\u7EB9\u3002");
+    lines.push("");
+    if (input.includePersonalBodies) {
+      lines.push("\u26A0 \u4F60\u52FE\u9009\u4E86\u300C\u5305\u542B\u65E5\u8BB0/\u5E7F\u64AD\u6B63\u6587\u300D\uFF1A\u6837\u672C\u91CC\u7684\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u6B63\u6587**\u539F\u6837\u4FDD\u7559**\u3002");
+      lines.push("  \u8FD9\u4E9B\u662F\u4F60\u7684\u4E2A\u4EBA\u521B\u4F5C\uFF0C\u53D1\u7ED9\u522B\u4EBA\u524D\u8BF7\u81EA\u5DF1\u786E\u8BA4\u53EF\u4EE5\u5171\u4EAB\u3002");
+    } else {
+      lines.push("\xB7 \u65E5\u8BB0\u4E0E\u5E7F\u64AD\u7684\u6B63\u6587\u5DF2\u4ECE\u6837\u672C\u4E2D\u79FB\u9664\uFF08\u9ED8\u8BA4\uFF09\u3002\u8981\u4FDD\u7559\u8BF7\u5728\u751F\u6210\u5BF9\u8BDD\u6846\u91CC\u52FE\u9009\u3002");
+    }
+    lines.push("");
+    lines.push(`\u6837\u672C\u6570\u91CF\uFF1A${samples.length} \u4EFD\uFF08\u4E0A\u9650 ${input.sampleLimit} \u4EFD\uFF0C\u5355\u4EFD\u4E0A\u9650 ${input.sampleByteLimit} \u5B57\u7B26\uFF0C\u8D85\u51FA\u5373\u622A\u65AD\u5E76\u5728 summary.json \u6807 truncated\uFF09\u3002`);
+    lines.push("\u9664\u4E0A\u8FF0\u5185\u5BB9\u5916\uFF0C\u5305\u91CC\u6CA1\u6709\u522B\u7684\u6587\u4EF6\uFF1B\u811A\u672C\u6CA1\u6709\u628A\u4EFB\u4F55\u4E1C\u897F\u4E0A\u4F20\u5230\u4EFB\u4F55\u5730\u65B9\u3002");
+    return `${lines.join("\n")}
+`;
+  }
+  function buildPrivacyStamp({ redactions = [], includePersonalBodies = false, samples = [], limits = {} }) {
+    const total = {};
+    for (const r of redactions) total[r.type] = (total[r.type] || 0) + r.count;
+    return {
+      version: 1,
+      userTriggered: true,
+      credentialsIncluded: false,
+      personalBodiesIncluded: Boolean(includePersonalBodies),
+      redactedTypes: total,
+      sampleCount: samples.length,
+      sampleCountLimit: Number(limits.count) || 0,
+      sampleByteLimit: Number(limits.bytes) || 0,
+      truncatedSamples: samples.filter((s) => s && s.truncated).length,
+      archiveContents: "counts only\uFF08\u6761\u6570/\u4F53\u79EF/\u635F\u574F\u6570\uFF09\uFF0C\u4E0D\u542B\u6761\u76EE\u5B57\u6BB5"
+    };
   }
 
   // src/notion-schema.mjs
@@ -4811,6 +5432,7 @@ var doubanExporter = (() => {
         { name: "\u5168\u90E8\u4E66\u7C4D", type: "table", fields: ["title", "status", "myRating", "doubanRating", "author", "pubYear", "publisher"], sorts: [{ field: "markedAt", direction: "desc" }] },
         { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "author", "myRating", "status"] },
         { name: "\u60F3\u8BFB", type: "table", filter: { field: "status", equals: "\u60F3\u8BFB" }, fields: ["title", "author", "doubanRating", "link"] },
+        { name: "\u5728\u8BFB", type: "table", filter: { field: "status", equals: "\u5728\u8BFB" }, fields: ["title", "author", "myRating", "markedAt", "link"] },
         { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
       ],
       fields: [
@@ -4843,6 +5465,7 @@ var doubanExporter = (() => {
         { name: "\u5168\u90E8\u5F71\u89C6", type: "table", fields: ["title", "status", "myRating", "doubanRating", "director", "casts", "year", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
         { name: "\u6D77\u62A5\u5899", type: "gallery", cover: "cover", fields: ["title", "director", "myRating", "status"] },
         { name: "\u60F3\u770B", type: "table", filter: { field: "status", equals: "\u60F3\u770B" }, fields: ["title", "director", "doubanRating", "link"] },
+        { name: "\u5728\u770B", type: "table", filter: { field: "status", equals: "\u5728\u770B" }, fields: ["title", "director", "myRating", "markedAt", "link"] },
         { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
       ],
       fields: [
@@ -4877,6 +5500,7 @@ var doubanExporter = (() => {
         { name: "\u5168\u90E8\u97F3\u4E50", type: "table", fields: ["title", "status", "myRating", "doubanRating", "artist", "publishDate", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
         { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "artist", "myRating", "status"] },
         { name: "\u60F3\u542C", type: "table", filter: { field: "status", equals: "\u60F3\u542C" }, fields: ["title", "artist", "doubanRating", "link"] },
+        { name: "\u5728\u542C", type: "table", filter: { field: "status", equals: "\u5728\u542C" }, fields: ["title", "artist", "myRating", "markedAt", "link"] },
         { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
       ],
       fields: [
@@ -4956,6 +5580,11 @@ var doubanExporter = (() => {
   var LEGACY_HEADER_MAP = Object.fromEntries(
     FIELD_SCHEMA.filter((f) => f.notionKey).map((f) => [f.notionKey, f.id])
   );
+  var STATUS_VOCABULARY = Object.freeze({
+    book: Object.freeze(statusLabelsOf("book")),
+    movie: Object.freeze(statusLabelsOf("movie")),
+    music: Object.freeze(statusLabelsOf("music"))
+  });
   function notionSchemaOf(media) {
     const schema = NOTION_SCHEMAS[String(media || "").toLowerCase()];
     if (!schema) return null;
@@ -8292,8 +8921,23 @@ ${storageNotice}` : message;
     function statusTextForItem(selectedMedia, actualMedia, mode) {
       const media = MEDIA[actualMedia] || MEDIA[selectedMedia] || MEDIA.mixed;
       if (mode === "doulist") return "\u8C46\u5217";
+      const code = codeForLabel(actualMedia || selectedMedia, mode) || (MODE_ALIAS_TO_CODE[mode] || "");
+      const label = labelForCode(actualMedia || selectedMedia, code);
+      if (label) return label;
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    const MODE_ALIAS_TO_CODE = {
+      done: "collect",
+      finished: "collect",
+      marking: "do",
+      doing: "do",
+      reading: "do",
+      watching: "do",
+      listening: "do",
+      want: "wish",
+      mark: "wish",
+      toread: "wish"
+    };
     let lastListScope = null;
     function getListScopeNotice() {
       return lastListScope ? describeListScope(lastListScope) : "";
@@ -8545,34 +9189,69 @@ ${storageNotice}` : message;
         })()
       };
     }
-    function buildDiagnosticZip() {
+    function buildDiagnosticZip(options = {}) {
+      const includePersonalBodies = Boolean(options.includePersonalBodies);
+      const allRedactions = [];
+      const prepare = (html) => {
+        let text = String(html === void 0 || html === null ? "" : html);
+        if (!includePersonalBodies && looksLikePersonalBodyPage(text)) {
+          text = stripPersonalBodies(text).text;
+        }
+        const red = redactSensitive(text);
+        for (const r of red.redactions) {
+          const hit = allRedactions.find((x) => x.type === r.type);
+          if (hit) hit.count += r.count;
+          else allRedactions.push({ ...r });
+        }
+        return red.text;
+      };
       const summary = diagnosticSummary();
+      summary.privacy = buildPrivacyStamp({
+        redactions: allRedactions,
+        includePersonalBodies,
+        samples: summary.samples,
+        limits: { count: DIAGNOSTIC_SAMPLE_LIMIT, bytes: DIAGNOSTIC_SAMPLE_BYTES }
+      });
       const entries = [
         {
           name: "README.txt",
-          data: [
-            "\u8C46\u74E3\u5BFC\u51FA\u5DE5\u5177 \xB7 \u8BCA\u65AD\u5305",
-            "",
-            `\u7248\u672C\uFF1A${summary.version}`,
-            `\u751F\u6210\u65F6\u95F4\uFF1A${summary.collectedAt}`,
-            `\u5F53\u524D\u9875\u9762\uFF1A${summary.pageUrl}`,
-            `\u6D4F\u89C8\u5668\uFF1A${summary.userAgent}`,
-            "",
-            "\u8FD9\u4E2A\u5305\u662F\u7528\u6765\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u7684\uFF1A",
-            "\xB7 this-page.html     \u2014\u2014 \u4F60\u70B9\u6309\u94AE\u65F6\u6240\u5728\u9875\u9762\u7684\u539F\u59CB HTML",
-            "\xB7 samples/NN-*.html  \u2014\u2014 \u672C\u8F6E\u6293\u53D6\u5B9E\u9645\u62FF\u5230\u7684\u8C46\u74E3\u9875\u9762\uFF08\u5217\u8868\u9875 / \u8BE6\u60C5\u9875\u5404\u7559\u51E0\u4EFD\uFF09",
-            "\xB7 summary.json       \u2014\u2014 \u6837\u672C\u6E05\u5355\u4E0E\u672C\u5730\u65AD\u70B9\u5B58\u6863\u6982\u51B5",
-            "",
-            `\u672C\u8F6E\u5171\u7559\u4E86 ${summary.samples.length} \u4EFD\u9875\u9762\u6837\u672C\uFF08\u4E0A\u9650 ${DIAGNOSTIC_SAMPLE_LIMIT} \u4EFD\uFF0C\u5355\u4EFD\u4E0A\u9650 ${DIAGNOSTIC_SAMPLE_BYTES} \u5B57\u7B26\uFF0C\u8D85\u51FA\u4F1A\u622A\u65AD\u5E76\u5728 summary.json \u91CC\u6807 truncated\uFF09\u3002`,
-            "\u6837\u672C\u91CC\u542B\u4F60\u81EA\u5DF1\u7684 Cookie \u65E0\u5173\u5185\u5BB9\uFF0C\u4F46\u4F1A\u5E26\u7528\u6237\u540D\u4E0E\u6761\u76EE\u94FE\u63A5 \u2014\u2014 \u53EA\u53D1\u7ED9\u8981\u5E2E\u4F60\u6392\u9519\u7684\u4EBA\u3002"
-          ].join("\n")
+          data: buildDiagnosticDisclosure({
+            version: summary.version,
+            collectedAt: summary.collectedAt,
+            pageUrl: summary.pageUrl,
+            userAgent: summary.userAgent,
+            samples: summary.samples,
+            sampleLimit: DIAGNOSTIC_SAMPLE_LIMIT,
+            sampleByteLimit: DIAGNOSTIC_SAMPLE_BYTES,
+            includePersonalBodies
+          })
+          // 旧版把说明直接写在代码里（含"样本里含你自己的 Cookie 无关内容"这种误导性说法），
+          // 现在收敛到 src/diagnostic-privacy.mjs，让隐私口径能被单测指名验证。
+          /* eslint-disable */
+          /* legacy: [
+            '豆瓣导出工具 · 诊断包',
+            '',
+            `版本：${summary.version}`,
+            `生成时间：${summary.collectedAt}`,
+            `当前页面：${summary.pageUrl}`,
+            `浏览器：${summary.userAgent}`,
+            '',
+            '这个包是用来定位「某一列抓不到」的：',
+            '· this-page.html     —— 你点按钮时所在页面的原始 HTML',
+            '· samples/NN-*.html  —— 本轮抓取实际拿到的豆瓣页面（列表页 / 详情页各留几份）',
+            '· summary.json       —— 样本清单与本地断点存档概况',
+            '',
+            `本轮共留了 ${summary.samples.length} 份页面样本（上限 ${DIAGNOSTIC_SAMPLE_LIMIT} 份，单份上限 ${DIAGNOSTIC_SAMPLE_BYTES} 字符，超出会截断并在 summary.json 里标 truncated）。`,
+            '样本里含你自己的 Cookie 无关内容，但会带用户名与条目链接 —— 只发给要帮你排错的人。',
+          ].join('\n'),
+          */
         },
         { name: "summary.json", data: JSON.stringify(summary, null, 2) },
         {
           name: "this-page.html",
           data: (() => {
             try {
-              return String(document.documentElement?.outerHTML || "").slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+              return prepare(String(document.documentElement?.outerHTML || "")).slice(0, DIAGNOSTIC_SAMPLE_BYTES);
             } catch (_) {
               return "\uFF08\u8BFB\u4E0D\u5230\u5F53\u524D\u9875\u9762 DOM\uFF09";
             }
@@ -8581,7 +9260,7 @@ ${storageNotice}` : message;
       ];
       diagnosticSamples.forEach((x, i) => {
         const slug = String(x.url).replace(/^https?:\/\//, "").replace(/[^\w.\/-]+/g, "_").slice(-90);
-        entries.push({ name: `samples/${String(i + 1).padStart(2, "0")}-${x.kind}-${slug}.html`, data: x.html });
+        entries.push({ name: `samples/${String(i + 1).padStart(2, "0")}-${x.kind}-${slug}.html`, data: prepare(x.html) });
       });
       const seen = /* @__PURE__ */ new Set();
       const safe = entries.filter((e) => {
@@ -8626,14 +9305,46 @@ ${storageNotice}` : message;
       }
     }
     function downloadDiagnosticPackage() {
+      return new Promise((resolve) => {
+        const consent = document.createElement("label");
+        consent.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:8px 0 0 0;font-size:13px;";
+        consent.innerHTML = '<input type="checkbox" style="margin-top:3px;">';
+        const consentText = document.createElement("span");
+        consentText.textContent = "\u628A\u65E5\u8BB0 / \u5E7F\u64AD\u7684\u6B63\u6587\u539F\u6837\u653E\u8FDB\u8BCA\u65AD\u5305\uFF08\u9ED8\u8BA4\u4E0D\u653E\uFF09\u3002\u51ED\u636E\u3001\u624B\u673A\u53F7\u3001\u90AE\u7BB1\u3001\u4E2A\u4EBA\u8BC4\u5206\u4E0E\u77ED\u8BC4\u65E0\u8BBA\u52FE\u4E0D\u52FE\u90FD\u4F1A\u88AB\u8131\u654F\u3002";
+        consent.appendChild(consentText);
+        openDialog(document, {
+          title: "\u5BFC\u51FA\u8BCA\u65AD\u5305",
+          description: "\u8BCA\u65AD\u5305\u53EA\u5728\u4F60\u672C\u5730\u751F\u6210\uFF0C\u4E0D\u4F1A\u4E0A\u4F20\u3002\u91CC\u9762\u662F\u5F53\u524D\u9875\u9762\u4E0E\u672C\u8F6E\u6293\u53D6\u5230\u7684\u8C46\u74E3\u9875\u9762\u6837\u672C\uFF0C\u7528\u4E8E\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u3002",
+          contentNodes: [consent],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: "\u751F\u6210\u5E76\u4E0B\u8F7D", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              setDiagnosticNote("\u5DF2\u53D6\u6D88\uFF1A\u6CA1\u6709\u751F\u6210\u8BCA\u65AD\u5305\u3002");
+              resolve(false);
+              return;
+            }
+            resolve(deliverDiagnosticZip(consent.querySelector("input")?.checked));
+          }
+        });
+      });
+    }
+    function deliverDiagnosticZip(includePersonalBodies) {
       try {
-        const pkg = buildDiagnosticZip();
+        const pkg = buildDiagnosticZip({ includePersonalBodies });
         const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), "application/zip");
         triggerDownload(url, pkg.fileName);
-        setDiagnosticNote(`\u5DF2\u5BFC\u51FA ${pkg.fileName}\uFF08\u542B ${Math.max(0, pkg.files.length - 3)} \u4EFD\u9875\u9762\u6837\u672C\uFF09`);
+        setDiagnosticNote(
+          `\u5DF2\u5BFC\u51FA ${pkg.fileName}\uFF08\u542B ${Math.max(0, pkg.files.length - 3)} \u4EFD\u9875\u9762\u6837\u672C\uFF0C${includePersonalBodies ? "\u542B\u65E5\u8BB0/\u5E7F\u64AD\u6B63\u6587" : "\u672A\u542B\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u6B63\u6587"}\uFF09`
+        );
+        return true;
       } catch (error) {
         console.warn("[\u8C46\u74E3\u5907\u4EFD] \u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A", error);
         alert(`\u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A${error?.message || error}`);
+        return false;
       }
     }
     function cleanInfoLabel(label) {
@@ -9932,6 +10643,39 @@ ${storageNotice}` : message;
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
+      let exportItems = items;
+      const statusStamp = { fetch: null, export: null, stats: null, skipped: "" };
+      {
+        const distinct = new Set(
+          items.filter((i) => isStatusMedia(i && (i.media || i.mediaType))).map((i) => normalizeCollectionStatus(i.media || i.mediaType, i.status)).filter((n) => n.known).map((n) => `${n.media}|${n.code}`)
+        );
+        if (!auto && distinct.size > 1) {
+          const picked = await promptExportStatusFilter("\u5BFC\u51FA\uFF1A\u9009\u62E9\u8981\u4EA4\u4ED8\u7684\u6536\u85CF\u72B6\u6001", {
+            items,
+            description: "\u53EA\u5F71\u54CD\u672C\u6B21\u5BFC\u51FA\u7684\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u5220\u6539\u672C\u5730\u65AD\u70B9\u5B58\u6863\u3002"
+          });
+          if (!picked) {
+            setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u6216\u6362\u4E00\u79CD\u72B6\u6001\u91CD\u65B0\u5BFC\u51FA\u3002");
+            return;
+          }
+          if (picked.skipped) {
+            statusStamp.skipped = picked.skipped;
+          } else {
+            const result = filterItemsByCollectionStatus(items, picked.statuses);
+            exportItems = result.items;
+            statusStamp.export = picked.statuses;
+            statusStamp.stats = { kept: result.keptCount, dropped: result.droppedCount, unknown: result.unknown, byMedia: result.byMedia, applied: result.applied };
+            if (!exportItems.length) {
+              setOverlayStatus("\u6309\u6240\u9009\u6536\u85CF\u72B6\u6001\u7B5B\u5B8C\u6CA1\u6709\u6761\u76EE\u53EF\u5BFC\u51FA\uFF08\u5B58\u6863\u672A\u6539\u52A8\uFF09\u3002");
+              return;
+            }
+            if (result.unknown.length) {
+              console.log(`[\u8C46\u74E3\u5907\u4EFD] ${result.unknown.length} \u6761\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5DF2\u4FDD\u7559\uFF1A${result.unknown.map((u) => `${u.media}:${u.raw || "(\u7A7A)"}(${u.reason})`).join(", ")}`);
+            }
+            setOverlayStatus(describeStatusFilter(picked.statuses, result));
+          }
+        }
+      }
       const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
@@ -9944,7 +10688,7 @@ ${storageNotice}` : message;
       let downloads;
       try {
         downloads = createDownloads2(
-          items,
+          exportItems,
           selectedMedia,
           mode,
           selectedFields,
@@ -10260,15 +11004,69 @@ ${rows.join("\n")}`,
         });
       });
     }
+    function statusesOfAll() {
+      return { book: [...STATUS_CODES], movie: [...STATUS_CODES], music: [...STATUS_CODES] };
+    }
+    function statusesFromInclude(include) {
+      const out = {};
+      for (const media of ["book", "movie", "music"]) {
+        out[media] = statusesOf(media).filter((st) => include && include[statusTaskKey(media, st.code)]).map((st) => st.code);
+      }
+      return out;
+    }
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
         const profile = activeProfile();
         const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
-        const group = createCheckboxList(document, {
-          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude())
-        });
+        const initialKeys = scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude());
+        const initial = new Set(initialKeys);
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = subject ? `${group.label} \xB7 \u9009\u62E9\u6536\u85CF\u72B6\u6001\uFF08\u53EF\u53EA\u52FE\u4E00\u4E2A\uFF0C\u4E5F\u53EF\u4EFB\u610F\u7EC4\u5408\uFF09` : group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initial.has(key))
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:12px 0 0 0;font-size:12px;color:#666;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+        const MEDIA_CN = { book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `\xB7 ${MEDIA_CN[media]}\uFF1A${codes.map((c) => labelForCode(media, c)).join("\u3001")}` : `\xB7 ${MEDIA_CN[media]}\uFF1A\u4E0D\u6293`);
+          }
+          lines.push(`\xB7 \u65E5\u8BB0\uFF1A${include.notes ? "\u6293" : "\u4E0D\u6293"} / \u5E7F\u64AD\uFF1A${include.broadcasts ? "\u6293" : "\u4E0D\u6293"}`);
+          summary.textContent = `\u672C\u6B21\u5C06\u6293\u53D6\uFF1A
+${lines.join("\n")}`;
+          return { statuses, include };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        renderSummary();
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
         const enrichChecked = !profile || profile.enrich !== false;
@@ -10280,10 +11078,20 @@ ${rows.join("\n")}`,
         note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
         note.textContent = `\u5C06\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6 ${people} \u7684\u516C\u5F00\u8D44\u6599\uFF0C\u5168\u90E8\u5728\u4F60\u672C\u5730\u6D4F\u89C8\u5668\u5185\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002${scoped ? `
 \uFF08\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${scoped.size} \u4E2A\u7C7B\u522B\uFF0C\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF09` : ""}`;
+        const contentNodes = [note];
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(summary, enrich);
         openDialog(document, {
           title: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD\uFF1A\u9009\u62E9\u8303\u56F4",
-          description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u7C7B\u522B\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
-          contentNodes: [note, group.container, enrich],
+          description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u5185\u5BB9\u4E0E\u8C46\u74E3\u6536\u85CF\u72B6\u6001\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
+          contentNodes,
+          // §一-4：一个都没勾就不许开始 —— 空选择不是"抓全部"的暗号，
+          // 悄悄抓全量会让用户以为备份做完了，实际多花了半小时请求。
+          validate: () => {
+            const { include } = readSelection();
+            const any = Object.values(include).some(Boolean);
+            return any ? "" : "\u8BF7\u81F3\u5C11\u52FE\u9009\u4E00\u9879\u5185\u5BB9\u6216\u6536\u85CF\u72B6\u6001\u518D\u5F00\u59CB\u5907\u4EFD\uFF1A\u5168\u90FD\u6CA1\u52FE\u7684\u8BDD\u6CA1\u6709\u4EFB\u4F55\u4E1C\u897F\u53EF\u6293\u3002";
+          },
           actions: [
             { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
             { value: "ok", label: "\u5F00\u59CB\u5907\u4EFD", kind: "primary" }
@@ -10294,9 +11102,10 @@ ${rows.join("\n")}`,
               resolve(null);
               return;
             }
-            const picked = new Set(group.selectedValues());
+            const { statuses, include } = renderSummary();
             resolve({
-              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              include,
+              statuses,
               enrichDetails: Boolean(enrich.querySelector("input")?.checked)
             });
           }
@@ -10320,7 +11129,32 @@ ${rows.join("\n")}`,
         return { items: items2, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
       const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      const empty = classifyEmptySubjectList(doc);
+      return {
+        items,
+        status: empty.confirmedEmpty ? PARSE_STATUS.EMPTY : PARSE_STATUS.STRUCTURE_MISMATCH,
+        reason: empty.confirmedEmpty ? "" : empty.reason,
+        emptyConfirmed: empty.confirmedEmpty
+      };
+    }
+    function classifyEmptySubjectList(doc) {
+      const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
+      try {
+        const container = LIST_CONTAINER_SELECTORS.some((sel) => {
+          try {
+            return Boolean(doc.querySelector(sel));
+          } catch (_) {
+            return false;
+          }
+        });
+        const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
+        const notice = EMPTY_NOTICE.test(text);
+        if (container || notice) return { confirmedEmpty: true, reason: "" };
+        return { confirmedEmpty: false, reason: "\u9875\u9762\u91CC\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u5217\u8868\u5BB9\u5668\uFF0C\u4E5F\u6CA1\u6709\u300C\u8FD8\u6CA1\u6709\u6807\u8BB0\u300D\u4E4B\u7C7B\u7684\u7A7A\u63D0\u793A\uFF1A\u7ED3\u6784\u53EF\u80FD\u5DF2\u6539\u7248" };
+      } catch (error) {
+        return { confirmedEmpty: false, reason: `\u7A7A\u5217\u8868\u5224\u5B9A\u5931\u8D25\uFF1A${String(error?.message || error)}` };
+      }
     }
     function readStartFromUrl(url) {
       try {
@@ -10460,15 +11294,15 @@ ${rows.join("\n")}`,
         }
       }
       const autoPlan = profileAutoPlan();
-      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : autoPlan ? {
-        include: Object.fromEntries(
+      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false } : autoPlan ? (() => {
+        const include = Object.fromEntries(
           tasks.map((t) => [
             t.key,
             autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false
           ])
-        ),
-        enrichDetails: autoPlan.enrich !== false
-      } : await promptBackupScope(people);
+        );
+        return { include, statuses: statusesFromInclude(include), enrichDetails: autoPlan.enrich !== false };
+      })() : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
         return;
@@ -10547,6 +11381,13 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             abortAll = "\u9047\u5230\u767B\u5F55/\u5B89\u5168\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4EFB\u52A1";
             break;
           }
+          if (parsed.status === PARSE_STATUS.STRUCTURE_MISMATCH && !parsed.items.length) {
+            task.error = parsed.reason || "\u9875\u9762\u7ED3\u6784\u65E0\u6CD5\u8BC6\u522B";
+            recordBackupPage(task, { url, items: [], error: task.error });
+            settleBackupTask(task);
+            break;
+          }
+          if (!parsed.items.length && parsed.emptyConfirmed) task.emptyConfirmed = true;
           const merged = mergeItemsIntoState(state, parsed.items);
           recordBackupPage(task, {
             url,
@@ -10615,6 +11456,86 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       const media = resolveItemMediaType(item);
       return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
     }
+    function promptExportStatusFilter(title, options = {}) {
+      const items = options.items || [];
+      const medias = STATUS_MEDIA.filter((media) => items.some((item) => (item && (item.media || item.mediaType)) === media));
+      return new Promise((resolve) => {
+        if (!medias.length) {
+          setOverlayStatus("\u672C\u6B21\u6761\u76EE\u91CC\u6CA1\u6709\u4E66\u5F71\u97F3\u8BB0\u5F55\uFF0C\u6536\u85CF\u72B6\u6001\u7B5B\u9009\u8DF3\u8FC7\uFF08\u65E5\u8BB0/\u5E7F\u64AD\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002");
+          resolve({ statuses: {}, stats: null, skipped: "no-status-media" });
+          return;
+        }
+        const distribution = describeStatusDistribution(items);
+        const groups = [];
+        for (const media of medias) {
+          const options2 = statusesOf(media).map((st) => {
+            const count = (distribution.distribution[media] || {})[st.code] || 0;
+            const unknown = (distribution.distribution[media] || {})["(\u65E0\u6CD5\u8BC6\u522B)"] || 0;
+            return { key: st.code, label: `${st.label}\uFF08${count} \u6761\uFF09`, required: false, count };
+          });
+          const list = createCheckboxList(document, { options: options2, checked: options2.map((o) => o.key) });
+          list.container.setAttribute("data-dbx-export-media", media);
+          const head = document.createElement("div");
+          head.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          head.textContent = `${{ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" }[media]} \xB7 \u8981\u5BFC\u51FA\u54EA\u4E9B\u6536\u85CF\u72B6\u6001\uFF1F`;
+          groups.push({ media, list, head });
+        }
+        const unknownCount = distribution.unknown.length;
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;line-height:1.6;white-space:pre-line;";
+        note.textContent = `\u4ECE\u5DF2\u6709\u5B58\u6863\u91CC\u6311\u9009\u672C\u6B21\u8981\u4EA4\u4ED8\u7684\u6761\u76EE\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u5220\u6539\u672C\u5730\u5B58\u6863\u3002${unknownCount ? `
+\u6CE8\u610F\uFF1A\u6709 ${unknownCount} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5B83\u4EEC\u4F1A\u88AB**\u4FDD\u7559**\u5E76\u5199\u8FDB\u5BFC\u51FA\u8BF4\u660E\uFF08\u811A\u672C\u4E0D\u731C\u72B6\u6001\uFF0C\u4E5F\u4E0D\u9759\u9ED8\u4E22\u6570\u636E\uFF09\u3002` : ""}`;
+        const readSelection = () => {
+          const statuses = {};
+          for (const group of groups) statuses[group.media] = group.list.selectedValues();
+          return statuses;
+        };
+        openDialog(document, {
+          title,
+          description: options.description || "",
+          contentNodes: [note, ...groups.flatMap((g) => [g.head, g.list.container])],
+          validate: () => {
+            const statuses = readSelection();
+            const empty = Object.entries(statuses).filter(([, codes]) => !codes || !codes.length).map(([media]) => media);
+            if (!empty.length) return "";
+            const cn = { book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" };
+            return `${empty.map((m) => cn[m]).join(" / ")}\u4E00\u4E2A\u72B6\u6001\u90FD\u6CA1\u52FE\u3002\u8981\u4E48\u52FE\u81F3\u5C11\u4E00\u4E2A\uFF0C\u8981\u4E48\u628A\u8BE5\u7C7B\u4ECE\u672C\u6B21\u4EA4\u4ED8\u91CC\u6574\u7C7B\u53D6\u6D88\uFF08\u6539\u56DE\u4E0A\u4E00\u6B65\u7684\u7C7B\u522B\u52FE\u9009\uFF09\u3002`;
+          },
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: options.okLabel || "\u6309\u6240\u9009\u72B6\u6001\u5BFC\u51FA", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            resolve({ statuses: readSelection(), skipped: "" });
+          }
+        });
+      });
+    }
+    function applyStatusFilterToGroups(grouped, statuses) {
+      const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
+      const out = /* @__PURE__ */ new Map();
+      for (const [group, list] of grouped) {
+        const result = filterItemsByCollectionStatus(list, statuses || {});
+        out.set(group, result.items);
+        stats.kept += result.keptCount;
+        stats.dropped += result.droppedCount;
+        stats.applied = stats.applied || result.applied;
+        for (const u of result.unknown) if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) stats.unknown.push(u);
+        for (const [media, bucket] of Object.entries(result.byMedia)) {
+          const target = stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+          target.total += bucket.total;
+          target.kept += bucket.kept;
+          target.dropped += bucket.dropped;
+          for (const [slot, n] of Object.entries(bucket.byStatus)) target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
+        }
+      }
+      return { grouped: out, stats };
+    }
     const BACKUP_DIR_NAMES = {
       book: "books",
       movie: "movies",
@@ -10659,7 +11580,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         const baseName = `douban-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`;
         const entries = [];
         const taken = /* @__PURE__ */ new Set();
-        const grouped = /* @__PURE__ */ new Map();
+        let grouped = /* @__PURE__ */ new Map();
         for (const item of items) {
           const group = backupGroupOf(item) || "misc";
           if (!grouped.has(group)) grouped.set(group, []);
@@ -10670,6 +11591,32 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           const { items: deduped, report } = dedupeItems(list);
           grouped.set(group, deduped);
           dedupeReports[group] = report;
+        }
+        const fetchStatuses = state.backup && state.backup.scope && state.backup.scope.statuses || null;
+        let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
+        if (!auto) {
+          const picked = await promptExportStatusFilter("\u5BFC\u51FA\u5907\u4EFD\uFF1A\u9009\u62E9\u8981\u4EA4\u4ED8\u7684\u6536\u85CF\u72B6\u6001", {
+            items: [...grouped.values()].flat(),
+            description: "\u53EA\u5F71\u54CD\u8FD9\u4E00\u6B21\u4EA4\u4ED8\u7684\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u65AD\u70B9\u5B58\u6863\u3002"
+          });
+          if (!picked) {
+            setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u6216\u6362\u4E00\u79CD\u72B6\u6001\u91CD\u65B0\u5BFC\u51FA\u3002");
+            return;
+          }
+          if (picked.skipped) {
+            statusFilter.skipped = picked.skipped;
+          } else {
+            const filtered = applyStatusFilterToGroups(grouped, picked.statuses);
+            grouped = filtered.grouped;
+            statusFilter.export = picked.statuses;
+            statusFilter.stats = filtered.stats;
+            if (filtered.stats.unknown.length) {
+              warnings.push(`${filtered.stats.unknown.length} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5DF2\u4FDD\u7559\u5E76\u5199\u8FDB\u6E05\u5355 statusFilter.unknown\uFF08\u811A\u672C\u4E0D\u731C\u72B6\u6001\u3001\u4E0D\u9759\u9ED8\u5220\uFF09`);
+            }
+            if (!filtered.stats.kept) {
+              warnings.push("\u6309\u6240\u9009\u6536\u85CF\u72B6\u6001\u7B5B\u5B8C\u6CA1\u6709\u5269\u4F59\u6761\u76EE\uFF1A\u8BF7\u786E\u8BA4\u52FE\u7684\u72B6\u6001\u4E0E\u5B58\u6863\u91CC\u7684\u5B9E\u9645\u72B6\u6001\u5206\u5E03");
+            }
+          }
         }
         const dedupeCombined = {
           mergedCount: 0,
@@ -10748,6 +11695,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         }
         const manifest = buildBackupManifest({
           profile: profileStamp(),
+          statusFilter,
           tasks,
           items,
           version: SCRIPT_VERSION,

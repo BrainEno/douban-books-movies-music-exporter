@@ -28,6 +28,7 @@ const BUNDLE = path.join(ROOT, 'script.js');
 const REQUIRED_IMPORTS = {
   'src/userscript-entry.js': [
     'note-parser',
+    'collection-status',
     'export-builder',
     'export-pure',
     'state',
@@ -47,7 +48,9 @@ const REQUIRED_IMPORTS = {
     'fetch-status',
     'dedupe',
     'notion-builder',
+    'diagnostic-privacy',
   ],
+  'src/backup-plan.mjs': ['collection-status'],
   'src/export-builder.mjs': [
     'xlsx-builder',
     'docx-builder',
@@ -79,6 +82,8 @@ const BUNDLE_SYMBOLS = {
   'broadcast-parser': 'parseBroadcastItems',
   'broadcast-flow': 'mergeBroadcastPage',
   'backup-plan': 'stabilizeManifestFiles',
+  'collection-status': 'resolveStatusSelection',
+  'diagnostic-privacy': 'buildDiagnosticDisclosure',
   'export-profile': 'resolveRunPlan',
   'profile-ui': 'createProfileUi',
   'build-guard': null, // 只在构建期使用，**不该**进产物

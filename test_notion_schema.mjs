@@ -247,6 +247,23 @@ await test('E.2 状态词严格分媒体，不共用（想读/想看/想听 各�
   assert.equal([...movie].filter((s) => music.has(s)).length, 0);
 });
 
+await test('E.2b 三档状态齐全：意向 / 进行中 / 完成（第 10 轮 §一-7）', () => {
+  assert.deepEqual(STATUS_VOCABULARY.book, ['想读', '在读', '读过']);
+  assert.deepEqual(STATUS_VOCABULARY.movie, ['想看', '在看', '看过']);
+  assert.deepEqual(STATUS_VOCABULARY.music, ['想听', '在听', '听过']);
+  // 每个媒体的视图里必须既有"想X"也有"在X"，否则中间档在 Notion 里无处可看
+  for (const [media, want, doing] of [
+    ['book', '想读', '在读'],
+    ['movie', '想看', '在看'],
+    ['music', '想听', '在听'],
+  ]) {
+    const names = notionSchemaOf(media).views.map((v) => v.name);
+    assert.ok(names.includes(want) && names.includes(doing), `${media} 视图缺状态入口：${names.join(',')}`);
+    const view = notionSchemaOf(media).views.find((v) => v.name === doing);
+    assert.deepEqual(view.filter, { field: 'status', equals: doing }, JSON.stringify(view));
+  }
+});
+
 await test('E.3 每库声明唯一键，且该键在排错视图里可见（可审计）', () => {
   for (const media of MEDIAS) {
     const schema = notionSchemaOf(media);

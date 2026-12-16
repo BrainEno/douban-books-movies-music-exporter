@@ -97,7 +97,26 @@ import {
   backupEntriesFromDownloads,
   backupTaskDefinitions,
   defaultBackupInclude,
+  backupIncludeFromStatuses,
+  backupTasksByMedia,
 } from './backup-plan.mjs';
+// 第 10 轮 §一-7：收藏状态的三档模型（内部枚举 ↔ 中文标签 ↔ 豆瓣路径）只有一个来源，
+// UI、抓取、导出筛选、去重报告都从这里取值，避免"在读"在三处写成三种词。
+import {
+  STATUS_CODES,
+  isStatusMedia,
+  statusesOf,
+  labelForCode,
+  codeForLabel,
+  normalizeCollectionStatus,
+  resolveStatusSelection,
+  itemMatchesStatusSelection,
+  describeStatusDistribution,
+  filterItemsByCollectionStatus,
+  describeStatusFilter,
+  statusTaskKey,
+  STATUS_MEDIA,
+} from './collection-status.mjs';
 import { createZip, utf8Bytes } from './zip-builder.mjs';
 // 第 7 轮：导出方案（Profile）。纯逻辑与界面各自成模块，装配层只做接线——
 // 这样"方案存了什么、怎么落到这一次导出"能被单元测试独立守住，而不是只能靠端到端。
@@ -122,6 +141,13 @@ import {
   isDetailEnrichable,
 } from './fetch-status.mjs';
 import { dedupeItems, renderDedupeReport } from './dedupe.mjs';
+import {
+  redactSensitive,
+  stripPersonalBodies,
+  looksLikePersonalBodyPage,
+  buildDiagnosticDisclosure,
+  buildPrivacyStamp,
+} from './diagnostic-privacy.mjs';
 import { buildNotionBundle, assertNotionBundleIntegrity } from './notion-builder.mjs';
 
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
@@ -170,6 +196,7 @@ import {
 import {
   pickListScope,
   describeListScope,
+  LIST_CONTAINER_SELECTORS,
 } from './list-scope.mjs';
 
 // 阶段 3+5：详情页补抓不再是"一条一条干等"，交给调度器（并发 + 限速闸门 + 取消 + 熔断）
@@ -1251,8 +1278,26 @@ import {
     function statusTextForItem(selectedMedia, actualMedia, mode) {
       const media = MEDIA[actualMedia] || MEDIA[selectedMedia] || MEDIA.mixed;
       if (mode === "doulist") return "\u8C46\u5217";
+      // 第 10 轮 §一：以前 mode!=="collect" 一律写"想 X"，于是 /do 页（在读·在看·在听）
+      // 抓回来的条目状态是错的。现在按状态码查模型，查不到才退回媒体默认词。
+      const code = codeForLabel(actualMedia || selectedMedia, mode) || (MODE_ALIAS_TO_CODE[mode] || "");
+      const label = labelForCode(actualMedia || selectedMedia, code);
+      if (label) return label;
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    // 历史 mode 写法（done/finished/reading/watching/list…）→ 状态码
+    const MODE_ALIAS_TO_CODE = {
+      done: "collect",
+      finished: "collect",
+      marking: "do",
+      doing: "do",
+      reading: "do",
+      watching: "do",
+      listening: "do",
+      want: "wish",
+      mark: "wish",
+      toread: "wish",
+    };
     // 最近一次扫描的容器限定结果，供状态栏/日志如实报告"忽略了列表外 N 个链接"
     let lastListScope = null;
     function getListScopeNotice() {
@@ -1529,12 +1574,48 @@ import {
         })(),
       };
     }
-    function buildDiagnosticZip() {
+    function buildDiagnosticZip(options = {}) {
+      const includePersonalBodies = Boolean(options.includePersonalBodies);
+      const allRedactions = [];
+      // 每一段要进包的 HTML 都必须先过隐私层：凭据/手机号/邮箱/个人评分恒定脱敏，
+      // 日记与广播正文默认移除（§三-4「未经同意不得包含日记正文」）。
+      const prepare = (html) => {
+        let text = String(html === undefined || html === null ? '' : html);
+        if (!includePersonalBodies && looksLikePersonalBodyPage(text)) {
+          text = stripPersonalBodies(text).text;
+        }
+        const red = redactSensitive(text);
+        for (const r of red.redactions) {
+          const hit = allRedactions.find((x) => x.type === r.type);
+          if (hit) hit.count += r.count;
+          else allRedactions.push({ ...r });
+        }
+        return red.text;
+      };
       const summary = diagnosticSummary();
+      summary.privacy = buildPrivacyStamp({
+        redactions: allRedactions,
+        includePersonalBodies,
+        samples: summary.samples,
+        limits: { count: DIAGNOSTIC_SAMPLE_LIMIT, bytes: DIAGNOSTIC_SAMPLE_BYTES },
+      });
       const entries = [
         {
           name: 'README.txt',
-          data: [
+          data: buildDiagnosticDisclosure({
+            version: summary.version,
+            collectedAt: summary.collectedAt,
+            pageUrl: summary.pageUrl,
+            userAgent: summary.userAgent,
+            samples: summary.samples,
+            sampleLimit: DIAGNOSTIC_SAMPLE_LIMIT,
+            sampleByteLimit: DIAGNOSTIC_SAMPLE_BYTES,
+            includePersonalBodies,
+          }),
+          // 旧版把说明直接写在代码里（含"样本里含你自己的 Cookie 无关内容"这种误导性说法），
+          // 现在收敛到 src/diagnostic-privacy.mjs，让隐私口径能被单测指名验证。
+          /* eslint-disable */
+          /* legacy: [
             '豆瓣导出工具 · 诊断包',
             '',
             `版本：${summary.version}`,
@@ -1550,13 +1631,14 @@ import {
             `本轮共留了 ${summary.samples.length} 份页面样本（上限 ${DIAGNOSTIC_SAMPLE_LIMIT} 份，单份上限 ${DIAGNOSTIC_SAMPLE_BYTES} 字符，超出会截断并在 summary.json 里标 truncated）。`,
             '样本里含你自己的 Cookie 无关内容，但会带用户名与条目链接 —— 只发给要帮你排错的人。',
           ].join('\n'),
+          */
         },
         { name: 'summary.json', data: JSON.stringify(summary, null, 2) },
         {
           name: 'this-page.html',
           data: (() => {
             try {
-              return String(document.documentElement?.outerHTML || '').slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+              return prepare(String(document.documentElement?.outerHTML || '')).slice(0, DIAGNOSTIC_SAMPLE_BYTES);
             } catch (_) {
               return '（读不到当前页面 DOM）';
             }
@@ -1565,7 +1647,7 @@ import {
       ];
       diagnosticSamples.forEach((x, i) => {
         const slug = String(x.url).replace(/^https?:\/\//, '').replace(/[^\w.\/-]+/g, '_').slice(-90);
-        entries.push({ name: `samples/${String(i + 1).padStart(2, '0')}-${x.kind}-${slug}.html`, data: x.html });
+        entries.push({ name: `samples/${String(i + 1).padStart(2, '0')}-${x.kind}-${slug}.html`, data: prepare(x.html) });
       });
       const seen = new Set();
       const safe = entries.filter((e) => {
@@ -1611,17 +1693,52 @@ import {
         // 反馈失败不影响下载本身
       }
     }
+    // 诊断包由用户当场点按钮触发（这条已经满足"不得自动上传/自动生成"），
+    // 但"日记正文要不要放进去"必须当场问一句：默认不含，勾选才含（§三-4）。
     function downloadDiagnosticPackage() {
+      return new Promise((resolve) => {
+        const consent = document.createElement("label");
+        consent.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:8px 0 0 0;font-size:13px;";
+        consent.innerHTML = '<input type="checkbox" style="margin-top:3px;">';
+        const consentText = document.createElement("span");
+        consentText.textContent = "把日记 / 广播的正文原样放进诊断包（默认不放）。凭据、手机号、邮箱、个人评分与短评无论勾不勾都会被脱敏。";
+        consent.appendChild(consentText);
+        openDialog(document, {
+          title: "导出诊断包",
+          description: "诊断包只在你本地生成，不会上传。里面是当前页面与本轮抓取到的豆瓣页面样本，用于定位「某一列抓不到」。",
+          contentNodes: [consent],
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: "生成并下载", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              setDiagnosticNote("已取消：没有生成诊断包。");
+              resolve(false);
+              return;
+            }
+            resolve(deliverDiagnosticZip(consent.querySelector("input")?.checked));
+          },
+        });
+      });
+    }
+
+    function deliverDiagnosticZip(includePersonalBodies) {
       try {
-        const pkg = buildDiagnosticZip();
+        const pkg = buildDiagnosticZip({ includePersonalBodies });
         const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), 'application/zip');
         triggerDownload(url, pkg.fileName);
         // 反馈写在诊断入口那一行，**不要覆盖状态区**：那里正显示着"导出完成 / 抓了多少条"，
         // 用户点诊断包往往就在导出完之后，把结论冲掉等于毁掉刚拿到的信息。
-        setDiagnosticNote(`已导出 ${pkg.fileName}（含 ${Math.max(0, pkg.files.length - 3)} 份页面样本）`);
+        setDiagnosticNote(
+          `已导出 ${pkg.fileName}（含 ${Math.max(0, pkg.files.length - 3)} 份页面样本，${includePersonalBodies ? "含日记/广播正文" : "未含日记与广播正文"}）`
+        );
+        return true;
       } catch (error) {
         console.warn('[豆瓣备份] 诊断包导出失败：', error);
         alert(`诊断包导出失败：${error?.message || error}`);
+        return false;
       }
     }
 
@@ -3091,6 +3208,47 @@ import {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
+      // §一-6 导出阶段的收藏状态筛选。只在"这份存档里确实存在两种以上状态"时才问：
+      // 单类别导出通常整个存档就是同一个状态，多问一句纯属消耗用户点击。
+      let exportItems = items;
+      const statusStamp = { fetch: null, export: null, stats: null, skipped: "" };
+      {
+        // 判据是"这份存档里有**两种以上可识别的**收藏状态"。豆列条目挂的「豆列」、
+        // 列表页没标状态的空值都不算——否则一个本来就只有一种状态的导出会被多问一句。
+        const distinct = new Set(
+          items
+            .filter((i) => isStatusMedia(i && (i.media || i.mediaType)))
+            .map((i) => normalizeCollectionStatus(i.media || i.mediaType, i.status))
+            .filter((n) => n.known)
+            .map((n) => `${n.media}|${n.code}`)
+        );
+        if (!auto && distinct.size > 1) {
+          const picked = await promptExportStatusFilter("导出：选择要交付的收藏状态", {
+            items,
+            description: "只影响本次导出的文件，不会重新抓取，也不会删改本地断点存档。",
+          });
+          if (!picked) {
+            setOverlayStatus("已取消导出。存档保持不变，下次可继续或换一种状态重新导出。");
+            return;
+          }
+          if (picked.skipped) {
+            statusStamp.skipped = picked.skipped;
+          } else {
+            const result = filterItemsByCollectionStatus(items, picked.statuses);
+            exportItems = result.items;
+            statusStamp.export = picked.statuses;
+            statusStamp.stats = { kept: result.keptCount, dropped: result.droppedCount, unknown: result.unknown, byMedia: result.byMedia, applied: result.applied };
+            if (!exportItems.length) {
+              setOverlayStatus("按所选收藏状态筛完没有条目可导出（存档未改动）。");
+              return;
+            }
+            if (result.unknown.length) {
+              console.log(`[豆瓣备份] ${result.unknown.length} 条收藏状态无法识别，已保留：${result.unknown.map((u) => `${u.media}:${u.raw || "(空)"}(${u.reason})`).join(", ")}`);
+            }
+            setOverlayStatus(describeStatusFilter(picked.statuses, result));
+          }
+        }
+      }
       const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
@@ -3104,7 +3262,7 @@ import {
       let downloads;
       try {
         downloads = createDownloads(
-          items,
+          exportItems,
           selectedMedia,
           mode,
           selectedFields,
@@ -3482,6 +3640,20 @@ import {
         });
       });
     }
+    /** 三档全选的状态表（重打包时按存档里已有的东西原样交付，不额外缩小范围） */
+    function statusesOfAll() {
+      return { book: [...STATUS_CODES], movie: [...STATUS_CODES], music: [...STATUS_CODES] };
+    }
+    /** 任务勾选表 → 状态选择：让"方案/续跑/重打包"三条路径都拿得到同一份口径 */
+    function statusesFromInclude(include) {
+      const out = {};
+      for (const media of ["book", "movie", "music"]) {
+        out[media] = statusesOf(media)
+          .filter((st) => include && include[statusTaskKey(media, st.code)])
+          .map((st) => st.code);
+      }
+      return out;
+    }
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
@@ -3489,10 +3661,58 @@ import {
         // 但对话框照旧出现——用户当场想改就能改，改动不回写方案。
         const profile = activeProfile();
         const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
-        const group = createCheckboxList(document, {
-          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude()),
-        });
+        const initialKeys = scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude());
+        const initial = new Set(initialKeys);
+        // §一-1/§一-3：收藏状态按媒体分组呈现，每组给出自己的三档（书籍 想读/在读/读过、
+        // 电影 想看/在看/看过、音乐 想听/在听/听过），组内自带 全选/全不选/反选。
+        // 键仍然是任务键（book-do 等），所以 include 的形状与老存档、方案 scope 完全兼容。
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = subject
+            ? `${group.label} · 选择收藏状态（可只勾一个，也可任意组合）`
+            : group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initial.has(key)),
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:12px 0 0 0;font-size:12px;color:#666;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+        const MEDIA_CN = { book: "书籍", movie: "电影", music: "音乐" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `· ${MEDIA_CN[media]}：${codes.map((c) => labelForCode(media, c)).join("、")}` : `· ${MEDIA_CN[media]}：不抓`);
+          }
+          lines.push(`· 日记：${include.notes ? "抓" : "不抓"} / 广播：${include.broadcasts ? "抓" : "不抓"}`);
+          summary.textContent = `本次将抓取：\n${lines.join("\n")}`;
+          return { statuses, include };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        renderSummary();
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
         const enrichChecked = !profile || profile.enrich !== false;
@@ -3505,10 +3725,20 @@ import {
         note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。${
           scoped ? `\n\uff08\u5df2\u6309\u65b9\u6848\u300c${profile.name}\u300d\u9884\u7f6e ${scoped.size} \u4e2a\u7c7b\u522b\uff0c\u6539\u52a8\u53ea\u5f71\u54cd\u672c\u6b21\uff09` : ''
         }`;
+        const contentNodes = [note];
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(summary, enrich);
         openDialog(document, {
           title: "一键全量备份：选择范围",
-          description: "勾选要备份的类别。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
-          contentNodes: [note, group.container, enrich],
+          description: "勾选要备份的内容与豆瓣收藏状态。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
+          contentNodes,
+          // §一-4：一个都没勾就不许开始 —— 空选择不是"抓全部"的暗号，
+          // 悄悄抓全量会让用户以为备份做完了，实际多花了半小时请求。
+          validate: () => {
+            const { include } = readSelection();
+            const any = Object.values(include).some(Boolean);
+            return any ? "" : "请至少勾选一项内容或收藏状态再开始备份：全都没勾的话没有任何东西可抓。";
+          },
           actions: [
             { value: "cancel", label: "取消", kind: "secondary" },
             { value: "ok", label: "开始备份", kind: "primary" },
@@ -3519,9 +3749,10 @@ import {
               resolve(null);
               return;
             }
-            const picked = new Set(group.selectedValues());
+            const { statuses, include } = renderSummary();
             resolve({
-              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              include,
+              statuses,
               enrichDetails: Boolean(enrich.querySelector("input")?.checked),
             });
           },
@@ -3546,7 +3777,37 @@ import {
         return { items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
       const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      // 零条目有两种完全不同的原因（§一-5 要求"某档没数据"不能和"抓坏了"混成一个状态）：
+      //   A. 页面结构正常，用户这一档确实没东西 —— 例如从来不标「在听」的人；
+      //   B. 豆瓣改版 / 容器认不出来 —— 必须报结构问题，不能假装"你就是没数据"。
+      const empty = classifyEmptySubjectList(doc);
+      return {
+        items,
+        status: empty.confirmedEmpty ? PARSE_STATUS.EMPTY : PARSE_STATUS.STRUCTURE_MISMATCH,
+        reason: empty.confirmedEmpty ? "" : empty.reason,
+        emptyConfirmed: empty.confirmedEmpty,
+      };
+    }
+    /** 判定"这一页是真空列表"还是"结构不认识了" */
+    function classifyEmptySubjectList(doc) {
+      const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
+      try {
+        const container = LIST_CONTAINER_SELECTORS.some((sel) => {
+          try {
+            return Boolean(doc.querySelector(sel));
+          } catch (_) {
+            return false;
+          }
+        });
+        const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
+        const notice = EMPTY_NOTICE.test(text);
+        // 连条目链接都没有 + 一句空提示都没有 = 大概率不是"没数据"
+        if (container || notice) return { confirmedEmpty: true, reason: "" };
+        return { confirmedEmpty: false, reason: "页面里没有可识别的列表容器，也没有「还没有标记」之类的空提示：结构可能已改版" };
+      } catch (error) {
+        return { confirmedEmpty: false, reason: `空列表判定失败：${String(error?.message || error)}` };
+      }
     }
     function readStartFromUrl(url) {
       try {
@@ -3693,17 +3954,17 @@ import {
       // 存好方案，之后每次一键备份只有点一下、等一个 zip。
       const autoPlan = profileAutoPlan();
       const scope = repackOnly
-        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false }
+        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false }
         : autoPlan
-        ? {
-            include: Object.fromEntries(
+        ? (() => {
+            const include = Object.fromEntries(
               tasks.map((t) => [
                 t.key,
                 autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false,
               ]),
-            ),
-            enrichDetails: autoPlan.enrich !== false,
-          }
+            );
+            return { include, statuses: statusesFromInclude(include), enrichDetails: autoPlan.enrich !== false };
+          })()
         : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("已取消。既有存档保持不变，下次仍可继续。");
@@ -3785,6 +4046,14 @@ import {
             abortAll = "遇到登录/安全验证，已停止后续任务";
             break;
           }
+          if (parsed.status === PARSE_STATUS.STRUCTURE_MISMATCH && !parsed.items.length) {
+            // 认不出结构：这一档判 failed 并写清原因，绝不让用户以为"我就是没标这些东西"
+            task.error = parsed.reason || "页面结构无法识别";
+            recordBackupPage(task, { url, items: [], error: task.error });
+            settleBackupTask(task);
+            break;
+          }
+          if (!parsed.items.length && parsed.emptyConfirmed) task.emptyConfirmed = true;
           // mergeItemsIntoState 内部已做 withMediaTypeAliases + 去重键（itemStateKey），
           // 这里再 map 一次等于把同一件事做两遍；replaced 也算重复，不能算新增。
           const merged = mergeItemsIntoState(state, parsed.items);
@@ -3865,6 +4134,97 @@ import {
       const media = resolveItemMediaType(item);
       return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
     }
+    // ---------- 导出阶段的收藏状态筛选（第 10 轮 §一-6） ----------
+    // 与抓取阶段的筛选是两件不同的事：抓取决定"发不发那个状态的请求"，
+    // 这里决定"已经躺在存档里的东西这次要交多少"。用户已经全量抓完，
+    // 只想再导一份"想读+读过"，不该为此重跑一小时请求。
+    // 红线：只产出**新数组**，state.items 一个字节都不改（存档是续抓的依据）。
+    function promptExportStatusFilter(title, options = {}) {
+      const items = options.items || [];
+      const medias = STATUS_MEDIA.filter((media) => items.some((item) => (item && (item.media || item.mediaType)) === media));
+      return new Promise((resolve) => {
+        if (!medias.length) {
+          // 本次数据里没有书影音条目（只有日记/广播）：状态筛选无从谈起，
+          // 明确告知而不是弹一个空对话框让用户对着三行假选项发呆
+          setOverlayStatus("本次条目里没有书影音记录，收藏状态筛选跳过（日记/广播不受影响）。");
+          resolve({ statuses: {}, stats: null, skipped: "no-status-media" });
+          return;
+        }
+        const distribution = describeStatusDistribution(items);
+        const groups = [];
+        for (const media of medias) {
+          const options2 = statusesOf(media).map((st) => {
+            const count = (distribution.distribution[media] || {})[st.code] || 0;
+            const unknown = (distribution.distribution[media] || {})["(无法识别)"] || 0;
+            return { key: st.code, label: `${st.label}（${count} 条）`, required: false, count };
+          });
+          const list = createCheckboxList(document, { options: options2, checked: options2.map((o) => o.key) });
+          list.container.setAttribute("data-dbx-export-media", media);
+          const head = document.createElement("div");
+          head.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          head.textContent = `${({ book: "书籍", movie: "电影", music: "音乐" })[media]} · 要导出哪些收藏状态？`;
+          groups.push({ media, list, head });
+        }
+        const unknownCount = distribution.unknown.length;
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;line-height:1.6;white-space:pre-line;";
+        note.textContent = `从已有存档里挑选本次要交付的条目，不会重新抓取，也不会删改本地存档。${
+          unknownCount ? `\n注意：有 ${unknownCount} 条的收藏状态无法识别，它们会被**保留**并写进导出说明（脚本不猜状态，也不静默丢数据）。` : ""
+        }`;
+        const readSelection = () => {
+          const statuses = {};
+          for (const group of groups) statuses[group.media] = group.list.selectedValues();
+          return statuses;
+        };
+        openDialog(document, {
+          title,
+          description: options.description || "",
+          contentNodes: [note, ...groups.flatMap((g) => [g.head, g.list.container])],
+          validate: () => {
+            const statuses = readSelection();
+            const empty = Object.entries(statuses).filter(([, codes]) => !codes || !codes.length).map(([media]) => media);
+            if (!empty.length) return "";
+            const cn = { book: "书籍", movie: "电影", music: "音乐" };
+            return `${empty.map((m) => cn[m]).join(" / ")}一个状态都没勾。要么勾至少一个，要么把该类从本次交付里整类取消（改回上一步的类别勾选）。`;
+          },
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: options.okLabel || "按所选状态导出", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            resolve({ statuses: readSelection(), skipped: "" });
+          },
+        });
+      });
+    }
+
+    /** 把筛选应用到"分组后的交付副本"上；返回新 Map，原 map 与其中的条目对象都不动 */
+    function applyStatusFilterToGroups(grouped, statuses) {
+      const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
+      const out = new Map();
+      for (const [group, list] of grouped) {
+        const result = filterItemsByCollectionStatus(list, statuses || {});
+        out.set(group, result.items);
+        stats.kept += result.keptCount;
+        stats.dropped += result.droppedCount;
+        stats.applied = stats.applied || result.applied;
+        for (const u of result.unknown) if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) stats.unknown.push(u);
+        for (const [media, bucket] of Object.entries(result.byMedia)) {
+          const target = (stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} });
+          target.total += bucket.total;
+          target.kept += bucket.kept;
+          target.dropped += bucket.dropped;
+          for (const [slot, n] of Object.entries(bucket.byStatus)) target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
+        }
+      }
+      return { grouped: out, stats };
+    }
+
     const BACKUP_DIR_NAMES = {
       book: "books",
       movie: "movies",
@@ -3912,7 +4272,7 @@ import {
         const baseName = `douban-backup-${new Date().toISOString().slice(0, 10)}`;
         const entries = [];
         const taken = new Set();
-        const grouped = new Map();
+        let grouped = new Map(); // 后面按收藏状态筛交付副本时会整体替换（state.items 始终不动）
         for (const item of items) {
           const group = backupGroupOf(item) || "misc";
           if (!grouped.has(group)) grouped.set(group, []);
@@ -3926,6 +4286,36 @@ import {
           const { items: deduped, report } = dedupeItems(list);
           grouped.set(group, deduped);
           dedupeReports[group] = report;
+        }
+        // §一-6 导出阶段的收藏状态筛选。放在去重**之后**：
+        // 先合同 ID 记录再看状态，否则"想读的一条 + 读过的一条"会被当成两条分别判定，
+        // 用户勾了读过却拿不到那条其实读过的书。
+        // 「按方案直接导出」（auto）时不弹这个框：懒人路径零配置 = 交出全部已抓到的。
+        const fetchStatuses = (state.backup && state.backup.scope && state.backup.scope.statuses) || null;
+        let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
+        if (!auto) {
+          const picked = await promptExportStatusFilter("导出备份：选择要交付的收藏状态", {
+            items: [...grouped.values()].flat(),
+            description: "只影响这一次交付的文件，不会重新抓取，也不会改动本地断点存档。",
+          });
+          if (!picked) {
+            setOverlayStatus("已取消导出。存档保持不变，下次仍可继续或换一种状态重新导出。");
+            return;
+          }
+          if (picked.skipped) {
+            statusFilter.skipped = picked.skipped;
+          } else {
+            const filtered = applyStatusFilterToGroups(grouped, picked.statuses);
+            grouped = filtered.grouped;
+            statusFilter.export = picked.statuses;
+            statusFilter.stats = filtered.stats;
+            if (filtered.stats.unknown.length) {
+              warnings.push(`${filtered.stats.unknown.length} 条的收藏状态无法识别，已保留并写进清单 statusFilter.unknown（脚本不猜状态、不静默删）`);
+            }
+            if (!filtered.stats.kept) {
+              warnings.push("按所选收藏状态筛完没有剩余条目：请确认勾的状态与存档里的实际状态分布");
+            }
+          }
         }
         const dedupeCombined = {
           mergedCount: 0,
@@ -4012,6 +4402,7 @@ import {
           }
         }        const manifest = buildBackupManifest({
           profile: profileStamp(),
+          statusFilter,
           tasks,
           items,
           version: SCRIPT_VERSION,

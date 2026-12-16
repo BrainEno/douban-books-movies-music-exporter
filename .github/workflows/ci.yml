@@ -73,6 +73,15 @@ jobs:
           fi
           echo "验证通过：script.js 与 src/ 一致"
 
+      - name: 文档与字段表一致性检查
+        run: |
+          # 两份"给人看的口径文档"必须由代码生成，否则下一轮就是假文档：
+          #   docs/NOTION_SCHEMA.md  ← src/notion-schema.mjs
+          #   docs/REAL_PAGE_CHECKLIST.md ← src/export-pure.mjs 字段表 + src/collection-status.mjs 状态表
+          # 清单里的结论栏一律写「未验证」，只有真机证据落地后才该由人改。
+          node tools/gen-notion-schema-doc.mjs --check
+          node tools/gen-real-page-checklist.mjs --check
+
       # npm test = test:unit（含 test_state / test_export_pure / test_filename）+ test:e2e（jsdom 端到端）。
       # 阶段 0 里 e2e 是 continue-on-error 的观测网；阶段 1 十项红灯清零后它变成强制关卡。
       - name: 运行完整测试套件（单元 + 集成 + 端到端）

@@ -587,6 +587,105 @@ await test('G.11 allKeys 为空时不得凭空造出勾选（防止把空列表�
   assert.equal(r.values.size, 0);
 });
 
+console.log('\n--- H. 提交前校验（第 10 轮 §一-4：空选择必须拦住开始） ---');
+
+await test('H.1 validate 返回文案时对话框不关闭、按钮回调不触发、错误可见', () => {
+  const doc = makeDoc();
+  let closed = 0;
+  const handle = openDialog(doc, {
+    title: '选择范围',
+    actions: [
+      { value: 'cancel', label: '取消', kind: 'secondary' },
+      { value: 'ok', label: '开始备份', kind: 'primary' },
+    ],
+    validate: () => '至少选一个收藏状态',
+    onClose: () => {
+      closed += 1;
+    },
+  });
+  const primary = handle.panel.querySelector('[data-dbx-action="ok"]');
+  primary.click();
+  assert.equal(closed, 0, '校验不通过却关闭了对话框 = 用户以为开始了');
+  assert.ok(doc.querySelector('[data-dbx-dialog-backdrop]'), '遮罩必须还在');
+  const err = handle.panel.querySelector('[data-dbx-dialog-error]');
+  assert.ok(err, '错误提示节点必须存在');
+  assert.equal(err.textContent, '至少选一个收藏状态');
+  assert.equal(err.getAttribute('role'), 'alert');
+  assert.equal(err.style.display, 'block');
+});
+
+await test('H.2 校验通过后照常关闭，错误提示清空', () => {
+  const doc = makeDoc();
+  let reason = null;
+  let action = null;
+  const handle = openDialog(doc, {
+    title: 't',
+    contentNodes: [doc.createElement('div')],
+    actions: [{ value: 'ok', label: '开始', kind: 'primary' }],
+    validate: () => '',
+    onClose: (r, a) => {
+      reason = r;
+      action = a;
+    },
+  });
+  handle.showError('先制造一条错误');
+  assert.equal(handle.errorEl.style.display, 'block');
+  handle.panel.querySelector('[data-dbx-action="ok"]').click();
+  assert.equal(reason, CLOSE_REASON.ACTION);
+  assert.equal(action.value, 'ok');
+  assert.equal(handle.closed(), true);
+});
+
+await test('H.3 取消/ESC/背景点击不受校验影响（拦住"开始"不能顺手拦住"退出"）', () => {
+  const doc = makeDoc();
+  const seen = [];
+  const handle = openDialog(doc, {
+    title: 't',
+    actions: [
+      { value: 'cancel', label: '取消', kind: 'secondary' },
+      { value: 'ok', label: '开始', kind: 'primary' },
+    ],
+    validate: () => '不许开始',
+    onClose: (r, a) => seen.push(a ? a.value : r),
+  });
+  handle.panel.querySelector('[data-dbx-action="cancel"]').click();
+  assert.deepEqual(seen, ['cancel'], JSON.stringify(seen));
+  assert.equal(handle.closed(), true);
+});
+
+await test('H.4 validate 抛异常也当成"不许提交"（宁可拦住也不能带着坏选择开跑）', () => {
+  const doc = makeDoc();
+  let closed = false;
+  const handle = openDialog(doc, {
+    title: 't',
+    actions: [{ value: 'ok', label: '开始', kind: 'primary' }],
+    validate: () => {
+      throw new Error('装配层算错了');
+    },
+    onClose: () => {
+      closed = true;
+    },
+  });
+  handle.panel.querySelector('[data-dbx-action="ok"]').click();
+  assert.equal(closed, false);
+  assert.match(handle.errorEl.textContent, /装配层算错了/);
+});
+
+await test('H.5 复选组工具条给出 全选 / 全不选（清空）两个入口', () => {
+  const doc = makeDoc();
+  const group = createCheckboxList(doc, {
+    options: ['想读', '在读', '读过'].map((label, i) => ({ key: `b${i}`, label })),
+    checked: ['b0', 'b1', 'b2'],
+  });
+  const bar = group.container.querySelector('[data-dbx-toolbar]');
+  const texts = [...bar.querySelectorAll('button')].map((b) => b.textContent);
+  assert.deepEqual(texts, ['全选', '全不选', '反选']);
+  bar.querySelector('button:nth-child(2)').click();
+  assert.deepEqual(group.selectedValues(), [], '「全不选」就是清空');
+  bar.querySelector('button:nth-child(1)').click();
+  assert.deepEqual(group.selectedValues(), ['b0', 'b1', 'b2']);
+});
+
 console.log(`\n===== 模态框可访问性测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 if (failed > 0) {
   console.log('失败的测试:');

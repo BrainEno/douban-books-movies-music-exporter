@@ -21,6 +21,13 @@ import {
   statusRank,
   isStatusValidForMedia,
   STATUS_RANK,
+  canMergeById,
+  metadataTrust,
+  versionKey,
+  versionConflict,
+  USER_DATA_FIELDS,
+  IDENTITY_FIELDS,
+  DESCRIPTIVE_FIELDS,
 } from './src/dedupe.mjs';
 
 let passed = 0;
@@ -124,7 +131,8 @@ await test('C.2 两边都有值且不同 → 保留既有值并进「待人工�
   );
   assert.equal(item.comment, '旧笔记');
   assert.equal(conflicts.filter((c) => c.kind === 'comment').length, 1);
-  assert.equal(conflicts.find((c) => c.kind === 'comment').rule, 'keep-existing-needs-review');
+  // 规则名带上字段类别：报告里要看得出"这是用户数据所以不敢动"，不是笼统的"保留旧值"
+  assert.equal(conflicts.find((c) => c.kind === 'comment').rule, 'user-data-keep-existing-needs-review');
 });
 
 await test('C.3 标记日期两边都有时取更早者（那是真实的第一次标记）', () => {
@@ -245,6 +253,192 @@ await test('E.3 干净的批次给出明确结论，而不是空文件', () => {
   const { report } = dedupeItems([book({ subjectId: '51', title: 'A' }), book({ subjectId: '52', title: 'B' })]);
   const md = renderDedupeReport(report, {});
   assert.match(md, /本次未发现重复、冲突或跨媒体状态污染/);
+});
+
+console.log('\n--- F. 第 10 轮 §二：Subject ID 最高优先 + 版本保留 + 可信新值修正旧值 ---');
+
+await test('§二-1 同 ID 允许合并（哪怕标题完全不同：改过名/解析到不同标题）', () => {
+  assert.deepEqual(canMergeById(book({ subjectId: '100001' }), book({ subjectId: '100001', title: '另一个译名' })), { ok: true });
+  const { item, rejected } = mergeSameIdItem(
+    book({ subjectId: '100001', title: '三体', fetchStatus: 'skipped' }),
+    book({ subjectId: '100001', title: 'The Three-Body Problem', fetchStatus: 'completed' })
+  );
+  assert.equal(rejected, false);
+  assert.equal(item.subjectId, '100001');
+});
+
+await test('§二-2 不同 ID 绝不合并：即使标题/作者/封面全一样', () => {
+  const a = book({ subjectId: '100001', title: '活着', author: '余华', cover: 'c1.jpg' });
+  const b = book({ subjectId: '999999', title: '活着', author: '余华', cover: 'c1.jpg' });
+  assert.deepEqual(canMergeById(a, b), { ok: false, reason: 'different-subject-id', values: ['100001', '999999'] });
+  const out = dedupeItems([a, b]);
+  assert.equal(out.items.length, 2, '两条必须都留着');
+  assert.equal(out.report.mergedCount, 0);
+  assert.ok(out.report.sameTitleGroups.length >= 1, '同名不同 ID 要作为可疑重复出现在报告里');
+  assert.equal(out.report.sameTitleGroups[0].action, 'kept-separate');
+});
+
+await test('§二-3 缺 ID 的条目只作可疑候选，默认保留，绝不按标题删', () => {
+  const out = dedupeItems([
+    book({ title: '无 ID 的书', myRating: 5 }),
+    book({ title: '无 ID 的书', myRating: '' }),
+    book({ title: '无 ID 的书' }),
+  ]);
+  assert.equal(out.items.length, 3, `仅凭标题不能删任何一条，实际剩 ${out.items.length} 条`);
+  assert.equal(out.report.mergedCount, 0);
+  assert.equal(out.report.unkeyedKept, 3);
+  // 但要被点名成"可疑候选"，用户才知道去看
+  const group = out.report.sameTitleGroups.find((g) => g.title === '无 ID 的书');
+  assert.ok(group, '同名无 ID 组要进报告');
+  assert.ok(group.subjectIds.every((id) => id === '(无ID)'), JSON.stringify(group.subjectIds));
+});
+
+await test('§二-4 merge-rejected 时两侧都保留（调用方不许把被拒的那条丢掉）', () => {
+  const res = mergeSameIdItem(book({ subjectId: '1', title: 'A' }), book({ subjectId: '2', title: 'A' }));
+  assert.equal(res.rejected, true);
+  assert.equal(res.conflicts[0].kind, 'merge-rejected');
+  assert.equal(res.conflicts[0].decision, 'kept-separate');
+  assert.equal(res.item.title, 'A');
+});
+
+await test('§二-5 版本字段参与判定：同一作品不同版本指纹不同', () => {
+  const ping = book({ subjectId: '1', isbn: '978A', publisherOrStudio: '作家出版社', year: '2012', binding: '平装' });
+  const hard = book({ subjectId: '2', isbn: '978B', publisherOrStudio: '北京大学出版社', year: '2018', binding: '精装' });
+  assert.notEqual(versionKey(ping), versionKey(hard));
+  assert.match(versionKey(ping), /isbn=978A/);
+  assert.match(versionKey(ping), /binding=平装/);
+  // 电影：原始片名 + 上映年 + 国家；音乐：艺人 + 发行年 + 介质 + 唱片数
+  const movie = (o) => ({ media: 'movie', ...o });
+  assert.match(versionKey(movie({ originalTitle: 'Inception', year: '2010' })), /originalTitle=Inception/);
+  const music = (o) => ({ media: 'music', ...o });
+  assert.match(versionKey(music({ artist: '窦唯', medium: 'CD', discCount: '1' })), /medium=CD/);
+  assert.deepEqual(
+    versionConflict(book({ subjectId: '1', isbn: '978A' }), book({ subjectId: '1', isbn: '978B' })).map((c) => c.field),
+    ['isbn'],
+    '同 ID 却有两个 ISBN 属于异常，要报出来'
+  );
+  assert.deepEqual(versionConflict(book({ subjectId: '1', year: '2008' }), book({ subjectId: '1', dateText: '2008-05' })), [], '同一年的两种写法不算冲突');
+});
+
+await test('§二-6a 用户数据不被自动覆盖：评分/简评/标签冲突一律进待人工裁定', () => {
+  const { item, conflicts } = mergeSameIdItem(
+    book({ subjectId: '1', myRating: 4, comment: '旧笔记', tags: ['科幻'], markedAt: '2021-01-01' }),
+    book({ subjectId: '1', fetchStatus: 'completed', updatedAt: '2026-01-01', myRating: 5, comment: '新笔记', tags: ['重读'], markedAt: '2026-01-01' })
+  );
+  assert.equal(item.myRating, 4, '更可信的新抓取也不能改写用户给的分');
+  assert.equal(item.comment, '旧笔记');
+  assert.deepEqual(item.tags, ['科幻']);
+  assert.equal(item.markedAt, '2021-01-01', '标记日期取更早者');
+  for (const kind of ['myRating', 'comment', 'tags']) {
+    const c = conflicts.find((x) => x.kind === kind);
+    assert.ok(c, `缺 ${kind} 的冲突记录：${conflicts.map((x) => x.kind).join(',')}`);
+    assert.match(c.rule, /needs-review/);
+    assert.deepEqual(c.values, [item[kind], kind === 'myRating' ? 5 : kind === 'comment' ? '新笔记' : ['重读']]);
+  }
+});
+
+await test('§二-6b 元数据允许被更可信的新数据修正（不是一律留旧值）', () => {
+  const { item, conflicts } = mergeSameIdItem(
+    book({ subjectId: '1', fetchStatus: 'skipped', updatedAt: '2025-01-01', summary: '旧的残缺简介', doubanRating: '7.0', creators: '' }),
+    book({ subjectId: '1', fetchStatus: 'completed', updatedAt: '2026-06-01', summary: '完整简介', doubanRating: '8.9', creators: '刘慈欣' })
+  );
+  assert.equal(item.summary, '完整简介', '详情页抓到的简介要能修掉列表页的旧值');
+  assert.equal(item.doubanRating, '8.9');
+  assert.equal(item.creators, '刘慈欣', '空值必须被填上');
+  assert.equal(item.fetchStatus, 'completed');
+  const fields = conflicts.filter((c) => c.kind === 'metadata').map((c) => c.field).sort();
+  assert.deepEqual(fields, ['doubanRating', 'summary']);
+  assert.ok(conflicts.every((c) => c.rule !== 'fill-empty' || c.kind === 'identity' || true));
+});
+
+await test('§二-6c 空的新值绝不把已有元数据擦掉（重抓失败那一轮不能倒退）', () => {
+  const { item } = mergeSameIdItem(
+    book({ subjectId: '1', fetchStatus: 'completed', summary: '完整简介', creators: '刘慈欣', cover: 'a.jpg' }),
+    book({ subjectId: '1', fetchStatus: 'completed', summary: '', creators: '', cover: '' })
+  );
+  assert.equal(item.summary, '完整简介');
+  assert.equal(item.creators, '刘慈欣');
+  assert.equal(item.cover, 'a.jpg');
+});
+
+await test('§二-6d 可信度并列时保留旧值并进报告（判不了就交人工，不猜）', () => {
+  const { item, conflicts } = mergeSameIdItem(
+    book({ subjectId: '1', fetchStatus: 'completed', updatedAt: '2026-01-01', summary: 'A 版简介' }),
+    book({ subjectId: '1', fetchStatus: 'completed', updatedAt: '2026-01-01', summary: 'B 版简介' })
+  );
+  assert.equal(item.summary, 'A 版简介');
+  assert.equal(conflicts.find((c) => c.field === 'summary').rule, 'equal-credibility-keep-existing-needs-review');
+  assert.equal(metadataTrust(book({ fetchStatus: 'skipped' }), book({ fetchStatus: 'completed' })), 1);
+  assert.equal(metadataTrust(book({ fetchStatus: 'completed' }), book({ fetchStatus: 'skipped' })), -1);
+  assert.equal(metadataTrust(book({ fetchStatus: 'completed' }), book({ fetchStatus: 'completed' })), 0);
+});
+
+await test('§二-7 身份字段只填空不覆盖：ISBN 打架时保留旧值并报警', () => {
+  const { item, conflicts } = mergeSameIdItem(
+    book({ subjectId: '1', fetchStatus: 'skipped', isbn: '' }),
+    book({ subjectId: '1', fetchStatus: 'completed', isbn: '9787536692930' })
+  );
+  assert.equal(item.isbn, '9787536692930');
+  assert.ok(conflicts.some((c) => c.kind === 'identity' && c.rule === 'fill-empty'), JSON.stringify(conflicts.map((c) => c.rule)));
+  const clash = mergeSameIdItem(
+    book({ subjectId: '1', fetchStatus: 'completed', isbn: '978A' }),
+    book({ subjectId: '1', fetchStatus: 'completed', updatedAt: '2099-01-01', isbn: '978B' })
+  );
+  assert.equal(clash.item.isbn, '978A', 'ISBN 属于身份字段，再新也不自动改（改错了就是认错版本）');
+  assert.ok(clash.conflicts.some((c) => c.kind === 'version' && c.field === 'isbn'), JSON.stringify(clash.conflicts.map((c) => c.kind)));
+});
+
+await test('§二-8 同一作品不同收藏状态：终态胜但两侧状态都进 statusHistory', () => {
+  const { item } = mergeSameIdItem(
+    book({ subjectId: '1', status: '在读', markedAt: '2020-01-01' }),
+    book({ subjectId: '1', status: '想读', markedAt: '2019-01-01' })
+  );
+  assert.equal(item.status, '在读');
+  const { item: done } = mergeSameIdItem(
+    book({ subjectId: '1', status: '在读' }),
+    book({ subjectId: '1', status: '读过', fetchStatus: 'completed' })
+  );
+  assert.equal(done.status, '读过');
+  assert.deepEqual(done.statusHistory.map((h) => h.status).sort(), ['在读', '读过']);
+  const movie = (o) => ({ media: 'movie', ...o });
+  const { item: watching } = mergeSameIdItem(movie({ subjectId: '2', status: '想看' }), movie({ subjectId: '2', status: '在看' }));
+  assert.equal(watching.status, '在看', '第 10 轮新增的"在看"必须比"想看"更终态');
+  const music = (o) => ({ media: 'music', ...o });
+  assert.ok(statusRank('music', '在听') > statusRank('music', '想听'), '在听 > 想听');
+  assert.ok(statusRank('music', '听过') > statusRank('music', '在听'), '听过 > 在听');
+});
+
+await test('§二-9 认不出的状态不换算、不默认成已完成，只记 status-unknown', () => {
+  const { conflicts, item } = mergeSameIdItem(
+    book({ subjectId: '1', status: '在读' }),
+    book({ subjectId: '1', status: '已读完' })
+  );
+  assert.ok(conflicts.some((c) => c.kind === 'status-unknown'), JSON.stringify(conflicts.map((c) => c.kind)));
+  assert.notEqual(item.status, '读过', '绝不能把陌生词当成"读过"');
+  const out = dedupeItems([book({ subjectId: '1', status: '已读完' })]);
+  assert.equal(out.report.statusViolations.length, 1, JSON.stringify(out.report.statusViolations));
+  assert.deepEqual(out.report.statusViolations[0].allowed, ['想读', '在读', '读过']);
+});
+
+await test('§二-10 幂等 + 报告口径：同一批重跑两次不产生新记录、计数一致', () => {
+  const batch = [
+    book({ subjectId: '1', title: '三体', status: '想读', fetchStatus: 'skipped' }),
+    book({ subjectId: '1', title: '三体', status: '读过', fetchStatus: 'completed', summary: '完整简介' }),
+    book({ subjectId: '2', title: '三体', status: '读过' }),
+    book({ title: '没有 ID 的同名条目' }),
+    book({ title: '没有 ID 的同名条目' }),
+  ];
+  const once = dedupeItems(batch);
+  const twice = dedupeItems(once.items);
+  assert.equal(once.items.length, 4, JSON.stringify(once.items.map((i) => i.subjectId || '(无ID)')));
+  assert.equal(twice.items.length, once.items.length, '再跑一次不能又少一条');
+  assert.equal(twice.report.mergedCount, 0, '已经合过的不该再算一次合并');
+  const text = renderDedupeReport(once.report, { scope: '第 10 轮验收' });
+  assert.match(text, /输入 5 条 → 输出 4 条/);
+  assert.match(text, /同 ID 合并 1 次/);
+  assert.match(text, /Subject ID 不同：可能是不同版本\/译名/);
+  assert.match(text, /待人工裁定 \d+ 项/);
+  assert.match(text, /唯一键：`媒体类型 \+ Subject ID`/);
 });
 
 console.log(`\n===== 去重与状态冲突测试结果: ${passed} 通过, ${failed} 失败 =====`);

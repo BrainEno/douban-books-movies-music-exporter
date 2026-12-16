@@ -18,6 +18,7 @@ import {
   NOTE_FIELD_SCHEMA,
   BROADCAST_FIELD_SCHEMA,
 } from './export-pure.mjs';
+import { statusLabelsOf } from './collection-status.mjs';
 
 /** 已知字段 id 的真源（避免这里手写字符串与 export-pure 漂移） */
 const KNOWN_IDS = new Set([
@@ -72,6 +73,7 @@ export const NOTION_SCHEMAS = {
       { name: '全部书籍', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'author', 'pubYear', 'publisher'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
       { name: '封面墙', type: 'gallery', cover: 'cover', fields: ['title', 'author', 'myRating', 'status'] },
       { name: '想读', type: 'table', filter: { field: 'status', equals: '想读' }, fields: ['title', 'author', 'doubanRating', 'link'] },
+      { name: '在读', type: 'table', filter: { field: 'status', equals: '在读' }, fields: ['title', 'author', 'myRating', 'markedAt', 'link'] },
       { name: '同步排错（技术）', type: 'table', technical: true, fields: ['subjectId', 'fetchStatus', 'fetchError', 'encodingStatus', 'markedAt'] },
     ],
     fields: [
@@ -104,6 +106,7 @@ export const NOTION_SCHEMAS = {
       { name: '全部影视', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'director', 'casts', 'year', 'genre'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
       { name: '海报墙', type: 'gallery', cover: 'cover', fields: ['title', 'director', 'myRating', 'status'] },
       { name: '想看', type: 'table', filter: { field: 'status', equals: '想看' }, fields: ['title', 'director', 'doubanRating', 'link'] },
+      { name: '在看', type: 'table', filter: { field: 'status', equals: '在看' }, fields: ['title', 'director', 'myRating', 'markedAt', 'link'] },
       { name: '同步排错（技术）', type: 'table', technical: true, fields: ['subjectId', 'fetchStatus', 'fetchError', 'encodingStatus', 'markedAt'] },
     ],
     fields: [
@@ -138,6 +141,7 @@ export const NOTION_SCHEMAS = {
       { name: '全部音乐', type: 'table', fields: ['title', 'status', 'myRating', 'doubanRating', 'artist', 'publishDate', 'genre'], sorts: [{ field: 'markedAt', direction: 'desc' }] },
       { name: '封面墙', type: 'gallery', cover: 'cover', fields: ['title', 'artist', 'myRating', 'status'] },
       { name: '想听', type: 'table', filter: { field: 'status', equals: '想听' }, fields: ['title', 'artist', 'doubanRating', 'link'] },
+      { name: '在听', type: 'table', filter: { field: 'status', equals: '在听' }, fields: ['title', 'artist', 'myRating', 'markedAt', 'link'] },
       { name: '同步排错（技术）', type: 'table', technical: true, fields: ['subjectId', 'fetchStatus', 'fetchError', 'encodingStatus', 'markedAt'] },
     ],
     fields: [
@@ -227,12 +231,18 @@ export const LEGACY_HEADER_MAP = Object.fromEntries(
 // 所以改成再导出，任何口径调整只需改一个文件。
 export { FETCH_STATUS_LABELS } from './fetch-status.mjs';
 
-/** 状态映射严格分媒体（任务书 §四）：不同媒体不得共用一套状态词 */
-export const STATUS_VOCABULARY = {
-  book: ['想读', '读过', '在读'],
-  movie: ['想看', '看过'],
-  music: ['想听', '听过'],
-};
+/**
+ * 状态映射严格分媒体（任务书 §四）：不同媒体不得共用一套状态词。
+ *
+ * 第 10 轮 §一-7：以前这份表只有两档（movie/music 没有"在看/在听"），
+ * 于是抓取新增了中间档、Notion 侧却认不出它。现在由收藏状态模型生成，
+ * 顺序固定为 意向 → 进行中 → 完成，任何口径变化只需改 src/collection-status.mjs。
+ */
+export const STATUS_VOCABULARY = Object.freeze({
+  book: Object.freeze(statusLabelsOf('book')),
+  movie: Object.freeze(statusLabelsOf('movie')),
+  music: Object.freeze(statusLabelsOf('music')),
+});
 
 /**
  * 取某个媒体的可导出字段（available=false 的不算）。

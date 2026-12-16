@@ -109,6 +109,12 @@ export function openDialog(doc, config = {}) {
     onClose = null,
     initialFocusFirst = true,
     mountPoint = null,
+    /**
+     * 提交前校验（第 10 轮 §一-4）：返回非空字符串 = 不许关闭对话框，把这段话显示给用户。
+     * 为什么放在组件里而不是调用方：调用方只能"关掉再重开一个"，那会闪一下并丢勾选状态，
+     * 用户会以为程序崩了。拦截发生在 primary 按钮的捕获阶段，因此按钮自己的关闭逻辑不会执行。
+     */
+    validate = null,
   } = config;
 
   const uid = nextUid('dbx-dialog');
@@ -152,6 +158,32 @@ export function openDialog(doc, config = {}) {
   }
   panel.appendChild(body);
 
+  // 校验信息常驻在同一位置：不弹 alert（alert 会抢焦点并让对话框看起来还开着），
+  // 也不自动消失（用户必须看得见"为什么点不动开始按钮"）。
+  const errorEl = doc.createElement('p');
+  errorEl.setAttribute('data-dbx-dialog-error', '1');
+  errorEl.setAttribute('role', 'alert');
+  errorEl.setAttribute('aria-live', 'polite');
+  errorEl.style.cssText = 'display:none;margin:10px 0 0 0;padding:8px 10px;font-size:12px;line-height:1.5;border-radius:6px;background:#fff4e6;color:#b35c00;border:1px solid #ffd8a8;white-space:pre-line;';
+  panel.appendChild(errorEl);
+  function showError(message) {
+    const text = String(message || '');
+    if (text) {
+      errorEl.textContent = text;
+      errorEl.style.display = 'block';
+      if (typeof errorEl.scrollIntoView === 'function') {
+        try {
+          errorEl.scrollIntoView({ block: 'nearest' });
+        } catch (_) {
+          /* jsdom 或老浏览器不支持参数就跳过 */
+        }
+      }
+    } else {
+      errorEl.textContent = '';
+      errorEl.style.display = 'none';
+    }
+  }
+
   const footer = doc.createElement('div');
   footer.setAttribute('data-dbx-dialog-actions', '1');
   footer.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;margin-top:16px;';
@@ -164,6 +196,28 @@ export function openDialog(doc, config = {}) {
     if (action.value !== undefined) btn.setAttribute('data-dbx-action', String(action.value));
     if (action.title) btn.title = action.title;
     if ((action.kind || 'secondary') === 'primary') btn.setAttribute('data-dbx-primary', '1');
+    if (typeof validate === 'function' && (action.kind || 'secondary') === 'primary') {
+      // 捕获阶段先跑：校验不通过就掐断事件，按钮的关闭监听器根本不会执行
+      btn.addEventListener(
+        'click',
+        (event) => {
+          let message = '';
+          try {
+            message = validate(action) || '';
+          } catch (error) {
+            message = String((error && error.message) || error);
+          }
+          if (message) {
+            event.preventDefault();
+            event.stopPropagation();
+            showError(message);
+          } else {
+            showError('');
+          }
+        },
+        true,
+      );
+    }
     btn.addEventListener('click', () => {
       close(CLOSE_REASON.ACTION, action);
     });
@@ -261,6 +315,8 @@ export function openDialog(doc, config = {}) {
     titleId,
     body,
     footer,
+    errorEl,
+    showError,
     titleEl,
     descEl,
     buttons,

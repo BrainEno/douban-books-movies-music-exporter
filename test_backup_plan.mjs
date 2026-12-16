@@ -13,6 +13,8 @@
 import assert from 'node:assert/strict';
 import {
   BACKUP_TASKS,
+  backupIncludeFromStatuses,
+  backupTasksByMedia,
   BACKUP_GROUP_DIRS,
   BACKUP_MAX_PAGES_PER_TASK,
   BACKUP_MAX_ITEMS_PER_TASK,
@@ -55,18 +57,23 @@ const byteLen = (data) => (data instanceof Uint8Array ? data.length : utf8Bytes(
 
 console.log('\n--- A. 任务表：覆盖范围与顺序 ---');
 
-await test('A.1 任务表覆盖 8 类内容（书影音各 2 + 日记 + 广播）', () => {
+await test('A.1 任务表覆盖 11 类内容（书影音各 3 个收藏状态 + 日记 + 广播）', () => {
+  // 第 10 轮 §一：在读/在看/在听以前根本不存在，抓不到也就导不出。
+  // 现在每类媒体三档状态各是一个独立任务（独立翻页、独立失败隔离）。
   const tasks = buildBackupTasks({ people: 'braineno' });
-  assert.equal(tasks.length, 8);
+  assert.equal(tasks.length, 11);
   assert.deepEqual(
     tasks.map((t) => t.key),
     [
-      BACKUP_TASKS.BOOK_COLLECT,
       BACKUP_TASKS.BOOK_WISH,
-      BACKUP_TASKS.MOVIE_COLLECT,
+      BACKUP_TASKS.BOOK_DO,
+      BACKUP_TASKS.BOOK_COLLECT,
       BACKUP_TASKS.MOVIE_WISH,
-      BACKUP_TASKS.MUSIC_COLLECT,
+      BACKUP_TASKS.MOVIE_DO,
+      BACKUP_TASKS.MOVIE_COLLECT,
       BACKUP_TASKS.MUSIC_WISH,
+      BACKUP_TASKS.MUSIC_DO,
+      BACKUP_TASKS.MUSIC_COLLECT,
       BACKUP_TASKS.NOTES,
       BACKUP_TASKS.BROADCASTS,
     ]
@@ -85,7 +92,16 @@ await test('A.2 每个任务都带 host/path/kind/media/mode（装配层不再�
   }
   assert.deepEqual(
     tasks.filter((t) => t.kind === 'subject').map((t) => t.media),
-    ['book', 'book', 'movie', 'movie', 'music', 'music']
+    ['book', 'book', 'book', 'movie', 'movie', 'movie', 'music', 'music', 'music']
+  );
+  // 状态三元组齐全，且 statusCode/label 是 UI 与清单唯一的取值来源（不再各处写死中文）
+  for (const t of tasks.filter((x) => x.kind === 'subject')) {
+    assert.ok(['wish', 'do', 'collect'].includes(t.statusCode), `${t.key} statusCode`);
+    assert.ok(t.statusLabel && t.label.includes(t.statusLabel), `${t.key} label 要带上状态词：${t.label}`);
+  }
+  assert.deepEqual(
+    tasks.filter((t) => t.media === 'book').map((t) => t.statusLabel),
+    ['想读', '在读', '读过']
   );
 });
 
@@ -96,12 +112,23 @@ await test('A.3 缺 people 直接报错：宁可不跑也不要抓出一个匿�
 
 await test('A.4 include=false 剔除任务；only 用于单独重试某几类', () => {
   const minus = buildBackupTasks({ people: 'x', include: { [BACKUP_TASKS.MOVIE_WISH]: false } });
-  assert.equal(minus.length, 7);
+  assert.equal(minus.length, 10);
   assert.ok(!minus.some((t) => t.key === BACKUP_TASKS.MOVIE_WISH));
   const only = buildBackupTasks({ people: 'x', only: [BACKUP_TASKS.NOTES, BACKUP_TASKS.BROADCASTS] });
   assert.deepEqual(only.map((t) => t.key), [BACKUP_TASKS.NOTES, BACKUP_TASKS.BROADCASTS]);
   // only 为空数组等于没限定（否则一次误传会让整轮备份一个任务都不跑）
-  assert.equal(buildBackupTasks({ people: 'x', only: [] }).length, 8);
+  assert.equal(buildBackupTasks({ people: 'x', only: [] }).length, 11);
+  // 只勾某一档状态：其余两档不能留下任务（否则"只想备份想读"仍然会去抓在读/读过）
+  const onlyWish = buildBackupTasks({
+    people: 'x',
+    include: backupIncludeFromStatuses({ book: ['wish'], movie: ['collect'], music: ['do'] }).include,
+  });
+  assert.deepEqual(
+    onlyWish.filter((t) => t.kind === 'subject').map((t) => t.key),
+    ['book-wish', 'music-do', 'movie-collect'].sort(),
+    undefined,
+    JSON.stringify(onlyWish.map((t) => t.key))
+  );
 });
 
 await test('A.5 任务表是深一层的新对象：改一份不污染下一份', () => {
@@ -125,7 +152,15 @@ await test('A.6 类别目录名覆盖所有任务的 media（备份包不许有�
 console.log('\n--- B. 任务 URL ---');
 
 await test('B.1 书影音首页带豆瓣自己的排序/视图参数（与手工导出同构）', () => {
-  const task = buildBackupTasks({ people: 'x' })[0];
+  const subjectTasks = buildBackupTasks({ people: 'x' }).filter((t) => t.kind === 'subject');
+  assert.equal(subjectTasks.length, 9, '三媒体 × 三状态');
+  for (const task of subjectTasks) {
+    const url = new URL(buildBackupTaskUrl(task, 'x', 0));
+    assert.equal(url.origin, `https://${task.host}`, `${task.key} 站点`);
+    // 状态就是路径：/wish、/do、/collect —— 过滤发生在抓取入口，不是抓完再筛
+    assert.equal(url.pathname, `/people/x/${task.statusCode}`, `${task.key} 路径要用豆瓣自己的状态名`);
+  }
+  const task = subjectTasks.find((t) => t.key === BACKUP_TASKS.BOOK_COLLECT);
   const url = new URL(buildBackupTaskUrl(task, 'x', 0));
   assert.equal(url.origin, 'https://book.douban.com');
   assert.equal(url.pathname, '/people/x/collect');
@@ -137,15 +172,18 @@ await test('B.1 书影音首页带豆瓣自己的排序/视图参数（与手工
 });
 
 await test('B.2 翻页只推进 start，其余参数保持不变（少带一个参数等于换了一页口径）', () => {
-  const task = buildBackupTasks({ people: 'x' })[2];
-  const url = new URL(buildBackupTaskUrl(task, 'x', 100));
-  assert.equal(url.searchParams.get('start'), '100');
-  assert.equal(url.searchParams.get('sort'), 'time');
-  assert.equal(url.host, 'movie.douban.com');
+  for (const index of [0, 1, 2, 3, 4, 5]) {
+    const task = buildBackupTasks({ people: 'x' })[index];
+    const url = new URL(buildBackupTaskUrl(task, 'x', 100));
+    assert.equal(url.searchParams.get('start'), '100', `${task.key} start`);
+    assert.equal(url.searchParams.get('sort'), 'time', `${task.key} sort`);
+    assert.ok(url.pathname.endsWith(`/${task.statusCode}`), `${task.key} 翻页不能丢掉状态路径：${url.pathname}`);
+  }
+  assert.equal(new URL(buildBackupTaskUrl(buildBackupTasks({ people: 'x' })[5], 'x', 100)).host, 'movie.douban.com');
 });
 
 await test('B.3 日记/广播走 www.douban.com，且不被塞进书影音的视图参数', () => {
-  const [notes, broadcasts] = buildBackupTasks({ people: 'x' }).slice(6);
+  const [notes, broadcasts] = buildBackupTasks({ people: 'x' }).slice(9);
   const n = new URL(buildBackupTaskUrl(notes, 'x', 0));
   const b = new URL(buildBackupTaskUrl(broadcasts, 'x', 0));
   assert.equal(n.pathname, '/people/x/notes');
@@ -472,6 +510,8 @@ await test('G.5 任务行是完整快照（含 url/计数/停止原因/时间戳
   assert.equal(m.tasks.length, 3);
   const row = m.tasks[1];
   assert.equal(row.status, 'partial');
+  // 清单行要能自证"这一行是哪个收藏状态"：只有 mode=do 而没状态词，半年后没人知道它是什么
+  assert.ok('statusCode' in row && 'statusLabel' in row, JSON.stringify(Object.keys(row)));
   assert.equal(row.pages, 1);
   assert.equal(row.duplicates, 3);
   assert.equal(row.failedPages, 1);
@@ -479,12 +519,15 @@ await test('G.5 任务行是完整快照（含 url/计数/停止原因/时间戳
   assert.equal(row.error, 'timeout');
   assert.ok(row.url.startsWith('https://book.douban.com/'));
   assert.equal(row.media, 'book', '清单行要自带 media，核对目录时不用去猜 key 的含义');
-  assert.equal(row.mode, 'wish', '清单行要自带 mode（读过/想读是两个不同的集合，混了就分不清）');
+  assert.equal(row.mode, row.statusCode, 'mode 与收藏状态码同源（读过/在读/想读是三个不同的集合，混了就分不清）');
+  assert.ok(['wish', 'do', 'collect'].includes(row.statusCode), `mode 必须是三档状态之一：${row.mode}`);
+  assert.ok(row.statusLabel, '清单行要有中文状态词');
   // 清单里每一行必须能被拿去核对 zip 内容：少一个字段（尤其 failedPages）
   // 就等于"这份备份声称自己完整，但没人能验证"
   assert.deepEqual(Object.keys(row).sort(), [
     'added', 'duplicates', 'error', 'failedPages', 'finishedAt', 'items', 'key', 'kind',
-    'label', 'media', 'mode', 'pages', 'startedAt', 'status', 'stoppedBy', 'url',
+    'emptyConfirmed', 'label', 'media', 'mode', 'pages', 'startedAt', 'status', 'statusCode',
+    'statusLabel', 'stoppedBy', 'url',
   ].sort());
 });
 
@@ -687,12 +730,61 @@ await test('J.4 抓取失败原因会写进 README（用户不必解压就能知
   assert.match(text, /HTTP 403|遇到登录验证/);
 });
 
+await test('D.6 某一档本来就是空的：done + items 0，不能谎报失败（第 10 轮 §五）', () => {
+  const empty = { key: 'music-do', status: 'running', pages: 1, items: 0, failedPages: 0, error: '', emptyConfirmed: true };
+  assert.equal(backupTaskOutcome(empty), 'done');
+  const settled = settleBackupTask({ ...empty });
+  assert.equal(settled.status, 'done');
+  assert.equal(settled.items, 0, '条数如实写 0，清单不粉饰');
+});
+
+await test('D.7 零条目但没有"确认是空页"的标记：仍按失败处理（不能把解析改版当成没数据）', () => {
+  const suspicious = { key: 'movie-do', status: 'running', pages: 2, items: 0, failedPages: 0, error: '', emptyConfirmed: false };
+  assert.equal(backupTaskOutcome(suspicious), 'failed', JSON.stringify(backupTaskOutcome(suspicious)));
+  const allFailed = { key: 'movie-do', status: 'running', pages: 2, items: 0, failedPages: 2, error: 'HTTP 403' };
+  assert.equal(backupTaskOutcome(allFailed), 'failed');
+});
+
 console.log('\n--- K. 默认范围与定义只读 ---');
 
-await test('K.1 默认全选 8 类（备份工具的默认值必须是"备全"）', () => {
+await test('K.1 默认全选 11 类（备份工具的默认值必须是"备全"）', () => {
+  // §一-4：默认 = 该类媒体全部状态。零配置也要拿到完整结果，勾选是为了"更少"，不是"更多"。
   const inc = defaultBackupInclude();
-  assert.equal(Object.keys(inc).length, 8);
+  assert.equal(Object.keys(inc).length, 11);
   assert.equal(Object.values(inc).every(Boolean), true);
+});
+
+await test('K.1b 状态选择 → 任务勾选表：认不出的状态词必须回报，空勾选的媒体要能被拦下', () => {
+  const picked = backupIncludeFromStatuses({ book: ['想读', '读过'], movie: ['watching'], music: [] }, { medias: ['book', 'movie', 'music'] });
+  assert.deepEqual(picked.include['book-wish'], true);
+  assert.deepEqual(picked.include['book-do'], false, '没勾在读就不该有在读任务');
+  assert.deepEqual(picked.include['book-collect'], true);
+  assert.deepEqual(picked.include['movie-do'], true, 'movie 的 watching 是"在看"的历史写法，要认');
+  assert.deepEqual(
+    Object.keys(picked.include).filter((k) => k.startsWith('music-')),
+    ['music-wish', 'music-do', 'music-collect'],
+    '音乐三档都在表里，但都是 false'
+  );
+  assert.equal(picked.include['music-wish'], false);
+  assert.deepEqual(picked.empty, ['music'], '一个状态都没勾的媒体要被点名（UI 要据此拦住"开始备份"）');
+  assert.deepEqual(picked.unknown, [], 'watching 属于历史别名，不该被当成脏值');
+  const dirty = backupIncludeFromStatuses({ book: ['已完成'] });
+  assert.equal(dirty.unknown.length, 1, `认不出的状态要回报，不能静默丢：${JSON.stringify(dirty.unknown)}`);
+  assert.equal(dirty.unknown[0].raw, '已完成');
+  // 日记/广播开关照旧生效
+  const quiet = backupIncludeFromStatuses({ book: 'all' }, { note: false, broadcast: false });
+  assert.equal(quiet.include.notes, false);
+  assert.equal(quiet.include.broadcasts, false);
+});
+
+await test('K.1c 备份任务按媒体分组（UI 要能按选中的媒体动态显示对应状态选项）', () => {
+  const groups = backupTasksByMedia();
+  assert.deepEqual(groups.map((g) => g.media), ['book', 'movie', 'music', 'note', 'broadcast']);
+  assert.deepEqual(groups[0].tasks.map((t) => t.label), ['书籍 · 想读', '书籍 · 在读', '书籍 · 读过']);
+  assert.deepEqual(groups[1].tasks.map((t) => t.statusLabel), ['想看', '在看', '看过']);
+  assert.deepEqual(groups[2].tasks.map((t) => t.statusLabel), ['想听', '在听', '听过']);
+  assert.equal(groups[3].tasks.length, 1);
+  assert.equal(groups[4].tasks.length, 1);
 });
 
 await test('K.2 任务定义返回副本：UI 改 label 不会污染下一次备份', () => {
@@ -700,7 +792,7 @@ await test('K.2 任务定义返回副本：UI 改 label 不会污染下一次备
   defs[0].label = '被我改坏了';
   defs[0].status = 'done';
   assert.notEqual(backupTaskDefinitions()[0].label, '被我改坏了');
-  assert.equal(backupTaskDefinitions()[0].key, BACKUP_TASKS.BOOK_COLLECT);
+  assert.equal(backupTaskDefinitions()[0].key, BACKUP_TASKS.BOOK_WISH);
 });
 
 await test('K.3 BACKUP_TASKS 冻结：拼错键名会在写的时候报错而不是静默新增', () => {
@@ -728,7 +820,9 @@ await test('L.2 sourceId 自身含冒号时不能切错（历史格式），非�
 });
 
 await test('L.3 类别名给人看得懂的话（而不是 backup / collect 这种内部标识）', () => {
-  assert.equal(archiveTypeLabel('book', 'collect'), '书籍 · 已标记');
+  assert.equal(archiveTypeLabel('book', 'collect'), '书籍 · 读过', '存档名要用豆瓣的状态词，不要用"已标记"这种内部说法');
+  assert.equal(archiveTypeLabel('movie', 'do'), '电影 · 在看');
+  assert.equal(archiveTypeLabel('music', 'wish'), '音乐 · 想听');
   assert.equal(archiveTypeLabel('backup', 'full'), '一键备份 · 全量');
   assert.equal(archiveTypeLabel('note', 'note'), '日记 · 日记');
   assert.equal(archiveTypeLabel('weird', 'x'), 'weird', '认不出的类别原样显示，不许冒充"未知"');
