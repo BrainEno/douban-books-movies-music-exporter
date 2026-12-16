@@ -6,6 +6,45 @@
 
 ## 第二阶段（进行中，尚未发布）
 
+### 第 10 轮：收藏状态可选（抓取前 + 导出时）与谨慎去重
+
+- 新增 **`src/collection-status.mjs`**：豆瓣收藏状态的唯一真源。内部枚举 `wish / do / collect`
+  ↔ 中文标签（想读·在读·读过 / 想看·在看·看过 / 想听·在听·听过）↔ 豆瓣列表页路径
+  （`/people/<用户>/wish|do|collect`）。历史写法（`reading / watching / to-read / finished / 正在读` …）
+  只用于**读入兼容**，不再作为写出值；认不出的值一律标 `known:false` 交回上层如实报告，
+  **绝不默认成"已完成"或"未知"**。31→39 项单测见 `test_collection_status.mjs`。
+- **抓取前按状态过滤**：一键备份任务表从 8 项扩到 11 项（每类媒体三档状态各自成任务，
+  各自翻页、各自记账、各自失败隔离）。范围对话框按媒体分组给出状态勾选（组内 全选/全不选/反选），
+  一个都不勾时「开始备份」**点不动**并写明原因（`src/dialog.mjs` 新增 `validate` 提交前校验）。
+  没勾的那一档**一个请求都不发**（E2E.80 / E2E.81 断言 `requests` 里根本没有 `/do`）。
+- **导出时再筛**：交付前新增一次「要导出哪些收藏状态」确认（备份链路与单类别链路都有）。
+  筛选只作用于**交付副本**——`filterItemsByCollectionStatus` 返回新数组，`state.items` 与存档键
+  一个字节都不改（E2E.83 逐条验证），且五种格式（JSON / CSV / XLSX / Notion / Obsidian）
+  共用同一份筛后的条目集合，不可能出现"只有某一种漏了筛"。
+  `MANIFEST.json` 新增 `statusFilter {fetch, export, stats}`，README.txt 同步写出"抓了哪些、交付时又筛了什么"。
+- **某一档本来就是空的**不再被误判为抓取失败：解析层区分「结构正常但零条目」与「结构不认识了」，
+  前者 `emptyConfirmed:true` → 任务 `done / 0 条` + README 说明「该收藏状态下没有条目」，
+  后者照旧 `failed` 并写原因（E2E.84 / E2E.85）。
+- **谨慎去重重做**（`src/dedupe.mjs`）：字段分成 **用户数据 / 身份·版本字段 / 描述性元数据** 三类，
+  规则完全不同——用户数据（评分·简评·标记日期·标签）永不被自动覆盖；身份字段只填空不覆盖，
+  打架时报警；描述性元数据允许**更可信的一次抓取**修正旧值（抓取状态更高或同级更新），
+  每次覆盖都进冲突表可审计。新增 `canMergeById()` 硬闸（两侧 ID 不同 → 拒绝合并、两条都留）、
+  `versionKey()` / `versionConflict()`（书看 ISBN·出版社·装帧·版次，影看原始片名·年份，
+  音乐看艺人·介质·唱片数），合并时累积 `statusHistory`。任务书要求的 10 个用例全部落地
+  （`test_dedupe.mjs` §二-1 ~ §二-10，20 → 33 项）。
+- **诊断包隐私层** `src/diagnostic-privacy.mjs`（14 项单测 `test_diagnostic_privacy.mjs`）：
+  cookie / dbcl2 / bid / ck / Authorization / Bearer、手机号、邮箱、我的评分与短评、含用户名的存档键
+  在**入包前**恒定脱敏；日记与广播正文默认移除，需当场勾选才保留；包内自带披露文件
+  （写清"有什么、没什么、改写过什么"）与 `summary.privacy` 隐私账。
+- **夹具来源可机读**：`tests/fixtures/PROVENANCE.json` 逐个登记 40 份夹具是合成的、
+  真实抓包为 0 份；`npm run docs:checklist` 从字段表生成 `docs/REAL_PAGE_CHECKLIST.md`
+  （3×3 状态 × URL、逐媒体字段、交付端逐项的**真机复验清单**，结论栏一律「未验证」，
+  没跑真机就不许写"已验证"）。
+- Notion：`STATUS_VOCABULARY` 改由状态模型生成（补齐 在看 / 在听），
+  每库新增「在读 / 在看 / 在听」筛选视图，状态词不再是只有两档。
+- 存档类别名不再用内部说法：`书籍 · 已标记` → `书籍 · 读过`，`电影 · do` → `电影 · 在看`。
+
+
 - 新增 **真机证据 skill**：`skills/douban-live-evidence/`（`SKILL.md` + 可直接粘贴的
   `PROMPT.md` + `templates/evidence.example.json`）。它把"你在真机跑一次、把证据交回来"
   这件事固化成机器可读契约：evidence 目录形状、逐列填充率、真实豆瓣 DOM 原文、
