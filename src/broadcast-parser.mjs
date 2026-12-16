@@ -305,8 +305,14 @@ export function upgradeImageUrl(url) {
   return s.replace(/\/(small|square|thumb|icon|medium)\//, '/large/');
 }
 
-/** 取文本前剥掉与内容无关的子节点（活动标签、时间、操作按钮、评论计数） */
-const META_NODE_SELECTORS = ['.activity', '.reshared_by', '.created_at', '.lnk-time', 'time', '.actions', '.operate', '.share-status', '.lite-comment'];
+/**
+ * 取文本前剥掉与内容无关的子节点。
+ * 两类：
+ *   1. 豆瓣自己的元信息（活动标签、时间、操作按钮、评论计数）；
+ *   2. **脚本与样式**——真机报告（2026-12-16）里日记正文混进了页面内联 JS，广播条目同样
+ *      可能带（转播卡片里 douban 会塞初始化脚本）。textContent 不看标签，照单全收。
+ */
+const META_NODE_SELECTORS = ['.activity', '.reshared_by', '.created_at', '.lnk-time', 'time', '.actions', '.operate', '.share-status', '.lite-comment', 'script', 'style', 'noscript', 'template'];
 function stripMetaNodes(el) {
   if (!el || typeof el.cloneNode !== 'function') return el ? String(el.textContent || '') : '';
   const clone = el.cloneNode(true);

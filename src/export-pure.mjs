@@ -355,6 +355,54 @@ export function getNotionHeaders(selectedFields, options) {
   );
 }
 
+/**
+ * 方案字段集合与"这一批才存在的专属列"对账（REPORT.md §9 第 5 条）。
+ *
+ * 真机现象：在书影音场景下建的方案（27 字段）拿去导广播，
+ * 广播专属列（活动类型 / 转播来源 / 关联条目 / 广播 ID…）被静默裁掉，
+ * 用户只看到"少了 4 列"，完全不知道是方案干的。
+ *
+ * 规则（刻意保守，绝不覆盖用户的显式选择）：
+ *   · 方案里**提到过**这一组的任意一个字段 → 说明用户对着这组表过态，
+ *     他不要的就是不要，一个都不补；
+ *   · 方案对这一组**只字未提** → 极可能是建方案时这组字段还不存在
+ *     （日记/广播专属列是按本次条目动态加入表头的），于是整组补齐，
+ *     并把补齐了哪些告诉调用方去显示。
+ *
+ * @param {Iterable<string>} profileFields 方案里的字段 id
+ * @param {Iterable<string>} allowedIds 本次真的能导出的字段 id
+ * @param {Array<{label:string, ids:Iterable<string>}>} groups 条件字段组
+ * @returns {{fields:Set<string>, filled:Array<{label:string, ids:string[]}>}}
+ */
+export function reconcileProfileFields(profileFields, allowedIds, groups = []) {
+  const allowed = new Set(allowedIds || []);
+  // declared = 方案自己选的；result = 加上补齐之后的。
+  // 两者必须分开判断：日记组与广播组共用 bodyMarkdown / images 这类 id，
+  // 拿"补齐后"的集合去问"方案提没提过这组"，会让前一组补齐把后一组误判成已表态。
+  const declared = new Set([...(profileFields || [])].filter((id) => allowed.has(id)));
+  const result = new Set(declared);
+  const filled = [];
+  const idSets = groups.map((g) => new Set((g && g.ids) || []));
+  groups.forEach((group, index) => {
+    const ids = [...(group && group.ids ? group.ids : [])].filter((id) => allowed.has(id));
+    if (!ids.length) return;
+    // "有没有表过态"只能看这组**独有**的字段：日记组与广播组共用 bodyMarkdown / images，
+    // 用共享字段判断会让一份日记方案被误读成"用户对广播列也表过态"，
+    // 于是广播列又被静默裁掉 —— 正是要修的那个毛病。
+    const shared = new Set();
+    idSets.forEach((other, j) => {
+      if (j === index) return;
+      for (const id of other) shared.add(id);
+    });
+    const exclusive = ids.filter((id) => !shared.has(id));
+    const probe = exclusive.length ? exclusive : ids;
+    if (probe.some((id) => declared.has(id))) return; // 方案对这组表过态 → 尊重它
+    for (const id of ids) result.add(id);
+    filled.push({ label: group.label || '专属字段', ids });
+  });
+  return { fields: result, filled };
+}
+
 export function validateSelectedFields(selectedFields) {
   if (!selectedFields || selectedFields.size === 0) {
     return {

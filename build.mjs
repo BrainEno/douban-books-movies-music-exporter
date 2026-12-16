@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 
 const SOURCE = 'src/userscript-entry.js';
 const OUTPUT = 'script.js';
+const OUTPUT_USER_JS = 'script.user.js';
 
 async function build() {
   // 读取源文件的 UserScript 头部
@@ -29,6 +30,20 @@ async function build() {
     console.error(`错误：@version (${headerVersion.trim()}) 与 package.json version (${pkg.version}) 不一致`);
     console.error('      发布前请把两者对齐（GreasyFork 以 @version 判断是否有更新）。');
     process.exit(1);
+  }
+
+  // 更新通道（REPORT.md §9 第 4 条）：缺 @updateURL 时脚本管理器根本不会去查新版，
+  // 用户永远停在安装那一刻的版本 —— 修了 bug 也送不出去。构建期守住，防止改头部时手滑删掉。
+  for (const directive of ['@updateURL', '@downloadURL']) {
+    const line = (header.match(new RegExp(`^\\/\\/\\s*${directive}\\s+(\\S+)`, 'm')) || [])[1];
+    if (!line) {
+      console.error(`错误：UserScript 头部缺少 ${directive}（没有它，已安装的用户收不到任何更新）`);
+      process.exit(1);
+    }
+    if (!/^https:\/\/.+\.js$/.test(line)) {
+      console.error(`错误：${directive} 应指向 https 的 .js 产物，实际：${line}`);
+      process.exit(1);
+    }
   }
 
   // 临时创建一个不含 UserScript 头部的文件供 esbuild 处理
@@ -70,8 +85,15 @@ async function build() {
 
     fs.writeFileSync(OUTPUT, finalContent, 'utf-8');
 
+    // 同一份产物再落一个 .user.js 后缀的别名（真机实测，REPORT.md §9 第 6 条）：
+    // 脚本猫只把 **URL 以 .user.js 结尾** 的页面当成"可安装脚本"，
+    // 打开 raw 的 script.js 直链不会弹安装页（Tampermonkey 会弹，所以这条容易被忽略）。
+    // 与其让用户手动另存改名，不如直接把可点的链接放进 README 与 @downloadURL。
+    fs.writeFileSync(OUTPUT_USER_JS, finalContent, 'utf-8');
+
     console.log(`构建完成: ${OUTPUT}`);
     console.log(`文件大小: ${(fs.statSync(OUTPUT).size / 1024).toFixed(2)} KB`);
+    console.log(`别名产物: ${OUTPUT_USER_JS}（脚本猫 / 只认 .user.js 的管理器用它安装与更新）`);
 
     // 验证构建产物不包含 ESM import（判定逻辑在 src/build-guard.mjs，可单测）
     // 旧写法是 includes('from ')，会被 `const from = ...` 这类普通代码误触发，

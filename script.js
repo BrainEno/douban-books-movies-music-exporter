@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.3.0
+// @version      2.4.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -13,6 +13,14 @@
 // @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
+// 更新通道（REPORT.md §9 第 4 条）：没有 @updateURL 时，脚本猫/Tampermonkey 只会停在
+// 安装那一刻的版本 —— 用户永远收不到修复，README 里的新版本特性也就成了空话。
+// 这里指向仓库 main 分支的 raw 产物：URL 不随版本变化，脚本管理器拉回来后靠
+// @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
+// 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
+// 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
+// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -266,6 +274,28 @@ var doubanExporter = (() => {
       options && options.columnLabels
     );
   }
+  function reconcileProfileFields(profileFields, allowedIds, groups = []) {
+    const allowed = new Set(allowedIds || []);
+    const declared = new Set([...profileFields || []].filter((id) => allowed.has(id)));
+    const result = new Set(declared);
+    const filled = [];
+    const idSets = groups.map((g) => new Set(g && g.ids || []));
+    groups.forEach((group, index) => {
+      const ids = [...group && group.ids ? group.ids : []].filter((id) => allowed.has(id));
+      if (!ids.length) return;
+      const shared = /* @__PURE__ */ new Set();
+      idSets.forEach((other, j) => {
+        if (j === index) return;
+        for (const id of other) shared.add(id);
+      });
+      const exclusive = ids.filter((id) => !shared.has(id));
+      const probe = exclusive.length ? exclusive : ids;
+      if (probe.some((id) => declared.has(id))) return;
+      for (const id of ids) result.add(id);
+      filled.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids });
+    });
+    return { fields: result, filled };
+  }
   function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
       return {
@@ -454,6 +484,37 @@ var doubanExporter = (() => {
   // src/note-parser.mjs
   var NODE_TYPE_ELEMENT = 1;
   var NODE_TYPE_TEXT = 3;
+  var NON_CONTENT_TAGS = ["script", "style", "noscript", "template"];
+  var NON_CONTENT_SELECTOR = NON_CONTENT_TAGS.join(", ");
+  function visibleText(node) {
+    if (!node) return "";
+    if (node.nodeType === NODE_TYPE_TEXT) return node.textContent || "";
+    if (node.nodeType !== NODE_TYPE_ELEMENT) return "";
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return "";
+    let out = "";
+    const kids = node.childNodes || [];
+    for (let i = 0; i < kids.length; i += 1) out += visibleText(kids[i]);
+    return out;
+  }
+  function withoutNonContentNodes(el) {
+    if (!el || typeof el.cloneNode !== "function") return el;
+    let clone;
+    try {
+      clone = el.cloneNode(true);
+    } catch (_) {
+      return el;
+    }
+    try {
+      const bad = clone.querySelectorAll(NON_CONTENT_SELECTOR);
+      for (let i = 0; i < bad.length; i += 1) {
+        const node = bad[i];
+        if (node.parentNode) node.parentNode.removeChild(node);
+      }
+    } catch (_) {
+    }
+    return clone;
+  }
   function qs(selector, root = globalThis.document) {
     return root.querySelector(selector);
   }
@@ -483,6 +544,7 @@ var doubanExporter = (() => {
       }
       if (node.nodeType !== NODE_TYPE_ELEMENT) return;
       const tag = node.tagName ? node.tagName.toLowerCase() : "";
+      if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return;
       const isBlock = /^(p|h[1-6]|div|li|blockquote|pre|hr|section|article)$/.test(tag);
       if (paraTags.has(tag) && lines.length > 0) {
         const last = lines[lines.length - 1];
@@ -495,27 +557,27 @@ var doubanExporter = (() => {
       }
       switch (tag) {
         case "h1":
-          lines.push(`# ${node.textContent.trim()}
+          lines.push(`# ${visibleText(node).trim()}
 `);
           break;
         case "h2":
-          lines.push(`## ${node.textContent.trim()}
+          lines.push(`## ${visibleText(node).trim()}
 `);
           break;
         case "h3":
-          lines.push(`### ${node.textContent.trim()}
+          lines.push(`### ${visibleText(node).trim()}
 `);
           break;
         case "h4":
-          lines.push(`#### ${node.textContent.trim()}
+          lines.push(`#### ${visibleText(node).trim()}
 `);
           break;
         case "h5":
-          lines.push(`##### ${node.textContent.trim()}
+          lines.push(`##### ${visibleText(node).trim()}
 `);
           break;
         case "h6":
-          lines.push(`###### ${node.textContent.trim()}
+          lines.push(`###### ${visibleText(node).trim()}
 `);
           break;
         case "p":
@@ -554,6 +616,8 @@ var doubanExporter = (() => {
               const collect = (n) => {
                 if (n.nodeType === NODE_TYPE_TEXT) inner.push(n.textContent);
                 else if (n.nodeType === NODE_TYPE_ELEMENT) {
+                  const t = n.tagName ? n.tagName.toLowerCase() : "";
+                  if (NON_CONTENT_TAGS.indexOf(t) >= 0) return;
                   for (const c of n.childNodes) collect(c);
                 }
               };
@@ -900,8 +964,8 @@ var doubanExporter = (() => {
     const embeddedLinks = [];
     if (contentEl) {
       contentContainerFound = true;
-      bodyHtml = contentEl.innerHTML || "";
-      bodyMarkdown = elementToMarkdown(contentEl) || "";
+      bodyHtml = withoutNonContentNodes(contentEl).innerHTML || "";
+      bodyMarkdown = elementToMarkdown(withoutNonContentNodes(contentEl)) || "";
       const imgEls = qsa("img", contentEl);
       for (const img of imgEls) {
         const src = img.getAttribute("src") || img.getAttribute("data-src") || img.getAttribute("data-original") || "";
@@ -1230,7 +1294,7 @@ var doubanExporter = (() => {
     if (!s) return "";
     return s.replace(/\/(small|square|thumb|icon|medium)\//, "/large/");
   }
-  var META_NODE_SELECTORS = [".activity", ".reshared_by", ".created_at", ".lnk-time", "time", ".actions", ".operate", ".share-status", ".lite-comment"];
+  var META_NODE_SELECTORS = [".activity", ".reshared_by", ".created_at", ".lnk-time", "time", ".actions", ".operate", ".share-status", ".lite-comment", "script", "style", "noscript", "template"];
   function stripMetaNodes(el) {
     if (!el || typeof el.cloneNode !== "function") return el ? String(el.textContent || "") : "";
     const clone = el.cloneNode(true);
@@ -2986,6 +3050,9 @@ var doubanExporter = (() => {
           continue;
         }
         const p = res.profile;
+        for (const issue of res.issues || []) {
+          state.issues.push(`${issue}:${p.id}`);
+        }
         if (p.id === DEFAULT_PROFILE_ID) continue;
         if (seen.has(p.id)) {
           state.issues.push(`duplicate-id:${p.id}`);
@@ -2994,7 +3061,9 @@ var doubanExporter = (() => {
         seen.add(p.id);
         state.profiles.push(p);
       }
-      if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) state.issues.push("schema-version");
+      if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) {
+        state.issues.push("container-version");
+      }
       const activeId = typeof data.activeId === "string" && seen.has(data.activeId) ? data.activeId : DEFAULT_PROFILE_ID;
       if (typeof data.activeId === "string" && data.activeId !== activeId) state.issues.push("active-missing");
       state.activeId = activeId;
@@ -3657,7 +3726,10 @@ var doubanExporter = (() => {
     malformed: "\u504F\u597D\u91CC\u7684\u65B9\u6848\u6570\u636E\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u88AB\u522B\u7684\u6269\u5C55\u6539\u8FC7\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
     "read-error": "\u6D4F\u89C8\u5668\u5B58\u50A8\u8BFB\u4E0D\u4E86\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
     "no-storage": "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
-    "schema-version": "\u65B9\u6848\u6570\u636E\u7ED3\u6784\u5DF2\u5347\u7EA7\uFF0C\u65E7\u5185\u5BB9\u6309\u9ED8\u8BA4\u5904\u7406\u3002",
+    // 单条方案自己的 profileVersion 过期：字段/格式/范围/时间真的被回退成"不限"了
+    "schema-version": "\u6709\u65B9\u6848\u7684\u5B58\u6863\u7248\u672C\u8FC7\u65E7\uFF0C\u5176\u5B57\u6BB5/\u683C\u5F0F\u5DF2\u6309\u9ED8\u8BA4\u53E3\u5F84\u56DE\u9000\u3002",
+    // 只是存档外壳（容器）的版本号不同：内容仍然按存档原样生效，别说"按默认处理"那种假话
+    "container-version": "\u65B9\u6848\u5B58\u6863\u7248\u672C\u4E0E\u5F53\u524D\u811A\u672C\u4E0D\u540C\uFF0C\u5DF2\u6309\u5B58\u6863\u91CC\u80FD\u8BC6\u522B\u7684\u5185\u5BB9\u7EE7\u7EED\u3002",
     "active-missing": "\u4E0A\u6B21\u9009\u4E2D\u7684\u65B9\u6848\u5DF2\u4E0D\u5B58\u5728\uFF0C\u5DF2\u5207\u56DE\u9ED8\u8BA4\u65B9\u6848\u3002",
     "write-error": "\u65B9\u6848\u6CA1\u80FD\u4FDD\u5B58\uFF08\u6D4F\u89C8\u5668\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002"
   };
@@ -3743,8 +3815,11 @@ var doubanExporter = (() => {
       const context = ctx();
       const detail = describeProfile(profile, context);
       const head = profile && profile.id === DEFAULT_PROFILE_ID ? `\u5185\u7F6E\u9ED8\u8BA4 \xB7 ${detail}` : detail;
-      const issues = issueText(store.read().issues);
-      return issues.length ? `${head}\uFF5C${issues[0]}` : head;
+      const rawIssues = store.read().issues || [];
+      const fellBack = profile ? rawIssues.some((i) => String(i).split(":")[0] === "schema-version" && String(i).split(":")[1] === String(profile.id)) : false;
+      const issues = issueText(rawIssues);
+      const tail = issues.length ? `\uFF5C${issues[0]}` : "";
+      return `${head}${fellBack ? "\uFF5C\u672C\u65B9\u6848\u5DF2\u56DE\u9000\u4E3A\u9ED8\u8BA4\u53E3\u5F84" : ""}${tail}`;
     }
     function renderBar(container) {
       const context = ctx();
@@ -3816,6 +3891,71 @@ var doubanExporter = (() => {
       container.appendChild(wrap);
       return { refresh, wrap };
     }
+    function saveRun(run2, name) {
+      if (!run2 || typeof run2 !== "object") return { ok: false, reason: "no-run" };
+      try {
+        const res = store.save({ ...run2, name: String(name || "").trim() || "\u672A\u547D\u540D\u65B9\u6848" }, {
+          allowedFieldIds: fieldIds(),
+          allowedFormats: formatKeys(),
+          allowedTasks: taskKeys()
+        });
+        if (!res || res.ok === false) return res || { ok: false, reason: "unknown" };
+        changed();
+        return res;
+      } catch (error) {
+        return { ok: false, reason: "throw", message: String(error && error.message || error) };
+      }
+    }
+    function saveRunMessage(res) {
+      if (res && res.ok !== false) return `\u5DF2\u4FDD\u5B58\u65B9\u6848\u300C${res.name}\u300D`;
+      if (res && res.reason === "quota-count") return `\u65B9\u6848\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08${res.max}\uFF09`;
+      return "\u65B9\u6848\u4FDD\u5B58\u5931\u8D25\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002";
+    }
+    function createInlineSaveRow(options = {}) {
+      const container = doc.createElement("details");
+      container.setAttribute("data-dbx-inline-save-box", "1");
+      container.style.cssText = "margin-top:10px;font-size:12px;color:#666;";
+      const summary = doc.createElement("summary");
+      summary.textContent = "\u628A\u8FD9\u6B21\u7684\u52FE\u9009\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848\u2026";
+      summary.style.cssText = "cursor:pointer;color:#1d7f4f;font-size:12px;outline:none;";
+      const body = doc.createElement("div");
+      body.style.cssText = "margin-top:8px;display:flex;flex-direction:column;gap:6px;";
+      const hint = doc.createElement("div");
+      hint.textContent = "\u65B9\u6848\u4F1A\u8BB0\u4F4F\uFF1A\u5B57\u6BB5\u3001\u683C\u5F0F\u3001\u7C7B\u522B\u3001\u65F6\u95F4\u8303\u56F4\u3001\u662F\u5426\u8865\u6293\u8BE6\u60C5\u9875\u3001\u5217\u540D\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002";
+      hint.style.cssText = "color:#888;line-height:1.5;";
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.maxLength = 40;
+      input.placeholder = "\u65B9\u6848\u540D\uFF0C\u4F8B\u5982\uFF1A\u8F7B\u91CF\u5F52\u6863\uFF08\u53EA\u8981\u6807\u9898+\u8BC4\u5206\uFF0C\u51FA CSV\uFF09";
+      input.style.cssText = "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;";
+      const actions = doc.createElement("div");
+      actions.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;";
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "\u4FDD\u5B58\u4E3A\u65B9\u6848";
+      saveBtn.setAttribute("data-dbx-inline-save", "1");
+      saveBtn.style.cssText = "padding:5px 12px;border:1px solid #1d7f4f;border-radius:4px;background:#f2f9f5;color:#1d7f4f;font-size:12px;cursor:pointer;";
+      const status = doc.createElement("span");
+      status.setAttribute("data-dbx-inline-save-status", "1");
+      status.style.cssText = "font-size:12px;color:#888;";
+      saveBtn.addEventListener("click", () => {
+        const res = saveRun(typeof options.getRun === "function" ? options.getRun() : null, input.value);
+        status.textContent = saveRunMessage(res);
+        status.style.color = res && res.ok === false ? "#c0392b" : "#1d7f4f";
+        if (res && res.ok !== false) {
+          input.value = "";
+          if (options.onSaved) options.onSaved(res);
+        }
+      });
+      actions.appendChild(saveBtn);
+      actions.appendChild(status);
+      body.appendChild(hint);
+      body.appendChild(input);
+      body.appendChild(actions);
+      container.appendChild(summary);
+      container.appendChild(body);
+      return { container, status, input, saveBtn };
+    }
     function promptSaveAs(run2, onDone) {
       const input = doc.createElement("input");
       input.type = "text";
@@ -3827,7 +3967,7 @@ var doubanExporter = (() => {
       hint.textContent = "\u65B9\u6848\u4F1A\u8BB0\u4F4F\uFF1A\u5B57\u6BB5\u3001\u683C\u5F0F\u3001\u7C7B\u522B\u3001\u65F6\u95F4\u8303\u56F4\u3001\u662F\u5426\u8865\u6293\u8BE6\u60C5\u9875\u3001\u5217\u540D\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002";
       openDialog(doc, {
         title: "\u628A\u8FD9\u6B21\u7684\u52FE\u9009\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848",
-        description: "\u53D6\u6D88\u9632\u4EC0\u4E48\u90FD\u4E0D\u6539\u3002",
+        description: "\u53D6\u6D88\u5219\u4EC0\u4E48\u90FD\u4E0D\u6539\u3002",
         contentNodes: [hint, input],
         backdrop: "none",
         actions: [
@@ -3839,18 +3979,13 @@ var doubanExporter = (() => {
             if (onDone) onDone(null);
             return;
           }
-          const res = store.save({ ...run2, name: input.value || "\u672A\u547D\u540D\u65B9\u6848" }, {
-            allowedFieldIds: fieldIds(),
-            allowedFormats: formatKeys(),
-            allowedTasks: taskKeys()
-          });
+          const res = saveRun(run2, input.value);
           if (!res || res.ok === false) {
-            notice(res && res.reason === "quota-count" ? `\u65B9\u6848\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08${res.max}\uFF09` : "\u65B9\u6848\u4FDD\u5B58\u5931\u8D25\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002");
+            notice(saveRunMessage(res));
             if (onDone) onDone(null);
             return;
           }
-          notice(`\u5DF2\u4FDD\u5B58\u65B9\u6848\u300C${res.name}\u300D`);
-          changed();
+          notice(saveRunMessage(res));
           if (onDone) onDone(res);
         }
       });
@@ -4074,6 +4209,9 @@ var doubanExporter = (() => {
       openManager,
       openLabels,
       promptSaveAs,
+      saveRun,
+      saveRunMessage,
+      createInlineSaveRow,
       activePlan,
       summaryText,
       /** 导出层用：把方案变成 {fields, formats, tasks, time, enrich, columnLabels, notes} */
@@ -4724,6 +4862,294 @@ var doubanExporter = (() => {
     };
   }
 
+  // src/obsidian-builder.mjs
+  var OBSIDIAN_ROOT_FOLDER = "Douban";
+  var OBSIDIAN_CATEGORY = {
+    book: { folder: "\u4E66", label: "\u4E66", baseName: "\u8C46\u74E3\u4E66\u7C4D" },
+    movie: { folder: "\u5F71", label: "\u5F71", baseName: "\u8C46\u74E3\u5F71\u89C6" },
+    music: { folder: "\u97F3", label: "\u97F3", baseName: "\u8C46\u74E3\u97F3\u4E50" }
+  };
+  function escapeObsidianInline(text) {
+    const str = String(text || "");
+    return str.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]").replace(/[*_`~]/g, "\\$&").replace(/\|/g, "\\|").replace(/^([ \t]*)#/gm, "$1\\#").replace(/<(?=[A-Za-z/!])/g, "&lt;");
+  }
+  function toSingleLine(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+  function renderStarRating(value, { scale = 5 } = {}) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const onScale = scale === 10 ? num / 2 : num;
+    const filled = Math.max(1, Math.min(5, Math.round(onScale)));
+    return "\u2605".repeat(filled) + "\u2606".repeat(5 - filled);
+  }
+  function toNumberOrNull(value) {
+    if (value === void 0 || value === null || value === "") return null;
+    const num = Number(String(value).replace(/[^\d.]/g, ""));
+    return Number.isFinite(num) ? num : null;
+  }
+  function toYearOrNull(value) {
+    const match = String(value || "").match(/\d{4}/);
+    return match ? Number(match[0]) : null;
+  }
+  function toListOrNull(value) {
+    if (value === void 0 || value === null || value === "") return null;
+    if (Array.isArray(value)) {
+      const arr2 = value.map((v) => toSingleLine(v && v.name ? v.name : v)).filter(Boolean);
+      return arr2.length ? arr2 : null;
+    }
+    const arr = String(value).split(/[;/；、|]/).map((s) => toSingleLine(s)).filter(Boolean);
+    return arr.length ? arr : null;
+  }
+  var OBSIDIAN_FIELD_MAP = [
+    { id: "status", prop: "status", label: "\u6807\u8BB0\u72B6\u6001", group: "mine" },
+    { id: "myRating", prop: "my_rating", label: "\u6211\u7684\u8BC4\u5206", group: "mine", kind: "rating5" },
+    { id: "markedAt", prop: "marked_at", label: "\u6807\u8BB0\u65E5\u671F", group: "mine", kind: "dateish" },
+    { id: "doubanRating", prop: "douban_rating", label: "\u8C46\u74E3\u8BC4\u5206", group: "meta", kind: "rating10" },
+    { id: "creators", prop: "creators", label: "\u521B\u4F5C\u8005", group: "meta", kind: "list" },
+    { id: "author", prop: "author", label: "\u4F5C\u8005", group: "meta", kind: "list" },
+    { id: "countryOrRegion", prop: "country_or_region", label: "\u56FD\u5BB6/\u5730\u533A", group: "meta" },
+    { id: "year", prop: "year", label: "\u5E74\u4EFD", group: "meta", kind: "year" },
+    { id: "dateText", prop: "date_text", label: "\u53D1\u884C/\u51FA\u7248\u65E5\u671F", group: "meta" },
+    { id: "publisherOrStudio", prop: "publisher_or_studio", label: "\u51FA\u7248\u793E/\u5236\u7247/\u5382\u724C", group: "meta" },
+    { id: "genre", prop: "genre", label: "\u6D41\u6D3E/\u7C7B\u578B", group: "meta", kind: "list" },
+    { id: "identifier", prop: "identifier", label: "ISBN/\u6761\u5F62\u7801/IMDb", group: "meta" },
+    { id: "price", prop: "price", label: "\u5B9A\u4EF7", group: "meta" },
+    { id: "comment", prop: "my_comment", label: "\u7B80\u8BC4", group: "section", kind: "section" },
+    { id: "summary", prop: "summary", label: "\u5185\u5BB9\u7B80\u4ECB", group: "section", kind: "section" }
+    // title / mediaType / subjectId / link / rawInfo / fetchStatus / fetchError / encodingStatus
+    // 不进这张表：它们分别由文件名、目录、douban_id、douban_url、正文、
+    // 以及 .json 产物承担，重复写进 YAML 只会变成用户抱怨的那种冗余。
+  ];
+  var OBSIDIAN_PROP_LABELS = (() => {
+    const map = {};
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      map[f.prop] = f.label;
+    });
+    map.file_name = "\u6807\u9898";
+    map.douban_id = "\u8C46\u74E3\u6761\u76EE ID";
+    map.douban_url = "\u8C46\u74E3\u94FE\u63A5";
+    return map;
+  })();
+  function obsidianSafeFileBase(title, fallback) {
+    const cleaned = String(title || "").replace(/[#^[\]|]/g, " ").replace(/\s+/g, " ").trim();
+    return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fallback || "\u672A\u547D\u540D\u6761\u76EE" });
+  }
+  function buildSubjectObsidianFile(item, options = {}) {
+    const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
+    const fields = options.fields instanceof Set ? options.fields : null;
+    const mediaType = resolveItemMediaType(item) || "other";
+    const category = OBSIDIAN_CATEGORY[mediaType];
+    const title = toSingleLine(item.title) || `\u672A\u547D\u540D\u6761\u76EE${options.index !== void 0 ? ` ${options.index + 1}` : ""}`;
+    const base = obsidianSafeFileBase(title, category ? `${category.label}\u6761\u76EE` : "\u6761\u76EE");
+    const used = options.usedNames || null;
+    let unique = base;
+    if (used) {
+      const key = `${category ? category.folder : "\u5176\u4ED6"}/${base.toLowerCase()}`;
+      const seen = used.get(key) || 0;
+      used.set(key, seen + 1);
+      if (seen > 0) unique = `${base}-${String(item.subjectId || seen + 1)}`;
+    }
+    const folder = `${OBSIDIAN_ROOT_FOLDER}/${category ? category.folder : "\u5176\u4ED6"}`;
+    const fileName = `${folder}/${unique}.md`;
+    const props = [];
+    const push = (prop, value, raw) => {
+      if (value === null || value === void 0 || value === "") return;
+      props.push({ prop, line: raw || `${prop}: ${yamlSerializeString(String(value))}` });
+    };
+    const pushList = (prop, value) => {
+      const list = toListOrNull(value);
+      if (!list) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+    };
+    push("title", title);
+    push("media_type", mediaType);
+    push("douban_id", String(item.subjectId || ""));
+    push("douban_url", item.link || "");
+    const usedProps = [];
+    const want = (id) => !fields || fields.has(id);
+    const addNumber = (prop, value) => {
+      const num = toNumberOrNull(value);
+      if (num === null) return;
+      props.push({ prop, line: `${prop}: ${num}` });
+      usedProps.push(prop);
+    };
+    const addList = (prop, value) => {
+      const list = toListOrNull(value);
+      if (!list) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+      usedProps.push(prop);
+    };
+    const addText = (prop, value) => {
+      const text = toSingleLine(value);
+      if (!text) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeString(text)}` });
+      usedProps.push(prop);
+    };
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      if (!want(f.id) || f.kind === "section") return;
+      const value = item[f.id];
+      if (value === void 0 || value === null || value === "") return;
+      if (f.kind === "list") addList(f.prop, value);
+      else if (f.kind === "rating5" || f.kind === "rating10") addNumber(f.prop, value);
+      else if (f.kind === "year") {
+        const y = toYearOrNull(value);
+        if (y === null) return;
+        props.push({ prop: f.prop, line: `${f.prop}: ${y}` });
+        usedProps.push(f.prop);
+      } else addText(f.prop, value);
+    });
+    if (want("cover") && item.cover) {
+      push("cover", String(item.cover));
+      usedProps.push("cover");
+    }
+    const tags = ["douban"];
+    if (category) tags.push(`douban/${category.folder}`);
+    const statusTag = toSingleLine(item.status || "").replace(/\s+/g, "");
+    if (statusTag) tags.push(`douban/${statusTag}`);
+    props.push({ prop: "tags", line: `tags: ${yamlSerializeArray(tags)}` });
+    usedProps.push("tags");
+    push("export_source", "douban-books-movies-music-exporter");
+    push("export_time", now);
+    const lines = [];
+    lines.push("---");
+    props.forEach((p) => lines.push(p.line));
+    lines.push("---");
+    lines.push("");
+    lines.push(`# ${escapeObsidianInline(title)}`);
+    lines.push("");
+    if (want("cover") && item.cover) {
+      lines.push(`![\u5C01\u9762](${item.cover})`);
+      lines.push("");
+    }
+    if (item.fetchStatus === "failed") {
+      lines.push(`> [!warning] \u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25`);
+      if (item.fetchError) lines.push(`> ${escapeObsidianInline(toSingleLine(item.fetchError))}`);
+      lines.push("");
+    }
+    const mine = [];
+    const meta = [];
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      if (!want(f.id) || f.kind === "section") return;
+      const value = item[f.id];
+      if (value === void 0 || value === null || value === "") return;
+      let display = "";
+      if (f.kind === "rating5") {
+        const num = toNumberOrNull(value);
+        display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num)} ${num}/5`;
+      } else if (f.kind === "rating10") {
+        const num = toNumberOrNull(value);
+        display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num, { scale: 10 })} ${num}/10`;
+      } else if (f.kind === "list" || f.kind === "year" || f.kind === "dateish") {
+        display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join("\u3001") : value));
+      } else {
+        display = escapeObsidianInline(toSingleLine(value));
+      }
+      if (!display) return;
+      const row = `> - ${f.label}\uFF1A${display}`;
+      if (f.group === "mine") mine.push(row);
+      else if (f.group === "meta") meta.push(row);
+    });
+    if (mine.length) {
+      lines.push("> [!note] \u6211\u7684\u8BB0\u5F55");
+      mine.forEach((l) => lines.push(l));
+      lines.push("");
+    }
+    if (meta.length) {
+      lines.push("## \u6761\u76EE\u4FE1\u606F");
+      lines.push("");
+      meta.forEach((l) => lines.push(l.replace(/^> - /, "- ")));
+      lines.push("");
+    }
+    if (want("comment") && toSingleLine(item.comment)) {
+      lines.push("## \u6211\u7684\u7B80\u8BC4");
+      lines.push("");
+      lines.push(`> ${escapeObsidianInline(item.comment).replace(/\n/g, "\n> ")}`);
+      lines.push("");
+    }
+    if (want("summary") && toSingleLine(item.summary)) {
+      lines.push("## \u5185\u5BB9\u7B80\u4ECB");
+      lines.push("");
+      lines.push(escapeObsidianInline(item.summary));
+      lines.push("");
+    }
+    lines.push("---");
+    lines.push("");
+    lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u6761\u8BB0\u5F55](${item.link})` : `\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210`);
+    lines.push("");
+    return { fileName, content: lines.join("\n"), mediaType, props: usedProps };
+  }
+  var BASE_COLUMN_ORDER = [
+    "file.name",
+    "status",
+    "my_rating",
+    "douban_rating",
+    "creators",
+    "author",
+    "year",
+    "country_or_region",
+    "publisher_or_studio",
+    "genre",
+    "marked_at",
+    "date_text"
+  ];
+  function buildObsidianBaseFile(mediaType, info = {}) {
+    const category = OBSIDIAN_CATEGORY[mediaType];
+    if (!category) return "";
+    const seen = new Set(info.props || []);
+    const columns = BASE_COLUMN_ORDER.filter((c) => c === "file.name" || seen.has(c));
+    const displayNames = {};
+    columns.forEach((c) => {
+      if (c === "file.name") return;
+      const label = OBSIDIAN_PROP_LABELS[c];
+      if (label) displayNames[c] = label;
+    });
+    const coverOk = (info.props || []).includes("cover");
+    const lines = [];
+    lines.push("# \u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u81EA\u52A8\u751F\u6210 \u2014\u2014 Obsidian 1.9+ \u7684 Bases \u89C6\u56FE");
+    lines.push("# \u653E\u5728 vault \u91CC\u4EFB\u610F\u4F4D\u7F6E\u90FD\u80FD\u7528\uFF1A\u4E0B\u9762\u7684\u7B5B\u9009\u8D70 media_type \u5C5E\u6027\uFF0C\u4E0D\u4F9D\u8D56\u76EE\u5F55\u540D\u3002");
+    lines.push(`# \u53CC\u51FB\u672C\u6587\u4EF6\u5C31\u662F\u300C\u8C46\u74E3${category.label}\u300D\u7684\u8868\u683C\u754C\u9762\u3002`);
+    lines.push("");
+    lines.push("filters:");
+    lines.push("  and:");
+    lines.push(`    - 'media_type == "${mediaType}"'`);
+    if (Object.keys(displayNames).length) {
+      lines.push("properties:");
+      Object.entries(displayNames).forEach(([prop, label]) => {
+        lines.push(`  ${prop}:`);
+        lines.push(`    displayName: ${yamlSerializeString(label)}`);
+      });
+    }
+    lines.push("views:");
+    lines.push("  - type: table");
+    lines.push("    name: \u5168\u90E8");
+    lines.push("    order:");
+    columns.forEach((c) => lines.push(`      - ${c}`));
+    if (seen.has("my_rating")) {
+      lines.push("    summaries:");
+      lines.push("      my_rating: Average");
+    }
+    if (seen.has("status")) {
+      lines.push("  - type: table");
+      lines.push("    name: \u6309\u72B6\u6001\u5206\u7EC4");
+      lines.push("    groupBy:");
+      lines.push("      property: status");
+      lines.push("      direction: ASC");
+      lines.push("    order:");
+      columns.forEach((c) => lines.push(`      - ${c}`));
+    }
+    lines.push("  - type: cards");
+    lines.push("    name: \u5C01\u9762\u5899");
+    lines.push("    order:");
+    lines.push("      - file.name");
+    if (coverOk) lines.push("      - cover");
+    ["my_rating", "douban_rating", "status"].forEach((c) => {
+      if (columns.includes(c)) lines.push(`      - ${c}`);
+    });
+    lines.push("");
+    return lines.join("\n");
+  }
+
   // src/export-builder.mjs
   var EXPORT_FORMATS = {
     ALL: "all",
@@ -4736,78 +5162,42 @@ var doubanExporter = (() => {
     // 交付需求（打印、发给别人、粘进公众号/飞书后台）在原来的 5 种格式里没人做"。
     DOCX: "docx"
   };
-  function buildObsidianMd(items) {
-    const escapeMd = (text) => String(text || "").replace(/[`*_~\[\]()#+!{}>.<\\-]/g, "\\$&");
-    const now = (/* @__PURE__ */ new Date()).toISOString();
+  function buildObsidianMd(items, options = {}) {
+    const escapeMd = escapeObsidianInline;
+    const fields = options.fields instanceof Set ? options.fields : null;
+    const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
     const noteItems = items.filter(isNoteItem);
     const broadcastItems = items.filter(isBroadcastItem);
     const otherItems = items.filter((item) => !isNoteItem(item) && !isBroadcastItem(item));
     const files = [];
     if (otherItems.length > 0) {
-      const lines = [
-        "# \u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA",
-        "",
-        `\u5BFC\u51FA\u751F\u6210\u65F6\u95F4\uFF1A${now}`,
-        `\u6761\u76EE\u603B\u6570\uFF1A${otherItems.length}`,
-        "",
-        "---",
-        ""
-      ];
+      const usedNames = /* @__PURE__ */ new Map();
+      const propsByMedia = /* @__PURE__ */ new Map();
       otherItems.forEach((item, index) => {
-        const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u6761\u76EE") || `\u6761\u76EE ${index + 1}`;
-        lines.push(`## [[${safeTitle}]]`);
-        lines.push("");
-        lines.push("---");
-        lines.push(`\u7C7B\u578B\uFF1A${resolveItemMediaType(item)}`);
-        lines.push(`\u6807\u8BB0\u72B6\u6001\uFF1A${item.status || ""}`);
-        lines.push(`\u521B\u4F5C\u8005\uFF1A${item.creators || item.author || ""}`);
-        if (item.author) lines.push(`\u4F5C\u8005\uFF1A${item.author}`);
-        if (item.countryOrRegion) lines.push(`\u56FD\u5BB6/\u5730\u533A\uFF1A${item.countryOrRegion}`);
-        if (item.doubanRating) lines.push(`\u8C46\u74E3\u8BC4\u5206\uFF1A${item.doubanRating}`);
-        if (item.myRating) lines.push(`\u6211\u7684\u8BC4\u5206\uFF1A${item.myRating}`);
-        if (item.markedAt) lines.push(`\u6807\u8BB0\u65E5\u671F\uFF1A${item.markedAt}`);
-        if (item.dateText) lines.push(`\u53D1\u884C/\u51FA\u7248\u65E5\u671F\uFF1A${item.dateText}`);
-        if (item.year) lines.push(`\u5E74\u4EFD\uFF1A${item.year}`);
-        if (item.publisherOrStudio) lines.push(`\u51FA\u7248\u793E/\u5236\u7247\u5730\u533A/\u5382\u724C\uFF1A${item.publisherOrStudio}`);
-        if (item.identifier) lines.push(`ISBN/\u6761\u5F62\u7801/IMDb\uFF1A${item.identifier}`);
-        if (item.isbn) lines.push(`ISBN\uFF1A${item.isbn}`);
-        if (item.genre) lines.push(`\u6D41\u6D3E/\u7C7B\u578B\uFF1A${item.genre}`);
-        if (item.price) lines.push(`\u5B9A\u4EF7\uFF1A${item.price}`);
-        if (item.subjectId) lines.push(`\u8C46\u74E3\u6761\u76EE ID\uFF1A${item.subjectId}`);
-        if (item.link) lines.push(`\u8C46\u74E3\u94FE\u63A5\uFF1A${item.link}`);
-        if (item.cover) lines.push(`\u5C01\u9762\uFF1A![${safeTitle}](${item.cover})`);
-        if (item.fetchStatus) lines.push(`\u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus}`);
-        if (item.fetchError) lines.push(`\u6293\u53D6\u9519\u8BEF\uFF1A${item.fetchError}`);
-        lines.push("");
-        lines.push("---");
-        lines.push("");
-        if (item.comment) {
-          lines.push("### \u7B80\u8BC4");
-          lines.push("");
-          lines.push(escapeMd(item.comment));
-          lines.push("");
-        }
-        if (item.summary) {
-          lines.push("### \u6458\u8981");
-          lines.push("");
-          lines.push(escapeMd(item.summary));
-          lines.push("");
-        }
-        if (item.rawInfo && Object.keys(item.rawInfo).length > 0) {
-          lines.push("### \u539F\u59CB\u4FE1\u606F");
-          lines.push("");
-          lines.push("```json");
-          lines.push(JSON.stringify(item.rawInfo, null, 2));
-          lines.push("```");
-          lines.push("");
-        }
-        lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u4E66\u5F71\u97F3 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-        lines.push("");
-        lines.push("---");
-        lines.push("");
+        const file = buildSubjectObsidianFile(item, { index, now, fields, usedNames });
+        files.push({
+          fileName: file.fileName,
+          content: file.content,
+          mimeType: "text/markdown;charset=utf-8;"
+        });
+        const merged = propsByMedia.get(file.mediaType) || [];
+        file.props.forEach((prop) => {
+          if (!merged.includes(prop)) merged.push(prop);
+        });
+        propsByMedia.set(file.mediaType, merged);
       });
-      const fileName = `douban-other-${now.replace(/[:.-]/g, "")}.obsidian.md`;
-      files.push({ fileName, content: lines.join("\n") });
+      propsByMedia.forEach((props, mediaType) => {
+        const category = OBSIDIAN_CATEGORY[mediaType];
+        if (!category) return;
+        const content = buildObsidianBaseFile(mediaType, { props });
+        if (!content) return;
+        files.push({
+          // .base 与条目目录同级，解压后天然在一起
+          fileName: `${OBSIDIAN_ROOT_FOLDER}/${category.baseName}.base`,
+          content,
+          mimeType: "text/plain;charset=utf-8;"
+        });
+      });
     }
     noteItems.forEach((item, index) => {
       const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u65E5\u8BB0") || `\u65E5\u8BB0-${index + 1}`;
@@ -4858,30 +5248,24 @@ var doubanExporter = (() => {
         });
         lines.push("");
       }
-      if (item.tags && item.tags.length > 0) {
-        lines.push("## \u6807\u7B7E");
-        lines.push("");
-        lines.push(item.tags.map((t) => `#${escapeMd(t)}`).join(" "));
-        lines.push("");
-      }
-      if (item.author) {
-        lines.push("## \u4F5C\u8005");
-        lines.push("");
-        lines.push(item.author);
-        lines.push("");
-      }
       lines.push("---");
       lines.push("");
-      lines.push(`> \u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus || "\u672A\u77E5"}`);
-      if (item.fetchError) {
-        lines.push(`> \u6293\u53D6\u9519\u8BEF\uFF1A${escapeMd(item.fetchError)}`);
+      if (item.fetchStatus === "failed") {
+        lines.push(`> [!warning] \u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25`);
+        if (item.fetchError) lines.push(`> ${escapeMd(item.fetchError)}`);
+        lines.push("");
       }
-      lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u65E5\u8BB0 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-      files.push({ fileName, content: lines.join("\n") });
+      lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u7BC7\u65E5\u8BB0](${item.link})` : "\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210");
+      lines.push("");
+      files.push({ fileName, content: lines.join("\n"), mimeType: "text/markdown;charset=utf-8;" });
     });
     broadcastItems.forEach((item, index) => {
       const fileName = buildBroadcastMdFileName(item, index);
-      files.push({ fileName, content: buildBroadcastMarkdown(item, { now, escapeMd }) });
+      files.push({
+        fileName,
+        content: buildBroadcastMarkdown(item, { now, escapeMd }),
+        mimeType: "text/markdown;charset=utf-8;"
+      });
     });
     return files;
   }
@@ -4925,7 +5309,7 @@ var doubanExporter = (() => {
       const head = sr.url ? `[${escapeMd(sr.title || "\u5173\u8054\u6761\u76EE")}](${sr.url})` : escapeMd(sr.title || "\u5173\u8054\u6761\u76EE");
       lines.push(`## \u5173\u8054\u6761\u76EE`);
       lines.push("");
-      lines.push(`- ${head}${sr.rating ? ` \xB7 \u6211\u7684\u8BC4\u5206 ${sr.rating} \u661F` : ""}`);
+      lines.push(`- ${head}${sr.rating ? ` \xB7 \u6211\u7684\u8BC4\u5206 ${renderStarRating(sr.rating)}` : ""}`);
       if (sr.summary) lines.push(`- \u6458\u8981\uFF1A${escapeMd(sr.summary)}`);
       lines.push("");
     }
@@ -4969,30 +5353,43 @@ var doubanExporter = (() => {
       lines.push(`> \u4E92\u52A8\uFF1A\u8D5E ${item.stats.likes || 0} \xB7 \u56DE\u5E94 ${item.stats.comments || 0}`);
       lines.push("");
     }
-    lines.push(`> \u6765\u6E90\uFF1A\u8C46\u74E3\u5E7F\u64AD \xB7 ${item.link || ""}`);
+    lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u6761\u5E7F\u64AD](${item.link})` : "\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210");
     lines.push("");
     return lines.join("\n");
   }
   function buildMarkdownBundle(files, baseName, meta = {}) {
     if (!Array.isArray(files) || files.length <= 1) return null;
     const entries = files.map((f) => ({ name: `douban-markdown/${f.fileName}`, data: utf8Bytes(String(f.content == null ? "" : f.content)) }));
-    const noteCount = meta.noteCount == null ? files.length : meta.noteCount;
-    entries.unshift({
-      name: "douban-markdown/README.txt",
-      data: utf8Bytes(
-        [
-          "\u8C46\u74E3\u5BFC\u51FA \xB7 Markdown \u6587\u4EF6\u5305",
-          `\u751F\u6210\u65F6\u95F4\uFF1A${meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()}`,
-          `\u6587\u4EF6\u6570\uFF1A${files.length}\uFF08\u5176\u4E2D\u65E5\u8BB0 ${noteCount} \u7BC7\uFF09`,
-          "",
-          "\u7528\u6CD5\uFF1A",
-          "  1) \u89E3\u538B\u540E\u628A douban-markdown \u6587\u4EF6\u5939\u6574\u4F53\u62D6\u8FDB Obsidian \u7684 vault \u76EE\u5F55\u5373\u53EF\uFF1B",
-          "  2) \u6BCF\u4E2A .md \u9876\u90E8\u90FD\u6709 YAML frontmatter\uFF08\u6807\u9898 / \u8C46\u74E3 ID / \u53D1\u5E03\u65F6\u95F4 / \u6807\u7B7E\uFF09\uFF0C",
-          "     \u53EF\u4EE5\u76F4\u63A5\u88AB Obsidian\u3001Logseq\u3001Hugo \u7B49\u5DE5\u5177\u7D22\u5F15\uFF1B",
-          "  3) \u56FE\u7247\u4E0E\u5916\u94FE\u4FDD\u7559\u4E3A\u53EF\u70B9\u51FB\u94FE\u63A5\uFF0C\u5305\u5185\u4E0D\u542B\u56FE\u7247\u6587\u4EF6\uFF08\u907F\u514D\u518D\u53D1\u4E00\u8F6E\u8BF7\u6C42\u89E6\u53D1\u98CE\u63A7\uFF09\u3002"
-        ].join("\n")
-      )
-    });
+    const isSub = (f) => String(f.fileName).startsWith(`${OBSIDIAN_ROOT_FOLDER}/`);
+    const isBroad = (f) => String(f.fileName).startsWith("broadcasts/");
+    const noteCount = meta.noteCount == null ? files.filter((f) => String(f.fileName).endsWith(".md") && !isSub(f) && !isBroad(f)).length : meta.noteCount;
+    const subjectCount = meta.subjectCount == null ? files.filter(isSub).length : meta.subjectCount;
+    const broadcastCount = meta.broadcastCount == null ? files.filter(isBroad).length : meta.broadcastCount;
+    const baseFiles = files.filter((f) => String(f.fileName).endsWith(".base")).map((f) => f.fileName);
+    const readme = [
+      "\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA \xB7 Obsidian \u6587\u4EF6\u5305",
+      "",
+      "\u672C\u5305\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300Ddouban-books-movies-music-exporter \u751F\u6210",
+      `\u5BFC\u51FA\u65F6\u95F4\uFF1A${meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()}`,
+      `\u5185\u5BB9\uFF1A\u4E66\u5F71\u97F3\u6761\u76EE ${subjectCount} \u7BC7 \xB7 \u65E5\u8BB0 ${noteCount} \u7BC7 \xB7 \u5E7F\u64AD ${broadcastCount} \u6761 \xB7 \u89C6\u56FE\u6587\u4EF6 ${baseFiles.length} \u4E2A`,
+      "",
+      "\u600E\u4E48\u7528\uFF0830 \u79D2\uFF09\uFF1A",
+      "  1) \u89E3\u538B\u540E\u628A douban-markdown \u76EE\u5F55\u91CC\u7684**\u5168\u90E8\u5185\u5BB9**\u590D\u5236\u8FDB vault \u6839\u76EE\u5F55\uFF0C\u518D\u91CD\u5F00 Obsidian",
+      "     \uFF08\u76EE\u5F55\u7ED3\u6784\uFF1ADouban/\u4E66\xB7\u5F71\xB7\u97F3 \u6BCF\u4E2A\u6761\u76EE\u4E00\u7BC7\u3001Douban/*.base \u89C6\u56FE\u3001broadcasts/ \u6BCF\u6761\u5E7F\u64AD\u4E00\u7BC7\uFF0C",
+      "      \u65E5\u8BB0 .md \u5E73\u94FA\u5728\u5305\u6839\u76EE\u5F55\uFF09\uFF1B",
+      "  2) \u53CC\u51FB .base \u6587\u4EF6\uFF08\u5982 \u8C46\u74E3\u4E66\u7C4D.base\uFF09\u5C31\u662F\u8868\u683C\u754C\u9762 \u2014\u2014 Obsidian 1.9+ \u5185\u7F6E Bases\uFF0C",
+      "     \u4E0D\u9700\u8981\u88C5\u4EFB\u4F55\u63D2\u4EF6\uFF1B\u6BCF\u4E2A\u89C6\u56FE\u9876\u90E8\u53EF\u5207\u6362\u300C\u5168\u90E8 / \u6309\u72B6\u6001\u5206\u7EC4 / \u5C01\u9762\u5899\u300D\uFF1B",
+      "  3) \u5C01\u9762\u5899\uFF1A\u8FDB Cards \u89C6\u56FE \u2192 \u53F3\u4E0A\u89D2\u8BBE\u7F6E \u2192 Image property \u9009 cover\uFF1B",
+      "  4) \u88C5\u4E86 Dataview \u7684\u8BDD\uFF0C\u5C5E\u6027\u540C\u6837\u53EF\u7528\uFF08status / my_rating / douban_rating / creators \u2026\uFF09\u3002",
+      "",
+      "\u8BF4\u660E\uFF1A",
+      "  \xB7 \u4E00\u4E2A\u6761\u76EE = \u4E00\u4E2A .md\uFF0C\u56E0\u6B64\u53EF\u4EE5 [[\u53CC\u94FE]]\u3001\u6309\u5C5E\u6027\u7B5B\u9009\uFF1B\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u540C\u7406\uFF1B",
+      "  \xB7 \u6B63\u6587\u91CC\u4E0D\u518D\u9010\u6761\u91CD\u590D\u300C\u6293\u53D6\u72B6\u6001 / \u6765\u6E90 / \u5BFC\u51FA\u5DE5\u5177\u300D\uFF0C\u9700\u8981\u7684\u8FC7\u7A0B\u5B57\u6BB5\uFF08\u542B pending \u72B6\u6001\uFF09",
+      "    \u5B8C\u6574\u4FDD\u7559\u5728\u540C\u6279 .json / .csv \u4EA7\u7269\u91CC\uFF1B",
+      "  \xB7 \u5305\u5185\u4E0D\u542B\u56FE\u7247\u6587\u4EF6\uFF08\u907F\u514D\u518D\u53D1\u4E00\u8F6E\u8BF7\u6C42\u89E6\u53D1\u98CE\u63A7\uFF09\uFF0C\u56FE\u7247\u4E0E\u5916\u94FE\u4FDD\u6301\u53EF\u70B9\u51FB\u3002",
+      ""
+    ].join("\n");
+    entries.unshift({ name: "douban-markdown/README.txt", data: utf8Bytes(readme) });
     return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: "application/zip" };
   }
   function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options = {}) {
@@ -5036,7 +5433,7 @@ var doubanExporter = (() => {
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN)) {
-      const obsidianFiles = buildObsidianMd(sortedItems);
+      const obsidianFiles = buildObsidianMd(sortedItems, { fields: selectedFields, now: nowIso });
       downloads.obsidian = {
         files: obsidianFiles.map((f) => ({
           fileName: f.fileName,
@@ -5045,7 +5442,9 @@ var doubanExporter = (() => {
         })),
         bundle: buildMarkdownBundle(obsidianFiles, base, {
           createdAt: nowIso,
-          noteCount: sortedItems.filter(isNoteItem).length
+          noteCount: sortedItems.filter(isNoteItem).length,
+          broadcastCount: sortedItems.filter(isBroadcastItem).length,
+          subjectCount: sortedItems.filter((it) => !isNoteItem(it) && !isBroadcastItem(it)).length
         }),
         count: obsidianFiles.length
       };
@@ -5801,7 +6200,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.3.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.4.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -5949,6 +6348,18 @@ var doubanExporter = (() => {
     function getCurrentStart() {
       const params = new URLSearchParams(location.search);
       return Number(params.get("start") || "0");
+    }
+    function getBroadcastPageCursor() {
+      const params = new URLSearchParams(location.search);
+      const rawStart = params.get("start");
+      if (rawStart !== null && rawStart !== "") return Number(rawStart) || 0;
+      for (const key of ["p", "page", "pn", "offset"]) {
+        const value = params.get(key);
+        if (value !== null && /^\d+$/.test(value)) return Number(value);
+      }
+      const dbx = params.get("dbx_page");
+      if (dbx !== null && /^\d+$/.test(dbx)) return Number(dbx);
+      return 0;
     }
     function getMediaTypeFromHost() {
       if (location.hostname.startsWith("book.")) return "book";
@@ -7848,28 +8259,33 @@ ${storageNotice}` : message;
       if (!isProfileAutoRun()) return null;
       return profileRunPlan();
     }
-    function saveProfileFromRun(run2) {
-      try {
-        profileUi().promptSaveAs(run2, () => {
-        });
-      } catch (error) {
-        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String(error && error.message || error)}`);
-      }
+    function conditionalFieldGroups() {
+      return [
+        { label: "\u65E5\u8BB0\u4E13\u5C5E\u5217", ids: NOTE_FIELD_IDS },
+        { label: "\u5E7F\u64AD\u4E13\u5C5E\u5217", ids: BROADCAST_FIELD_IDS }
+      ];
+    }
+    function filledFieldsNote(filled) {
+      if (!filled || !filled.length) return "";
+      const parts = filled.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001");
+      return `\u65B9\u6848\u91CC\u6CA1\u63D0\u53CA${parts}\uFF0C\u5DF2\u6309\u672C\u6B21\u5185\u5BB9\u81EA\u52A8\u8865\u9F50`;
     }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
       if (!plan) return null;
       const options = collectFieldOptions(selectedMedia);
       const allowed = new Set(options.map((o) => o.key));
-      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+      const fields = reconcile.fields;
       for (const o of options) {
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      const note = filledFieldsNote(reconcile.filled);
       return {
         fields,
         formats: plan.formats,
-        notes: plan.notes,
+        notes: note ? [...plan.notes || [], note] : plan.notes,
         columnLabels: plan.columnLabels
       };
     }
@@ -7905,11 +8321,13 @@ ${storageNotice}` : message;
         let noticeText = remembered.ok ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
         if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
           const allowed = new Set(allIds);
-          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+          const picked = reconcile.fields;
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+            const fillNote = filledFieldsNote(reconcile.filled);
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002` + (fillNote ? `\uFF08${fillNote}\uFF09` : "");
           }
         }
         const group = createCheckboxList(document, {
@@ -7922,7 +8340,7 @@ ${storageNotice}` : message;
         notice.textContent = noticeText;
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
-          description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+          description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9700\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -7994,14 +8412,31 @@ ${storageNotice}` : message;
           // 用户可以一键补齐，而不是逐个点。
           showToolbar: true
         });
+        let inlineSave = null;
+        try {
+          inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const base = activeProfile() || {};
+              return {
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...group.selectedValues()],
+                scope: options && options.profileScope || base.scope || null,
+                time: options && options.profileTime || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null
+              };
+            }
+          });
+        } catch (error) {
+          console.warn(`[\u8C46\u74E3\u5907\u4EFD] inline-save-row-failed: ${String(error && error.message || error)}`);
+          inlineSave = null;
+        }
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description: FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
-          contentNodes: [notice, group.container],
+          contentNodes: inlineSave ? [notice, group.container, inlineSave.container] : [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
-            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
-            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" }
           ],
           backdrop: "close",
@@ -8017,18 +8452,6 @@ ${storageNotice}` : message;
               return;
             }
             memory.save([...selected]);
-            if (action.value === "save-profile") {
-              const base = activeProfile() || {};
-              saveProfileFromRun({
-                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
-                fields: lastFieldSelection || base.fields || null,
-                formats: [...selected],
-                scope: options && options.profileScope || base.scope || null,
-                time: options && options.profileTime || base.time || null,
-                enrich: base.enrich !== false,
-                columnLabels: base.columnLabels || null
-              });
-            }
             resolve(selected);
           }
         });
@@ -8222,16 +8645,19 @@ ${storageNotice}` : message;
       const spec = fromUrl || state && state.broadcast && state.broadcast.filter || { mode: TIME_FILTER_MODES.ALL };
       return spec;
     }
-    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec) {
+    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, cursor) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) return "";
       const url = new URL(nextHref, location.href);
+      if (!/[?&](start|p|page|pn|offset)=/.test(url.search || "")) {
+        url.searchParams.set("dbx_page", String((Number(cursor) || 0) + 1));
+      }
       applyExportParams(url, { sourceId, media: selectedMedia, mode, format, runId: state.runId });
       applyTimeFilterParams(url, spec);
       return url.toString();
     }
     async function runBroadcastExportFlow(payload) {
-      const currentStart = getCurrentStart();
+      const currentStart = getBroadcastPageCursor();
       const { sourceId, media: selectedMedia, mode, format } = payload;
       let state = loadState(sourceId, selectedMedia, mode);
       if (!state || !Array.isArray(state.items) || !Array.isArray(state.visitedStarts)) {
@@ -8302,7 +8728,7 @@ ${storageNotice}` : message;
         return;
       }
       const stopDecision = decideBroadcastStop(state, filter);
-      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec);
+      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, currentStart);
       setOverlayStatus(
         `${progress}
 \u672C\u9875 ${parsed.items.length} \u6761\uFF08\u8303\u56F4\u5185 ${page.inRange}\uFF0C\u66F4\u65E9 ${page.before}\uFF0C\u66F4\u665A ${page.after}\uFF0C\u65E0\u65F6\u95F4 ${page.undated}\uFF09` + (mergeStats.duplicates ? `\uFF0C\u9875\u5185\u91CD\u590D ${mergeStats.duplicates} \u6761\u5DF2\u5408\u5E76` : "") + (parsed.duplicateIds.length ? `\uFF0C\u4E0E\u5B58\u6863\u540C id ${parsed.duplicateIds.length} \u6761` : "")

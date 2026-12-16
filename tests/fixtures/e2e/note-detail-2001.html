@@ -17,6 +17,20 @@
           <p>顺手把重复的《三体》登记进了豆列：<a href="https://book.douban.com/subject/100001/">三体</a>。</p>
           <p><img src="https://img3.doubanio.com/view/note/l/2001-1.jpg" alt="堆满纸箱的书房" /></p>
           <ul><li>旧书捐赠：3 箱</li><li>回收：2 箱</li></ul>
+          <!-- 真机豆瓣把「投诉」按钮的初始化脚本直接写在正文容器里（2026-12-16 用户报告）：
+               这段必须一个字都不进导出（测试断言里那几个标记只允许出现在被剥掉的节点内）-->
+          <style>.btn-report { color: #bbb; cursor: pointer; font-size: 13px; } /* DBX-NONCONTENT-MARKER-CSS */</style>
+          <script type="text/javascript">/* DBX-NONCONTENT-MARKER */
+          (function () {
+            var roots = document.querySelectorAll("#link-report .btn-report");
+            roots.forEach(function (root) {
+              var btn = document.createElement("span");
+              btn.innerHTML = "投诉";
+              root.appendChild(btn);
+            });
+          })();
+          </script>
+
         </div>
       </div>
     </div>

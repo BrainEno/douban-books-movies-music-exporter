@@ -29,6 +29,15 @@ import {
   buildNoteFileName,
   normalizeFileBaseName,
 } from './note-parser.mjs';
+import {
+  escapeObsidianInline,
+  toSingleLine,
+  renderStarRating,
+  buildSubjectObsidianFile,
+  buildObsidianBaseFile,
+  OBSIDIAN_CATEGORY,
+  OBSIDIAN_ROOT_FOLDER,
+} from './obsidian-builder.mjs';
 
 export { DOCX_MIME_TYPE };
 
@@ -47,11 +56,14 @@ const EXPORT_FORMATS = {
 // ============================================================
 // Obsidian Markdown 构造（每篇日记独立文件，带 YAML frontmatter）
 // ============================================================
-export function buildObsidianMd(items) {
-  const escapeMd = (text) =>
-    String(text || '').replace(/[`*_~\[\]()#+!{}>.<\\-]/g, '\\$&');
-
-  const now = new Date().toISOString();
+export function buildObsidianMd(items, options = {}) {
+  // 之前这里是"什么都转义"的 escapeMd：`- ( ) . > # 数字` 全被加上反斜杠，
+  // 中文简评读起来像 `\寒江独钓\` —— 观感比 Notion 差的第一主因。
+  // 现在只转义真正会破坏 Markdown 结构的字符。
+  const escapeMd = escapeObsidianInline;
+  // 导出字段集合（profile 的 field id）：没勾的字段既不写 YAML 也不进 .base 列表
+  const fields = options.fields instanceof Set ? options.fields : null;
+  const now = options.now || new Date().toISOString();
 
   // 将条目分组：日记条目需要独立文件，非日记条目合并到一个文件。
   // 统一走 isNoteItem（media 为真源、mediaType 为别名），
@@ -64,72 +76,45 @@ export function buildObsidianMd(items) {
 
   const files = [];
 
-  // 非日记条目：保持原有合并单文件行为
+  // 书影音条目：**每个条目一个 .md**（YAML Properties + 可读正文）+ 每种类型一个 .base。
+  //
+  // 为什么不再合并成一个文件（旧行为）：
+  //   1. Obsidian 1.9+ 的 Bases/Dataview 表格视图的数据源是"文件的 frontmatter"，
+  //      合并成 1 个文件 = 表格里只有 1 行，698 条记录全看不到；
+  //   2. 单文件里每条重复一遍 `抓取状态：pending` 和 `> 来源：…导出工具…`（用户点名的问题），
+  //      空字段（`创作者：`）也无条件打印；
+  //   3. 合并文件没法双链：[[书名]] 指向的是一个 698 条的大文件，点开等于没点开。
+  // 一个条目一个文件之后：Bases 直接出表格、封面进 Cards 视图、简评可以反链到日记。
   if (otherItems.length > 0) {
-    const lines = [
-      '# 豆瓣书影音导出',
-      '',
-      `导出生成时间：${now}`,
-      `条目总数：${otherItems.length}`,
-      '',
-      '---',
-      '',
-    ];
+    const usedNames = new Map();
+    const propsByMedia = new Map();
     otherItems.forEach((item, index) => {
-      const safeTitle = escapeMd(item.title || '未命名条目') || `条目 ${index + 1}`;
-      lines.push(`## [[${safeTitle}]]`);
-      lines.push('');
-      lines.push('---');
-      lines.push(`类型：${resolveItemMediaType(item)}`);
-      lines.push(`标记状态：${item.status || ''}`);
-      lines.push(`创作者：${item.creators || item.author || ''}`);
-      if (item.author) lines.push(`作者：${item.author}`);
-      if (item.countryOrRegion) lines.push(`国家/地区：${item.countryOrRegion}`);
-      if (item.doubanRating) lines.push(`豆瓣评分：${item.doubanRating}`);
-      if (item.myRating) lines.push(`我的评分：${item.myRating}`);
-      if (item.markedAt) lines.push(`标记日期：${item.markedAt}`);
-      if (item.dateText) lines.push(`发行/出版日期：${item.dateText}`);
-      if (item.year) lines.push(`年份：${item.year}`);
-      if (item.publisherOrStudio) lines.push(`出版社/制片地区/厂牌：${item.publisherOrStudio}`);
-      if (item.identifier) lines.push(`ISBN/条形码/IMDb：${item.identifier}`);
-      if (item.isbn) lines.push(`ISBN：${item.isbn}`);
-      if (item.genre) lines.push(`流派/类型：${item.genre}`);
-      if (item.price) lines.push(`定价：${item.price}`);
-      if (item.subjectId) lines.push(`豆瓣条目 ID：${item.subjectId}`);
-      if (item.link) lines.push(`豆瓣链接：${item.link}`);
-      if (item.cover) lines.push(`封面：![${safeTitle}](${item.cover})`);
-      if (item.fetchStatus) lines.push(`抓取状态：${item.fetchStatus}`);
-      if (item.fetchError) lines.push(`抓取错误：${item.fetchError}`);
-      lines.push('');
-      lines.push('---');
-      lines.push('');
-      if (item.comment) {
-        lines.push('### 简评');
-        lines.push('');
-        lines.push(escapeMd(item.comment));
-        lines.push('');
-      }
-      if (item.summary) {
-        lines.push('### 摘要');
-        lines.push('');
-        lines.push(escapeMd(item.summary));
-        lines.push('');
-      }
-      if (item.rawInfo && Object.keys(item.rawInfo).length > 0) {
-        lines.push('### 原始信息');
-        lines.push('');
-        lines.push('```json');
-        lines.push(JSON.stringify(item.rawInfo, null, 2));
-        lines.push('```');
-        lines.push('');
-      }
-      lines.push('> 来源：豆瓣书影音 | 导出工具：douban-books-movies-music-exporter');
-      lines.push('');
-      lines.push('---');
-      lines.push('');
+      const file = buildSubjectObsidianFile(item, { index, now, fields, usedNames });
+      files.push({
+        fileName: file.fileName,
+        content: file.content,
+        mimeType: 'text/markdown;charset=utf-8;',
+      });
+      const merged = propsByMedia.get(file.mediaType) || [];
+      file.props.forEach((prop) => {
+        if (!merged.includes(prop)) merged.push(prop);
+      });
+      propsByMedia.set(file.mediaType, merged);
     });
-    const fileName = `douban-other-${now.replace(/[:.-]/g, '')}.obsidian.md`;
-    files.push({ fileName, content: lines.join('\n') });
+    // .base：装了 Bases（Obsidian 1.9+ 内置）就是表格界面，零额外配置。
+    // 过滤器走 media_type 属性而不是目录，解压时改名/拍平都不会让表格变空。
+    propsByMedia.forEach((props, mediaType) => {
+      const category = OBSIDIAN_CATEGORY[mediaType];
+      if (!category) return;
+      const content = buildObsidianBaseFile(mediaType, { props });
+      if (!content) return;
+      files.push({
+        // .base 与条目目录同级，解压后天然在一起
+        fileName: `${OBSIDIAN_ROOT_FOLDER}/${category.baseName}.base`,
+        content,
+        mimeType: 'text/plain;charset=utf-8;',
+      });
+    });
   }
 
   // 日记条目：每篇生成独立的 Markdown 文件
@@ -195,37 +180,34 @@ export function buildObsidianMd(items) {
       lines.push('');
     }
 
-    // 标签
-    if (item.tags && item.tags.length > 0) {
-      lines.push('## 标签');
-      lines.push('');
-      lines.push(item.tags.map((t) => `#${escapeMd(t)}`).join(' '));
-      lines.push('');
-    }
+    // 标签与作者不再重复出现在正文里：它们已经在 YAML frontmatter 的
+    // tags / author 属性里（Obsidian 阅读页顶部会自动显示属性），
+    // 正文再抄一遍就是用户抱怨的那种冗余。
 
-    // 作者
-    if (item.author) {
-      lines.push('## 作者');
-      lines.push('');
-      lines.push(item.author);
-      lines.push('');
-    }
-
+    // 结尾只留一条**有用**的溯源：指向豆瓣原文。
+    // 导出工具名/导出时间在 frontmatter 与 README.txt 各说一次，不再每篇刷一行；
+    // 抓取状态（pending/ok）是过程指标，只对失败有意义 —— 失败才提示。
     lines.push('---');
     lines.push('');
-    lines.push(`> 抓取状态：${item.fetchStatus || '未知'}`);
-    if (item.fetchError) {
-      lines.push(`> 抓取错误：${escapeMd(item.fetchError)}`);
+    if (item.fetchStatus === 'failed') {
+      lines.push(`> [!warning] 详情页抓取失败`);
+      if (item.fetchError) lines.push(`> ${escapeMd(item.fetchError)}`);
+      lines.push('');
     }
-    lines.push('> 来源：豆瓣日记 | 导出工具：douban-books-movies-music-exporter');
+    lines.push(item.link ? `📖 [在豆瓣查看这篇日记](${item.link})` : '📖 本文件由「豆瓣书影音导出工具」生成');
+    lines.push('');
 
-    files.push({ fileName, content: lines.join('\n') });
+    files.push({ fileName, content: lines.join('\n'), mimeType: 'text/markdown;charset=utf-8;' });
   });
 
   // 广播条目：每条一个 .md（与日记一致的 Obsidian 习惯：一条 = 一个可双链的笔记）。
   broadcastItems.forEach((item, index) => {
     const fileName = buildBroadcastMdFileName(item, index);
-    files.push({ fileName, content: buildBroadcastMarkdown(item, { now, escapeMd }) });
+    files.push({
+      fileName,
+      content: buildBroadcastMarkdown(item, { now, escapeMd }),
+      mimeType: 'text/markdown;charset=utf-8;',
+    });
   });
 
   return files;
@@ -282,7 +264,7 @@ export function buildBroadcastMarkdown(item, options = {}) {
     const head = sr.url ? `[${escapeMd(sr.title || '关联条目')}](${sr.url})` : escapeMd(sr.title || '关联条目');
     lines.push(`## 关联条目`);
     lines.push('');
-    lines.push(`- ${head}${sr.rating ? ` · 我的评分 ${sr.rating} 星` : ''}`);
+    lines.push(`- ${head}${sr.rating ? ` · 我的评分 ${renderStarRating(sr.rating)}` : ''}`);
     if (sr.summary) lines.push(`- 摘要：${escapeMd(sr.summary)}`);
     lines.push('');
   }
@@ -328,7 +310,8 @@ export function buildBroadcastMarkdown(item, options = {}) {
     lines.push(`> 互动：赞 ${item.stats.likes || 0} · 回应 ${item.stats.comments || 0}`);
     lines.push('');
   }
-  lines.push(`> 来源：豆瓣广播 · ${item.link || ''}`);
+  // 来源行整篇只剩这一条，且做成有用的一次：点回豆瓣原广播
+  lines.push(item.link ? `📖 [在豆瓣查看这条广播](${item.link})` : '📖 本文件由「豆瓣书影音导出工具」生成');
   lines.push('');
   return lines.join('\n');
 }
@@ -349,23 +332,38 @@ export function buildBroadcastMarkdown(item, options = {}) {
 export function buildMarkdownBundle(files, baseName, meta = {}) {
   if (!Array.isArray(files) || files.length <= 1) return null;
   const entries = files.map((f) => ({ name: `douban-markdown/${f.fileName}`, data: utf8Bytes(String(f.content == null ? '' : f.content)) }));
-  const noteCount = meta.noteCount == null ? files.length : meta.noteCount;
-  entries.unshift({
-    name: 'douban-markdown/README.txt',
-    data: utf8Bytes(
-      [
-        '豆瓣导出 · Markdown 文件包',
-        `生成时间：${meta.createdAt || new Date().toISOString()}`,
-        `文件数：${files.length}（其中日记 ${noteCount} 篇）`,
-        '',
-        '用法：',
-        '  1) 解压后把 douban-markdown 文件夹整体拖进 Obsidian 的 vault 目录即可；',
-        '  2) 每个 .md 顶部都有 YAML frontmatter（标题 / 豆瓣 ID / 发布时间 / 标签），',
-        '     可以直接被 Obsidian、Logseq、Hugo 等工具索引；',
-        '  3) 图片与外链保留为可点击链接，包内不含图片文件（避免再发一轮请求触发风控）。',
-      ].join('\n'),
-    ),
-  });
+  const isSub = (f) => String(f.fileName).startsWith(`${OBSIDIAN_ROOT_FOLDER}/`);
+  const isBroad = (f) => String(f.fileName).startsWith('broadcasts/');
+  const noteCount = meta.noteCount == null
+    ? files.filter((f) => String(f.fileName).endsWith('.md') && !isSub(f) && !isBroad(f)).length
+    : meta.noteCount;
+  const subjectCount = meta.subjectCount == null ? files.filter(isSub).length : meta.subjectCount;
+  const broadcastCount = meta.broadcastCount == null ? files.filter(isBroad).length : meta.broadcastCount;
+  const baseFiles = files.filter((f) => String(f.fileName).endsWith('.base')).map((f) => f.fileName);
+  const readme = [
+    '豆瓣书影音导出 · Obsidian 文件包',
+    '',
+    '本包由「豆瓣书影音导出工具」douban-books-movies-music-exporter 生成',
+    `导出时间：${meta.createdAt || new Date().toISOString()}`,
+    `内容：书影音条目 ${subjectCount} 篇 · 日记 ${noteCount} 篇 · 广播 ${broadcastCount} 条 · 视图文件 ${baseFiles.length} 个`,
+    '',
+    '怎么用（30 秒）：',
+    '  1) 解压后把 douban-markdown 目录里的**全部内容**复制进 vault 根目录，再重开 Obsidian',
+    '     （目录结构：Douban/书·影·音 每个条目一篇、Douban/*.base 视图、broadcasts/ 每条广播一篇，',
+    '      日记 .md 平铺在包根目录）；',
+    '  2) 双击 .base 文件（如 豆瓣书籍.base）就是表格界面 —— Obsidian 1.9+ 内置 Bases，',
+    '     不需要装任何插件；每个视图顶部可切换「全部 / 按状态分组 / 封面墙」；',
+    '  3) 封面墙：进 Cards 视图 → 右上角设置 → Image property 选 cover；',
+    '  4) 装了 Dataview 的话，属性同样可用（status / my_rating / douban_rating / creators …）。',
+    '',
+    '说明：',
+    '  · 一个条目 = 一个 .md，因此可以 [[双链]]、按属性筛选；日记与广播同理；',
+    '  · 正文里不再逐条重复「抓取状态 / 来源 / 导出工具」，需要的过程字段（含 pending 状态）',
+    '    完整保留在同批 .json / .csv 产物里；',
+    '  · 包内不含图片文件（避免再发一轮请求触发风控），图片与外链保持可点击。',
+    '',
+  ].join('\n');
+  entries.unshift({ name: 'douban-markdown/README.txt', data: utf8Bytes(readme) });
   return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: 'application/zip' };
 }
 
@@ -426,7 +424,9 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN)) {
-    const obsidianFiles = buildObsidianMd(sortedItems);
+    // 字段选择必须对 Obsidian 同样生效（"导出什么内容由用户决定"是硬要求）：
+    // 没勾的字段不写 YAML 属性、不进正文小节、也不出现在 .base 的列里。
+    const obsidianFiles = buildObsidianMd(sortedItems, { fields: selectedFields, now: nowIso });
     downloads.obsidian = {
       files: obsidianFiles.map((f) => ({
         fileName: f.fileName,
@@ -436,6 +436,8 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
       bundle: buildMarkdownBundle(obsidianFiles, base, {
         createdAt: nowIso,
         noteCount: sortedItems.filter(isNoteItem).length,
+        broadcastCount: sortedItems.filter(isBroadcastItem).length,
+        subjectCount: sortedItems.filter((it) => !isNoteItem(it) && !isBroadcastItem(it)).length,
       }),
       count: obsidianFiles.length,
     };

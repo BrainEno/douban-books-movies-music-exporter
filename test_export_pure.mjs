@@ -36,6 +36,8 @@ import {
   escapeCsvValue,
   applyColumnLabels,
   COLUMN_LABEL_MAX,
+  reconcileProfileFields,
+  BROADCAST_FIELD_IDS,
 } from './src/export-pure.mjs';
 
 const results = [];
@@ -484,6 +486,59 @@ await test('H.4 Notion 表头同样应用列名，但必填列一个都不能少
   const headers = getNotionHeaders(new Set(['title']), { columnLabels: { title: '\u4E66\u540D' } });
   assert.equal(headers.find((h) => h.id === 'title').label, '\u4E66\u540D');
   for (const id of REQUIRED_FIELD_IDS) assert.ok(headers.some((h) => h.id === id), `\u5FC5\u586B\u5217 ${id} \u4E0D\u80FD\u88AB\u5217\u540D\u903B\u8F91\u642D\u6389`);
+});
+
+// ============================================================
+// H. 方案字段集与条件专属列的对账（REPORT.md §9 第 5 条）
+//    真机上"用广播场景建的方案拿去导日记（或反过来）"会静默裁掉一整组列，
+//    少了列却不说话，用户只能猜。规则：没提过这组 → 补齐并说明；提过 → 一个都不补。
+// ============================================================
+
+console.log('\n--- H. 方案字段对账 ---');
+
+const BC_ALLOWED = ['title', 'status', 'comment', ...BROADCAST_FIELD_IDS];
+const GROUPS = [
+  { label: '日记专属列', ids: NOTE_FIELD_IDS },
+  { label: '广播专属列', ids: BROADCAST_FIELD_IDS },
+];
+
+await test('H.1 方案只字未提广播组 → 整组补齐，并回报补了哪些', () => {
+  const { fields, filled } = reconcileProfileFields(['title', 'status'], BC_ALLOWED, GROUPS);
+  assert.ok(fields.has('title') && fields.has('status'));
+  for (const id of BROADCAST_FIELD_IDS) {
+    if (BC_ALLOWED.includes(id)) assert.ok(fields.has(id), `应补齐 ${id}`);
+  }
+  // BC_ALLOWED 是从广播 schema 拼的，它本身就带着 bodyMarkdown 等与日记组同名的字段，
+  // 所以两组都会被认定"没表过态"而补齐 —— 补齐集合是同一个交集，不会凭空造列。
+  assert.ok(filled.some((g) => g.label === '广播专属列'), JSON.stringify(filled));
+  assert.ok(fields.has('activityLabel') && fields.has('repost') && fields.has('broadcastId'));
+});
+
+await test('H.2 方案提到过这组独有的字段 → 视为显式选择，一个都不补', () => {
+  // allowed 里刻意只留广播组，避免日记组同时被补进来干扰断言
+  const allowed = ['title', 'status', ...BROADCAST_FIELD_IDS];
+  const oneGroup = [{ label: '广播专属列', ids: BROADCAST_FIELD_IDS }];
+  const { fields, filled } = reconcileProfileFields(['title', 'activityLabel'], allowed, oneGroup);
+  assert.deepEqual(filled, [], JSON.stringify(filled));
+  assert.ok(fields.has('activityLabel'));
+  assert.ok(!fields.has('repost'), '用户只要了 activityLabel，repost 不该被塞回来');
+});
+
+await test('H.2b 共享字段不算表态：日记方案拿去导广播，广播列仍要补齐', () => {
+  const allowed = ['title', 'status', ...BROADCAST_FIELD_IDS];
+  const { fields, filled } = reconcileProfileFields(['title', 'bodyMarkdown', 'images'], allowed, GROUPS);
+  assert.ok(filled.some((g) => g.label === '广播专属列'), JSON.stringify(filled));
+  ['activityLabel', 'repost', 'broadcastId'].forEach((id) => assert.ok(fields.has(id), id));
+});
+
+await test('H.3 交集仍然生效：方案里本次导不出的字段不会混进来', () => {
+  const { fields } = reconcileProfileFields(['title', 'bodyMarkdown'], ['title', 'status'], GROUPS);
+  assert.deepEqual([...fields].sort(), ['title']);
+});
+
+await test('H.4 没给分组 / 空输入也不炸', () => {
+  assert.deepEqual([...reconcileProfileFields(['title'], ['title']).fields], ['title']);
+  assert.deepEqual([...reconcileProfileFields(null, null, GROUPS).fields], []);
 });
 
 // ============================================================

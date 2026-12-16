@@ -158,8 +158,11 @@ await test('C.2 只有 media（没有 mediaType）的日记条目也会被拆成
     { media: 'note', subjectId: '3001', title: '仅 media 字段的日记', fetchStatus: 'completed' },
     { media: 'book', subjectId: '3002', title: '一本书', fetchStatus: 'completed' },
   ]);
-  assert.equal(files.length, 2);
+  // 2026-12-16 起书影音不再合并成一个文件：一条 = 一篇 .md，外加每类型一个 .base 视图，
+  // 所以 1 条日记 + 1 本书 = 3 个文件（日记、Douban/书/一本书.md、Douban/豆瓣书籍.base）。
+  assert.equal(files.length, 3, JSON.stringify(files.map((f) => f.fileName)));
   assert.ok(files.some((f) => f.fileName === '仅 media 字段的日记-3001.md'), JSON.stringify(files.map((f) => f.fileName)));
+  assert.ok(files.some((f) => f.fileName === 'Douban/书/一本书.md'), '条目应独立成篇并可预测路径');
 });
 
 // ============================================================

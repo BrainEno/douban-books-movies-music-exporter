@@ -168,14 +168,19 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 1. 浏览器先装好任意一种 Userscript 管理器：**Tampermonkey**、**Violentmonkey**（建议 Chrome / Firefox / Edge；
    Safari 上 Violentmonkey 也可用）。
-2. 打开脚本直链（二选一，内容同一份）：
-   - 跟随最新：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.js`
-   - 固定版本（想留在某一个版本不自动跟进）：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.3.0/script.js`
+2. **打开 `.user.js` 结尾的那条直链**（真机实测：脚本猫只认这个后缀，打开 `…/raw/main/script.js`
+   只会显示纯文本，不弹安装页；Tampermonkey 两种都能弹，所以这条差异很容易被忽略）：
+   - 跟随最新：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js`
+   - 固定版本（想留在某一个版本不自动跟进）：
+     `https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.3.0/script.user.js`
 3. 管理器识别到脚本头部后会弹出安装页，点「安装」。
-   - 如果没弹安装页（部分管理器只认 `.user.js` 后缀）：先把文件另存为 `douban-exporter.user.js`，
-     再拖进管理器面板新建的脚本里覆盖保存。
-4. 想要自动更新的备选做法：新建脚本后把 `script.js` 内容整段粘进去保存，
-   以后每次发布新版本再手动替换一次。
+   - 已经装了 `script.js`（无后缀版）的用户不用重装：从下一版起头部带了
+     `@updateURL` / `@downloadURL`（都指向上面的 `.user.js`），管理器会自己升级。
+   - 老版本（≤ v2.3.0）没有更新通道，只能手动重装一次。
+   - 万一只能拿到 `script.js`：在管理器里「新建脚本 → 整段粘贴 → 保存」同样可用，
+     只是以后每次发布都要再粘一次。
+4. 仓库里 `script.js` 与 `script.user.js` 是**同一份构建产物的两个文件名**（`npm run build`
+   同时写出），内容逐字节一致，不存在"哪个更新得更慢"的问题。
 
 ### 方式 C：本地开发构建
 
@@ -293,6 +298,50 @@ npm test          # 单元 + 端到端
 
 ---
 
+---
+
+## 导入 Obsidian
+
+导出勾选 **Obsidian Markdown** 会拿到一个 `.obsidian.zip`。**不需要安装任何插件**：
+Obsidian 1.9+ 自带的 Bases（表格视图）与 Properties（属性）就是为这种数据准备的。
+
+1. 关闭 Obsidian，把 `douban-markdown/` 目录里的**全部内容**复制进 vault 根目录，重开 Obsidian。
+2. 双击 `Douban/豆瓣书籍.base`（另有 `豆瓣影视.base`、`豆瓣音乐.base`）——这就是一张表格：
+   一行一个条目，列名是中文（标记状态 / 我的评分 / 豆瓣评分 / 创作者 …）。
+   视图左上角可切换「全部 / 按状态分组 / 封面墙」，点任意一行进入该条目的独立笔记。
+3. 想要封面墙：切到 **Cards** 视图 → 视图设置 → **Image property** 选 `cover`。
+4. 装了 Dataview 的话，同样能直接查这些属性：
+
+   ````markdown
+   ```dataview
+   TABLE status AS 状态, my_rating AS 我的评分, creators AS 创作者
+   FROM "Douban"
+   WHERE media_type = "book" AND status = "已读"
+   SORT my_rating DESC
+   ```
+   ````
+
+### 属性一览（写在每篇笔记的 YAML 里）
+
+| 属性 | 含义 | 类型 |
+| --- | --- | --- |
+| `title` / `media_type` / `douban_id` / `douban_url` | 标题、`book\|movie\|music\|note\|broadcast`、条目 ID、原页链接 | 文本 |
+| `status` | 标记状态（想读 / 在读 / 已读 / 看过 …） | 文本 |
+| `my_rating` | 我打的分（1–5），**数字**，可排序、可求平均 | 数字 |
+| `douban_rating` | 豆瓣评分（10 分制），数字 | 数字 |
+| `creators` / `author` / `genre` / `tags` | 创作者、作者、流派、标签 | 列表 |
+| `year` / `marked_at` / `date_text` | 年份（数字）、标记日期、发行/出版日期 | 数字 / 文本 |
+| `cover` | 封面图 URL（Cards 视图的图片属性） | 文本 |
+| `export_source` / `export_time` | 生成工具与时间（整篇只出现一次） | 文本 |
+
+正文里评分会渲染成 `★★★★☆ 4/5` 这样带星级的样式，简评与内容简介保持原文，
+只转义真正会破坏排版的字符（`[ ] * _ ` | <` 与行首 `#`），所以中文简评不会再被反斜杠淹没。
+过程字段（`fetchStatus: pending`、`encodingStatus` 等）不进笔记正文，
+需要排查抓取情况时看同批的 `.json` / `.csv`。
+
+> 旧版（≤ v2.3.0）把书影音合并成一个 `douban-other-*.obsidian.md`，
+> 表格里只有一行、每条还重复刷一遍「来源 / 抓取状态」。重跑一次导出即可换成上面的形态。
+
 ## 一键全量备份的输出
 
 交付物是**一个** `douban-backup-YYYY-MM-DD.zip`，解压后：
@@ -326,7 +375,7 @@ README.txt     人类可读版说明
 
 - `douban-book-collect-YYYYMMDD.csv`
 - `douban-book-collect-YYYYMMDD.notion.csv`
-- `douban-book-collect-YYYYMMDD.obsidian.md`（日记会生成多个独立文件，如 `日记标题-1001.md`）
+- `douban-book-collect-YYYYMMDD.obsidian.zip`（Obsidian 文件包：一条一篇 `.md` + `.base` 表格视图 + `README.txt`）
 - `douban-book-collect-YYYYMMDD.xlsx`
 - `douban-book-collect-YYYYMMDD.json`
 
@@ -339,10 +388,11 @@ README.txt     人类可读版说明
   - 适合 Excel / Numbers / Google Sheets
 - `.notion.csv`
   - 适合直接导入 Notion
-- `.obsidian.md`
-  - Obsidian Markdown，带 YAML frontmatter
-  - 适合知识库归档
-  - 日记条目每篇生成独立 Markdown 文件，文件名包含日记 ID，避免重名覆盖
+- `.obsidian.zip`
+  - Obsidian 文件包，解压后整个目录丢进 vault 即可（详见下一节「导入 Obsidian」）
+  - **一个条目 / 一篇日记 / 一条广播 = 一个 `.md`**，顶部是 YAML 属性（Properties）
+  - 书影音按类型分目录：`Douban/书`、`Douban/影`、`Douban/音`，并各带一个 `.base` 表格视图
+  - 日记文件名包含日记 ID、广播文件名包含日期与广播 ID，重名条目自动加 ID 后缀，不会互相覆盖
 - `.xlsx`
   - 真正的 Excel 二进制格式
   - 可被 Excel / Numbers / Google Sheets / SheetJS 等真实解析库打开

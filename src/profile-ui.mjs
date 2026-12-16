@@ -26,7 +26,10 @@ const ISSUE_TEXT = {
   malformed: '偏好里的方案数据读不出来（可能被别的扩展改过），本次按内置默认执行。',
   'read-error': '浏览器存储读不了（隐私模式或被禁用），本次按内置默认执行。',
   'no-storage': '浏览器存储不可用，本次按内置默认执行。',
-  'schema-version': '方案数据结构已升级，旧内容按默认处理。',
+  // 单条方案自己的 profileVersion 过期：字段/格式/范围/时间真的被回退成"不限"了
+  'schema-version': '有方案的存档版本过旧，其字段/格式已按默认口径回退。',
+  // 只是存档外壳（容器）的版本号不同：内容仍然按存档原样生效，别说"按默认处理"那种假话
+  'container-version': '方案存档版本与当前脚本不同，已按存档里能识别的内容继续。',
   'active-missing': '上次选中的方案已不存在，已切回默认方案。',
   'write-error': '方案没能保存（浏览器存储空间不足），导出不受影响。',
 };
@@ -138,8 +141,14 @@ export function createProfileUi(deps) {
     // 只写"开箱即用"等于让他猜。
     const detail = describeProfile(profile, context);
     const head = profile && profile.id === DEFAULT_PROFILE_ID ? `内置默认 · ${detail}` : detail;
-    const issues = issueText(store.read().issues);
-    return issues.length ? `${head}｜${issues[0]}` : head;
+    const rawIssues = store.read().issues || [];
+    // 当前选中的这套方案自己被版本回退过 → 摘要里点明，别让用户以为上面那串数字还在生效
+    const fellBack = profile
+      ? rawIssues.some((i) => String(i).split(':')[0] === 'schema-version' && String(i).split(':')[1] === String(profile.id))
+      : false;
+    const issues = issueText(rawIssues);
+    const tail = issues.length ? `｜${issues[0]}` : '';
+    return `${head}${fellBack ? '｜本方案已回退为默认口径' : ''}${tail}`;
   }
 
   /**
@@ -227,7 +236,91 @@ export function createProfileUi(deps) {
     return { refresh, wrap };
   }
 
-  /** 「存为方案…」：把这一次的勾选固化下来 */
+  /**
+   * 静默落盘一次勾选（不弹任何窗）。
+   * 抽出来的原因：导出对话框里的「存为方案」必须**就地保存**，
+   * 再套一层对话框会在主流程的关闭回调里二次开窗（REPORT.md §9 第 2 条：
+   * 真机上表现为"存完方案格式对话框直接关掉，本次导出没继续"）。
+   * @returns {{ok:boolean, name?:string, reason?:string, max?:number}}
+   */
+  function saveRun(run, name) {
+    if (!run || typeof run !== 'object') return { ok: false, reason: 'no-run' };
+    try {
+      const res = store.save({ ...run, name: String(name || '').trim() || '未命名方案' }, {
+        allowedFieldIds: fieldIds(),
+        allowedFormats: formatKeys(),
+        allowedTasks: taskKeys(),
+      });
+      if (!res || res.ok === false) return res || { ok: false, reason: 'unknown' };
+      changed();
+      return res;
+    } catch (error) {
+      return { ok: false, reason: 'throw', message: String((error && error.message) || error) };
+    }
+  }
+
+  /** 保存失败给人看得懂的话（数量上限是最常见的一种） */
+  function saveRunMessage(res) {
+    if (res && res.ok !== false) return `已保存方案「${res.name}」`;
+    if (res && res.reason === 'quota-count') return `方案数量已达上限（${res.max}）`;
+    return '方案保存失败，导出不受影响。';
+  }
+
+  /**
+   * 导出对话框里的内联「存为方案」行（<details> 折叠，默认收起，不打扰主流程）。
+   * 关键点：这里的按钮不属于对话框 actions，点击**不会关闭对话框**，
+   * 用户存完方案接着点「确认导出」即可，一趟走完。
+   * @param {{getRun:()=>object, onSaved?:(res)=>void}} options
+   * @returns {{container: Node, status: Node}}
+   */
+  function createInlineSaveRow(options = {}) {
+    const container = doc.createElement('details');
+    container.setAttribute('data-dbx-inline-save-box', '1');
+    container.style.cssText = 'margin-top:10px;font-size:12px;color:#666;';
+    const summary = doc.createElement('summary');
+    summary.textContent = '把这次的勾选存为导出方案…';
+    summary.style.cssText = 'cursor:pointer;color:#1d7f4f;font-size:12px;outline:none;';
+    const body = doc.createElement('div');
+    body.style.cssText = 'margin-top:8px;display:flex;flex-direction:column;gap:6px;';
+    const hint = doc.createElement('div');
+    hint.textContent = '方案会记住：字段、格式、类别、时间范围、是否补抓详情页、列名。默认方案不会被覆盖。';
+    hint.style.cssText = 'color:#888;line-height:1.5;';
+    const input = doc.createElement('input');
+    input.type = 'text';
+    input.maxLength = 40;
+    input.placeholder = '方案名，例如：轻量归档（只要标题+评分，出 CSV）';
+    input.style.cssText = 'width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;';
+    const actions = doc.createElement('div');
+    actions.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;';
+    const saveBtn = doc.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.textContent = '保存为方案';
+    saveBtn.setAttribute('data-dbx-inline-save', '1');
+    saveBtn.style.cssText = 'padding:5px 12px;border:1px solid #1d7f4f;border-radius:4px;background:#f2f9f5;color:#1d7f4f;font-size:12px;cursor:pointer;';
+    const status = doc.createElement('span');
+    status.setAttribute('data-dbx-inline-save-status', '1');
+    status.style.cssText = 'font-size:12px;color:#888;';
+    saveBtn.addEventListener('click', () => {
+      const res = saveRun(typeof options.getRun === 'function' ? options.getRun() : null, input.value);
+      status.textContent = saveRunMessage(res);
+      status.style.color = res && res.ok === false ? '#c0392b' : '#1d7f4f';
+      if (res && res.ok !== false) {
+        // 存完就把名字清空，避免手滑再点一次生成"xxx 2"
+        input.value = '';
+        if (options.onSaved) options.onSaved(res);
+      }
+    });
+    actions.appendChild(saveBtn);
+    actions.appendChild(status);
+    body.appendChild(hint);
+    body.appendChild(input);
+    body.appendChild(actions);
+    container.appendChild(summary);
+    container.appendChild(body);
+    return { container, status, input, saveBtn };
+  }
+
+  /** 「存为方案…」：把这一次的勾选固化下来（面板/独立入口用；导出对话框走 createInlineSaveRow） */
   function promptSaveAs(run, onDone) {
     const input = doc.createElement('input');
     input.type = 'text';
@@ -239,7 +332,7 @@ export function createProfileUi(deps) {
     hint.textContent = '方案会记住：字段、格式、类别、时间范围、是否补抓详情页、列名。默认方案不会被覆盖。';
     openDialog(doc, {
       title: '把这次的勾选存为导出方案',
-      description: '取消防什么都不改。',
+      description: '取消则什么都不改。',
       contentNodes: [hint, input],
       backdrop: 'none',
       actions: [
@@ -251,18 +344,13 @@ export function createProfileUi(deps) {
           if (onDone) onDone(null);
           return;
         }
-        const res = store.save({ ...run, name: input.value || '未命名方案' }, {
-          allowedFieldIds: fieldIds(),
-          allowedFormats: formatKeys(),
-          allowedTasks: taskKeys(),
-        });
+        const res = saveRun(run, input.value);
         if (!res || res.ok === false) {
-          notice(res && res.reason === 'quota-count' ? `方案数量已达上限（${res.max}）` : '方案保存失败，导出不受影响。');
+          notice(saveRunMessage(res));
           if (onDone) onDone(null);
           return;
         }
-        notice(`已保存方案「${res.name}」`);
-        changed();
+        notice(saveRunMessage(res));
         if (onDone) onDone(res);
       },
     });
@@ -497,6 +585,9 @@ export function createProfileUi(deps) {
     openManager,
     openLabels,
     promptSaveAs,
+    saveRun,
+    saveRunMessage,
+    createInlineSaveRow,
     activePlan,
     summaryText,
     /** 导出层用：把方案变成 {fields, formats, tasks, time, enrich, columnLabels, notes} */

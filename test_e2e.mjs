@@ -697,6 +697,85 @@ await test(
 );
 
 // ============================================================
+// 场景 1B（REPORT.md §9 第 2 条）：格式对话框点「存为方案…」之后，本次导出必须继续
+//   真机现象：存完方案格式对话框直接关掉，导出没跑，得重新点一次「开始导出」。
+//   第 7 轮的 save-profile 分支只被 test_profile_ui 的单元层覆盖（那里没有导出主流程），
+//   所以"保存后是否继续"这件事一直没人在真实链路上验。
+// ============================================================
+
+console.log('\n--- 场景 1B：存为方案后必须继续本次导出 ---');
+
+const spState = { entry: 0, nameFilled: 0, saved: 0 };
+let sSaveProfile;
+try {
+  sSaveProfile = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['spreadsheet'],
+    budgetMs: 25000,
+    probe: (w) => {
+      const dialogs = [...w.document.querySelectorAll('[role="dialog"]')];
+      const fmtDlg = dialogs.find((d) => /选择要导出的文件格式/.test(d.textContent || ''));
+      if (!fmtDlg) return null;
+      const box = fmtDlg.querySelector('[data-dbx-inline-save-box]');
+      if (!box) return spState.entry === 0 ? { step: 'entry-missing' } : null;
+      if (spState.saved) return null;
+      // 三步一口气做完：驱动器在同一个 tick 里就会去点「确认导出」，
+      // 分几个 tick 会被抢先，探到的是"导出已经开始了"而不是内联保存本身。
+      spState.entry = 1;
+      box.open = true;
+      const input = box.querySelector('input[type="text"]');
+      const btn = box.querySelector('[data-dbx-inline-save]');
+      if (!input || !btn) return { step: 'parts-missing' };
+      input.value = '真机复测方案';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      spState.nameFilled = 1;
+      btn.click();
+      spState.saved = 1;
+      return {
+        step: 'save',
+        statusText: (box.querySelector('[data-dbx-inline-save-status]') || {}).textContent || '',
+        // 内联保存绝不能顺带把对话框关掉
+        dialogStillOpen: Boolean(w.document.querySelector('[role=\"dialog\"]')),
+        formatsStillThere: Boolean(w.document.querySelector('[data-dbx-inline-save-box]')),
+      };
+      return null;
+    },
+  });
+} catch (e) {
+  sSaveProfile = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+await test('E2E.72 存为方案是内联保存：不关窗、不取消导出，且方案真的落盘（REPORT §9-2）', () => {
+  assertDriven(sSaveProfile, '场景 1B');
+  const steps = sSaveProfile.probeHits.map((h) => h.step);
+  assert.equal(spState.entry, 1, `格式对话框里应内嵌「存为导出方案」行，实际 probe 步骤：${JSON.stringify(steps)}`);
+  assert.equal(spState.nameFilled, 1, '方案名输入框应可填写');
+  assert.equal(spState.saved, 1, '应能点到「保存为方案」');
+  const savedHit = sSaveProfile.probeHits.find((h) => h.step === 'save');
+  assert.ok(savedHit && /已保存方案/.test(savedHit.statusText), `保存后应就地给出回执，实际：${JSON.stringify(savedHit)}`);
+  assert.equal(savedHit.dialogStillOpen, true, '内联保存不得关闭格式对话框（真机上表现为"存完方案导出被取消"）');
+  assert.equal(savedHit.formatsStillThere, true, '保存后格式勾选列表应还在原处');
+  assert.ok(
+    sSaveProfile.downloads.length >= 1,
+    `保存方案后必须照常产出下载文件，实际 ${sSaveProfile.downloads.length} 个｜状态：${JSON.stringify(sSaveProfile.statusText.slice(0, 90))}`,
+  );
+  const rawPref = sSaveProfile.storage.getItem('douban_media_export_pref:profiles');
+  assert.ok(rawPref, 'localStorage 里应出现方案键（存为方案真的落盘）');
+  const stored = JSON.parse(rawPref);
+  const names = (stored.profiles || stored.values || []).map((x) => x && x.name);
+  assert.ok(names.includes('真机复测方案'), `方案应被保存，实际：${JSON.stringify(names)}`);
+});
+
+if (process.env.E2E_ONLY_SAVE_PROFILE) {
+  console.log(`\n===== 快速复现结束：entry=${spState.entry} name=${spState.nameFilled} saved=${spState.saved} downloads=${sSaveProfile ? sSaveProfile.downloads.length : 'n/a'} terminal=${sSaveProfile ? sSaveProfile.terminal : 'n/a'} =====`);
+  if (sSaveProfile) console.log('状态文案：', JSON.stringify(sSaveProfile.statusText.slice(0, 200)));
+  process.exit(0);
+}
+
+// ============================================================
 // 场景 2：全格式导出（对照组，证明夹具与驱动本身可用）
 // ============================================================
 
@@ -718,11 +797,30 @@ try {
 await test('E2E.3 全格式导出：5 类文件均成功产生下载', () => {
   assertDriven(s2, '场景 2（对照组）');
   assert.ok(!s2.crashed, `不应崩溃，实际状态：${JSON.stringify(s2.statusText.slice(0, 80))}`);
-  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.json', '.md']) {
+  // Obsidian 的交付物变了：不再是散落的单个 .md，而是**一个 zip**（内含每个条目一篇 .md、
+  // 每类型一个 .base 表格视图、以及整包只声明一次来源的 README.txt）。
+  // 这正是 REPORT.md §9 第 9 条要的形态，所以这里进包里核对结构，而不是只看文件名。
+  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.json', '.obsidian.zip']) {
     assert.ok(s2.byName(ext).length >= 1, `应生成 ${ext} 文件，实际：${s2.downloads.map((d) => d.fileName).join(', ')}`);
   }
+  const obsParsed = parseZip(s2.firstByName('.obsidian.zip').bytes);
+  assert.deepEqual(obsParsed.errors, [], 'Obsidian 包必须是合法 zip');
+  const obsNames = obsParsed.entries.map((e) => e.name);
+  assert.ok(obsNames.some((n) => /Douban\/书\/.+\.md$/.test(n)), `包内应有按类型分目录的条目笔记：${obsNames.join(', ')}`);
+  assert.ok(obsNames.some((n) => n.endsWith('.base')), '包内应有 .base 表格视图（Bases 零配置出表格）');
+  assert.ok(obsNames.some((n) => n.endsWith('README.txt')), '包内应有使用说明');
+  const subjectName = obsParsed.entries.find((e) => /Douban\/书\/.+\.md$/.test(e.name)).name;
+  const subjectMd = zipEntryText(obsParsed, subjectName);
+  assert.equal(
+    (subjectMd.match(/douban-books-movies-music-exporter/g) || []).length,
+    1,
+    '导出工具名在单篇笔记里只应出现一次（YAML 属性），不再逐条刷"来源"行',
+  );
+  assert.ok(!/抓取状态|pending/.test(subjectMd), '条目正文不该出现抓取状态');
   assert.ok(s2.requests.length >= 2, '应逐条访问详情页补全字段');
 }, '-');
+
+if (process.env.E2E_STOP_AFTER_S2) process.exit(0);
 
 // ============================================================
 // 场景 3：书影音 CSV 的列语义（Media Type / Raw Info）
@@ -1968,6 +2066,43 @@ try {
       })
     : null;
 } catch (e) { sBcAll = null; console.log(`  ! 广播全格式场景异常：${e.message}`); }
+
+// ------------------------------------------------------------
+// 真机形态复现（REPORT.md §9 第 1、3 条）：分页链接**不带 start**
+//   旧实现把"这是第几页"完全押在 start 参数上，于是每页游标都是 0：
+//     · 恢复导出对话框每翻一页弹一次（实测 15 页点了 15 次）；
+//     · pages 按 start 去重 → 状态栏「已翻 1 页」永远不动。
+//   夹具把 start= 全部剥掉即可复现，第二页用脚本自己导航出去的 URL（应带 dbx_page）。
+// ------------------------------------------------------------
+const BC_NS1 = BC_LIST.replace(/[?&]start=\d+/g, '');
+// 第二页仍然要**有分页链接**：BC_PAGE2 是末页，脚本会当场交付，
+// 「已翻 N 页」那句状态在同一批同步代码里就被覆盖掉，驱动器的采样看不见。
+// 复用第一页夹具（条目 id 相同 → 走合并去重）才是"还在往下翻"的中间态。
+const BC_NS2 = BC_NS1;
+function bcUrlNoStart(extra = '') {
+  return (
+    `https://www.douban.com/people/test/statuses?${EXPORT_FLAG_PARAM}` +
+    `&media=broadcast&export_mode=broadcast&source_id=test&format=all${extra}`
+  );
+}
+let sBcNs1 = null, sBcNs2 = null, sBcNsNav = '';
+try {
+  sBcNs1 = await runBrowserExport({ url: bcUrlNoStart(), listHtml: BC_NS1, formats: ['spreadsheet'], budgetMs: 30000 });
+  sBcNsNav = sBcNs1 && sBcNs1.navigations && sBcNs1.navigations[0] ? sBcNs1.navigations[0].url : '';
+  const carry = sBcNs1 && sBcNs1.states[0] ? { key: sBcNs1.states[0].key, value: sBcNs1.states[0].state } : null;
+  if (sBcNsNav && carry) {
+    sBcNs2 = await runBrowserExport({
+      url: sBcNsNav,
+      listHtml: BC_NS2,
+      formats: ['spreadsheet'],
+      seedState: carry,
+      budgetMs: 40000,
+      timerClampMs: 50,
+    });
+  }
+} catch (e) {
+  console.log(`  ! 广播无 start 场景异常：${e.message}`);
+}
 try {
   // 自定义范围 2026-10：第一页收集 → 翻页 → 第二页跑完导出（第二页没有分页链接）
   const rangeQs = '&t_mode=custom&t_from=2026-10-01&t_to=2026-10-31';
@@ -2145,6 +2280,26 @@ await test('E2E.48 六种格式都产出，且广播正文在每一种产物里�
   const repostEntry = mdNames.find((n) => n.includes('4004'));
   assert.ok(repostEntry, '转发广播应有自己的 .md');
   assert.ok(zipEntryText(pkg, repostEntry).includes('转播来源'), 'MD 应含转发分节');
+});
+
+await test('E2E.73 分页不带 start 时：翻页 URL 自带页码游标，且第二页不再弹「恢复导出」（REPORT §9-1）', () => {
+  assertDriven(sBcNs1, '广播无 start 第一页');
+  assertDriven(sBcNs2, '广播无 start 第二页');
+  assert.ok(/dbx_page=\d+/.test(sBcNsNav), `翻页 URL 应显式带页码游标，实际：${sBcNsNav}`);
+  assert.ok(!/start=/.test(sBcNsNav), `夹具前提：站点链接里没有 start（否则测不到这个形态）`);
+  assert.ok(!sBcNs2.clicked.resume, `第二页不该再弹「恢复导出」，实际点了 ${sBcNs2.clicked.resume ? 1 : 0} 次｜状态：${JSON.stringify(sBcNs2.statusText.slice(0, 80))}`);
+});
+
+await test('E2E.74 页码计数随翻页增长（「已翻 N 页」不再恒为 1，REPORT §9-3）', () => {
+  assertDriven(sBcNs1, '广播无 start 第一页');
+  assertDriven(sBcNs2, '广播无 start 第二页');
+  const seenPages = (r) => Math.max(...r.timeline.map((t) => Number(((t.status || '').match(/已翻 (\d+) 页/) || [])[1] || 0)));
+  assert.equal(seenPages(sBcNs1), 1, `第一页应显示已翻 1 页，状态轨迹：${JSON.stringify(sBcNs1.timeline.map((t) => t.status))}`);
+  assert.equal(
+    seenPages(sBcNs2),
+    2,
+    `第二页应累计到已翻 2 页（同一存档续跑），实际状态轨迹：${JSON.stringify(sBcNs2.timeline.map((t) => t.status))}`,
+  );
 });
 
 await test('E2E.49 时间筛选作用在数据层：导出集合里只有范围内的条目', () => {
@@ -2873,6 +3028,61 @@ await test('E2E.69 没勾「直接导出」时方案只作预选，对话框照�
   assert.ok(fmt, '格式对话框必须出现：默认路径永远保留逐项确认');
   assert.deepEqual(fmt.checked, ['spreadsheet'], `预选应来自方案里存的格式，实际：${fmt.checked.join(',')}`);
   assert.match(fmt.notice, /方案/, `提示条要说明这次是按方案预填的，实际：${fmt.notice}`);
+});
+
+// ============================================================
+// 第 8 轮：真机报告修复 E2E.71
+//
+// 用户在真机把日记导进 Obsidian 后，正文下面出现了豆瓣页面自己的初始化脚本
+// （`.btn-report`、`document.querySelectorAll(...)`）。根因在解析层：正文容器
+// （#note_full / #link-report）里就带着 <script>，而 textContent / innerHTML 不看标签。
+// 单元测试已经守住字段层，这里守的是**交付层**：六种格式的真实产物里都不许有 JS 源码——
+// 因为用户看到的是文件，不是 item 对象。
+// ============================================================
+
+const LEAK_PATTERNS = [/querySelectorAll/, /btn-report/, /DBX-NONCONTENT-MARKER/, /createElement\("span"\)/];
+
+await test('E2E.71 日记的六种产物里都不含页面脚本/样式（Obsidian 与 Notion 同一条链路）', async () => {
+  assert.ok(s15allFormats, '全格式场景应完成');
+  assertDriven(s15allFormats, '日记全格式场景');
+  const texts = [];
+
+  const csv = s15allFormats.firstByName('.csv');
+  assert.ok(csv && csv.content, '应有表格 CSV');
+  texts.push(['表格 CSV', csv.content]);
+
+  const notion = (s15allFormats.files || []).find((f) => /\.notion\.csv$/.test(f.fileName));
+  assert.ok(notion && notion.content, '应有 Notion CSV');
+  texts.push(['Notion CSV', notion.content]);
+
+  const json = s15allFormats.firstByName('.json');
+  if (json && json.content) texts.push(['JSON', json.content]);
+
+  const zip = s15allFormats.firstByName('.obsidian.zip');
+  assert.ok(zip && zip.bytes, '多篇日记应打包成 .obsidian.zip');
+  const parsed = parseZip(zip.bytes);
+  const mdEntry = parsed.entries.find((e) => /\.md$/.test(e.name));
+  assert.ok(mdEntry, `zip 里应有 .md，实际：${parsed.entries.map((e) => e.name).join(', ')}`);
+  texts.push(['Obsidian Markdown', zipEntryText(parsed, mdEntry.name)]);
+  const zipReadme = parsed.entries.find((e) => /README\.md$/.test(e.name));
+  if (zipReadme) texts.push(['Obsidian README', zipEntryText(parsed, zipReadme.name)]);
+
+  const docx = s15allFormats.firstByName('.docx');
+  if (docx && docx.bytes) {
+    // mammoth 读回的是渲染后的正文文本：这一条最接近"用户在 Word 里看到什么"
+    const extracted = await mammoth.extractRawText({ buffer: Buffer.from(docx.bytes) });
+    texts.push(['Word DOCX', String(extracted.value || '')]);
+  }
+
+  assert.ok(texts.length >= 4, `应至少验到 4 种产物，实际 ${texts.length}：${texts.map((t) => t[0]).join(', ')}`);
+  for (const [label, text] of texts) {
+    for (const re of LEAK_PATTERNS) {
+      assert.equal(re.test(text), false, `${label} 混进了页面脚本/样式（命中 ${re}）：\n${text.slice(0, 200)}`);
+    }
+  }
+  // 反向哨兵：不能为了剥脚本把正文一起剥没
+  const mdText = texts.find((t) => t[0] === 'Obsidian Markdown')[1];
+  assert.match(mdText, /春天|搬家|纸箱/, `正文必须还在：${mdText.slice(0, 120)}`);
 });
 
 // ============================================================

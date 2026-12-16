@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.3.0
+// @version      2.4.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -13,6 +13,14 @@
 // @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
+// 更新通道（REPORT.md §9 第 4 条）：没有 @updateURL 时，脚本猫/Tampermonkey 只会停在
+// 安装那一刻的版本 —— 用户永远收不到修复，README 里的新版本特性也就成了空话。
+// 这里指向仓库 main 分支的 raw 产物：URL 不随版本变化，脚本管理器拉回来后靠
+// @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
+// 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
+// 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
+// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -126,6 +134,9 @@ import {
   itemStateKey,
   withMediaTypeAliases,
   BROADCAST_FIELD_SCHEMA,
+  NOTE_FIELD_IDS,
+  BROADCAST_FIELD_IDS,
+  reconcileProfileFields,
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
@@ -361,6 +372,31 @@ import {
     function getCurrentStart() {
       const params = new URLSearchParams(location.search);
       return Number(params.get("start") || "0");
+    }
+    /**
+     * 广播流程的"这是第几页"游标。
+     *
+     * 为什么不能只用 start（REPORT.md §9 第 1、3 条的根因）：
+     *   真机上有些账号的广播分页链接不带 `start=`（豆瓣用过 p= / 纯相对链接 /
+     *   甚至 javascript: 触发），于是 getCurrentStart() 每一页都返回 0，导致
+     *     · `currentStart === 0 && state.items.length > 0` 每页都成立 → 「恢复导出」
+     *       对话框每翻一页弹一次（实测 15 页点了 15 次）；
+     *     · 每页的 page.summary.start 都是 0 → mergeBroadcastPage 按 start 去重，
+     *       pages 数组永远只有一项 → 状态栏「已翻 1 页」全程不动。
+     *   解法：翻页 URL 由我们自己追加一个显式页码游标 dbx_page，
+     *   读的时候按 start → p/page/pn/offset → dbx_page 的优先级取，最后一个都没有才算第一页。
+     */
+    function getBroadcastPageCursor() {
+      const params = new URLSearchParams(location.search);
+      const rawStart = params.get("start");
+      if (rawStart !== null && rawStart !== "") return Number(rawStart) || 0;
+      for (const key of ["p", "page", "pn", "offset"]) {
+        const value = params.get(key);
+        if (value !== null && /^\d+$/.test(value)) return Number(value);
+      }
+      const dbx = params.get("dbx_page");
+      if (dbx !== null && /^\d+$/.test(dbx)) return Number(dbx);
+      return 0;
     }
     function getMediaTypeFromHost() {
       if (location.hostname.startsWith("book.")) return "book";
@@ -2419,32 +2455,40 @@ import {
       if (!isProfileAutoRun()) return null;
       return profileRunPlan();
     }
-    /** 把这一次的勾选存成方案（对话框里的「存为方案」入口） */
-    function saveProfileFromRun(run) {
-      try {
-        profileUi().promptSaveAs(run, () => {});
-      } catch (error) {
-        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String((error && error.message) || error)}`);
-      }
-    }
     /**
      * "按方案直接导出"打开时算出这一轮的选择；任何一项凑不齐就返回 null，
      * 让调用方退回逐项确认——静默导出一张空表比多弹一个对话框严重得多。
      */
+    /** 日记 / 广播专属列的分组：这两组只在本次真有条目时才进表头，所以最容易被方案"漏掉" */
+    function conditionalFieldGroups() {
+      return [
+        { label: "\u65e5\u8bb0\u4e13\u5c5e\u5217", ids: NOTE_FIELD_IDS },
+        { label: "\u5e7f\u64ad\u4e13\u5c5e\u5217", ids: BROADCAST_FIELD_IDS },
+      ];
+    }
+    /** 补齐说明 → 一句人话（自动直导走 overlay 状态，字段对话框走 notice） */
+    function filledFieldsNote(filled) {
+      if (!filled || !filled.length) return "";
+      const parts = filled.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001");
+      return `\u65b9\u6848\u91cc\u6ca1\u63d0\u53ca${parts}\uff0c\u5df2\u6309\u672c\u6b21\u5185\u5bb9\u81ea\u52a8\u8865\u9f50`;
+    }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
       if (!plan) return null;
       const options = collectFieldOptions(selectedMedia);
       const allowed = new Set(options.map((o) => o.key));
-      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      // 不是简单取交集：方案可能是在别的媒体场景下建的，交集会把这一批的专属列裁光
+      const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+      const fields = reconcile.fields;
       for (const o of options) {
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      const note = filledFieldsNote(reconcile.filled);
       return {
         fields,
         formats: plan.formats,
-        notes: plan.notes,
+        notes: note ? [...(plan.notes || []), note] : plan.notes,
         columnLabels: plan.columnLabels,
       };
     }
@@ -2488,11 +2532,16 @@ import {
           : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
         if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
           const allowed = new Set(allIds);
-          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          // REPORT.md §9 第 5 条：交集会把"建方案时还不存在的那组专属列"静默裁掉。
+          // 补齐之后必须说出来，否则用户看到的是"方案生效了、列却莫名其妙少了"。
+          const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+          const picked = reconcile.fields;
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+            const fillNote = filledFieldsNote(reconcile.filled);
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`
+              + (fillNote ? `\uff08${fillNote}\uff09` : "");
           }
         }
         const group = createCheckboxList(document, {
@@ -2506,7 +2555,7 @@ import {
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
           description:
-            "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+            "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9700\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -2602,15 +2651,36 @@ import {
           // 用户可以一键补齐，而不是逐个点。
           showToolbar: true,
         });
+        // REPORT.md §9 第 2 条：原来这里是一个 data-dbx-action="save-profile" 按钮，
+        // 点它等于关闭本对话框，再在关闭回调里开第二个对话框 —— 真机上表现为
+        // "存完方案本次导出被取消"。改成对话框**内部**的内联折叠行：
+        // 保存动作不关窗，存完直接点「确认导出」，一趟走完。
+        let inlineSave = null;
+        try {
+          inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const base = activeProfile() || {};
+              return {
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...group.selectedValues()],
+                scope: (options && options.profileScope) || base.scope || null,
+                time: (options && options.profileTime) || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null,
+              };
+            },
+          });
+        } catch (error) {
+          console.warn(`[\u8C46\u74E3\u5907\u4EFD] inline-save-row-failed: ${String((error && error.message) || error)}`);
+          inlineSave = null;
+        }
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description:
             FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
-          contentNodes: [notice, group.container],
+          contentNodes: inlineSave ? [notice, group.container, inlineSave.container] : [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
-            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
-            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
           ],
           backdrop: "close",
@@ -2630,18 +2700,6 @@ import {
               return;
             }
             memory.save([...selected]);
-            if (action.value === "save-profile") {
-              const base = activeProfile() || {};
-              saveProfileFromRun({
-                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
-                fields: lastFieldSelection || base.fields || null,
-                formats: [...selected],
-                scope: (options && options.profileScope) || base.scope || null,
-                time: (options && options.profileTime) || base.time || null,
-                enrich: base.enrich !== false,
-                columnLabels: base.columnLabels || null,
-              });
-            }
             resolve(selected);
           },
         });
@@ -2867,17 +2925,24 @@ import {
       const spec = fromUrl || (state && state.broadcast && state.broadcast.filter) || { mode: TIME_FILTER_MODES.ALL };
       return spec;
     }
-    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec) {
+    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, cursor) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) return "";
       const url = new URL(nextHref, location.href);
+      if (!/[?&](start|p|page|pn|offset)=/.test(url.search || "")) {
+        // 下一分钟的自己得能认出"我在第几页"：把游标写进 URL，而不是靠内存
+        //（导航是整页刷新，内存里的计数会随文档一起没了）。
+        url.searchParams.set("dbx_page", String((Number(cursor) || 0) + 1));
+      }
       applyExportParams(url, { sourceId, media: selectedMedia, mode, format, runId: state.runId });
       // 不带过去的话，第二页的存档就会用默认范围 —— 用户看到的选择和实际抓的范围不一致
       applyTimeFilterParams(url, spec);
       return url.toString();
     }
     async function runBroadcastExportFlow(payload) {
-      const currentStart = getCurrentStart();
+      // 见 getBroadcastPageCursor()：这里绝不能退回 getCurrentStart()，
+      // 否则不带 start 的广播分页会把「恢复导出」变成每页一问。
+      const currentStart = getBroadcastPageCursor();
       const { sourceId, media: selectedMedia, mode, format } = payload;
       let state = loadState(sourceId, selectedMedia, mode);
       if (!state || !Array.isArray(state.items) || !Array.isArray(state.visitedStarts)) {
@@ -2953,7 +3018,7 @@ import {
         return;
       }
       const stopDecision = decideBroadcastStop(state, filter);
-      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec);
+      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, currentStart);
       setOverlayStatus(
         `${progress}\n本页 ${parsed.items.length} 条（范围内 ${page.inRange}，更早 ${page.before}，更晚 ${page.after}，无时间 ${page.undated}）`
           + (mergeStats.duplicates ? `，页内重复 ${mergeStats.duplicates} 条已合并` : "")

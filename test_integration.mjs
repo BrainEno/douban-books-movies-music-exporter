@@ -14,6 +14,7 @@ import { buildXlsx } from './src/xlsx-builder.mjs';
 import { validateXlsxZip, dataUrlToBytes } from './src/xlsx-builder.mjs';
 import { buildSpreadsheetRows, buildNotionRows } from './src/export-pure.mjs';
 import { parseZip, zipEntryText } from './src/zip-builder.mjs';
+import { OBSIDIAN_ROOT_FOLDER } from './src/obsidian-builder.mjs';
 
 // Mock Blob 和 URL.createObjectURL（仅供测试使用，不影响业务逻辑）
 globalThis.Blob = class Blob {
@@ -354,10 +355,23 @@ await test('I.5 只选择 Obsidian 格式导出不发生异常', () => {
   );
 
   assertOk(downloads.obsidian, 'obsidian 应存在');
-  assertEqual(downloads.obsidian.files.length, 3, '应生成 3 个文件（1 个合并 + 2 篇日记）');
+  // 旧契约是"书影音合并成 1 个 douban-other-*.obsidian.md"；现在一条一个文件 + 每类型一个 .base，
+  // 所以 testItems（1 条书影音 + 2 篇日记）产出 4 个文件。
+  // testItems = 2 本书 + 2 篇日记 → 2 篇条目笔记 + 1 个 .base + 2 篇日记 = 5
+  assertEqual(downloads.obsidian.files.length, 5, '应生成 5 个文件（2 条书影音笔记 + 1 个 .base + 2 篇日记）');
+  assertOk(
+    downloads.obsidian.files.some((f) => f.fileName.endsWith('.base')),
+    'Obsidian 产物里必须有 .base 表格视图（用户装了 Bases 也要零配置就能看到表格）'
+  );
+  assertOk(
+    !downloads.obsidian.files.some((f) => f.fileName.startsWith('douban-other')),
+    '不应再出现合并式 douban-other-*.obsidian.md'
+  );
 
   // 验证：多篇同名日记不应覆盖
-  const noteFiles = downloads.obsidian.files.filter((f) => f.fileName.endsWith('.md') && !f.fileName.startsWith('douban-other'));
+  const noteFiles = downloads.obsidian.files.filter(
+    (f) => f.fileName.endsWith('.md') && !f.fileName.startsWith(`${OBSIDIAN_ROOT_FOLDER}/`)
+  );
   const fileNames = noteFiles.map((f) => f.fileName);
   const uniqueNames = new Set(fileNames);
   assertEqual(fileNames.length, uniqueNames.size, '同名日记文件名应唯一（通过 ID 后缀区分）');
@@ -547,7 +561,9 @@ await test('I.12 混合书影音和日记数据导出', () => {
   assertOk(csvContent.includes('春天的日记'), '混合数据 CSV 应包含日记');
 
   const obsidianFiles = downloads.obsidian.files;
-  const noteFiles = obsidianFiles.filter((f) => f.fileName.endsWith('.md') && !f.fileName.startsWith('douban-other'));
+  const noteFiles = obsidianFiles.filter(
+    (f) => f.fileName.endsWith('.md') && !f.fileName.startsWith(`${OBSIDIAN_ROOT_FOLDER}/`)
+  );
   assertEqual(noteFiles.length, 2, '应生成 2 篇日记文件');
 });
 

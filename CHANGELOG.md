@@ -4,6 +4,52 @@
 `npm run build` 会在校验不通过时直接失败（GreasyFork / Tampermonkey 靠 `@version` 判断要不要更新，
 两边不一致时脚本管理器以为自己是最新的）。
 
+## v2.4.0（2026-12-16）
+
+针对真机测试报告（v2.3.0）§9 的 9 条问题逐条修复，全部在脚本自身层面解决，不依赖用户装插件。
+
+### 变更（Obsidian 导出重做）
+
+- **一个条目 = 一篇笔记**：书影音不再合并成一个 `douban-other-*.obsidian.md`，
+  改为 `Douban/书|影|音/<标题>.md`，每篇顶部是可被 Obsidian Properties 识别的 YAML 属性
+  （`status` / `my_rating`（数字）/ `douban_rating` / `creators`（列表）/ `year` / `cover` …）。
+  合并文件在 Bases 里只占一行，这正是"装了 Bases/Dataview 也看不到表格"的原因。
+- **附带 `.base` 表格视图**：每种类型生成一个 `豆瓣书籍.base` / `豆瓣影视.base` / `豆瓣音乐.base`，
+  只用官方文档列出的语法（`filters` / `properties.displayName` / `views[].type,order,groupBy,summaries`），
+  开箱即得中文表头的表格；另附「按状态分组」与「封面墙」（Cards 视图选 `cover` 即可显示海报）。
+- **可读性**：评分渲染成 `★★★★☆ 4/5`；简评/摘要改用最小必要转义
+  （旧实现把 `- ( ) . > #` 全转义，中文简评满是反斜杠）；rawInfo JSON 不再倒进正文。
+- **去冗余（用户点名）**：正文里不再出现 `抓取状态：pending`、空值的 `创作者：`、
+  以及每条重复的 `> 来源：豆瓣书影音 | 导出工具：…`；
+  工具名与导出时间只在每篇的 YAML 里各出现一次，整包的 README.txt 再声明一次。
+  抓取失败改为正文顶部一条 `[!warning]` callout。
+- 日记同样瘦身：正文后不再重复「标签 / 作者 / 抓取状态 / 来源」，只留一条指向豆瓣原文的链接。
+- README 新增「导入 Obsidian」一节（含 Dataview 示例与属性对照表）。
+
+### 修复
+
+- **广播翻页（§9-1/3）**：分页链接不带 `start=` 时，旧实现每页都判定"我在第 1 页"，
+  于是每翻一页弹一次「恢复导出」（实测 15 页点 15 次），且状态栏「已翻 1 页」永不更新。
+  现在页码游标按 `start → p/page/pn/offset → dbx_page` 取值，翻页 URL 自带显式 `dbx_page`。
+- **存为方案不再取消导出（§9-2）**：格式对话框里的「存为方案…」改为**对话框内联折叠行**，
+  保存不关窗、不重开二次对话框，存完直接点「确认导出」继续本轮。
+- **日记正文混入豆瓣页面脚本（§8）**：正文抓取只取可见内容，`script/style/noscript/template`
+  在 Markdown、HTML、DOCX、Notion 四条链路上统一剔除（此前 `bodyHtml` 会把豆瓣的内联 JS/CSS 整段带走）。
+- **方案字段跨媒体被静默裁剪（§9-5）**：新增 `reconcileProfileFields` ——
+  方案若对"日记/广播专属列"这一组只字未提（建方案时该组还不存在），本次自动补齐并在
+  状态栏/字段对话框里说明；只要提过其中任一独有字段，就完全尊重用户的选择。
+- **迁移兜底口径不一致（§9-7）**：存档外壳 `schemaVersion` 过期与单条方案 `profileVersion` 过期
+  分开上报。前者不再谎称"旧内容按默认处理"（实测字段照样生效），后者会明确标出
+  "本方案已回退为默认口径"。
+- 文案：`必霉` → `必需`、`取消防什么都不改` → `取消则什么都不改`。
+
+### 发布/安装
+
+- 头部补 `@updateURL` 与 `@downloadURL`（§9-4）：没有它们，已安装的用户永远收不到新版本。
+- 构建同时产出 `script.user.js`（与 `script.js` 逐字节相同的别名，§9-6）：
+  真机实测脚本猫只把 `.user.js` 结尾的链接当"可安装脚本"，raw 的 `.js` 直链不弹安装页；
+  README 安装章节改写，`npm run build` 增加头部缺少更新通道的构建期校验。
+
 ## v2.3.0（2026-12-15 已发布）
 
 发布物：<https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.3.0>
