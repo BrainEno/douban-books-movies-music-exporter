@@ -38,6 +38,8 @@ description: 在真实机器上（浏览器 + 脚本管理器 + Notion/Obsidian�
 ```
 
 - `<EVIDENCE_ROOT>` 用用户长期保存目录（当前约定：`D:\douban-script-test-<日期>\`）。**不要删历史证据**，它是回归对比的基线。
+  **证据目录必须写在仓库之外**（`.gitignore` 已防御性屏蔽 `evidence/`、`*.backup.zip`、`*.diagnostic.zip`）：
+  里面含账号昵称、条目链接与几十 MB 的 DOM 原文，进 git 就是把隐私推上 GitHub。
 - 所有文件路径在 `evidence.json` 里写**相对路径**（相对 evidence 根目录）。
 - 目录名带时间戳，同一个 case 可以有多轮，便于对比"上一轮 0 填充、这一轮 100 填充"。
 
