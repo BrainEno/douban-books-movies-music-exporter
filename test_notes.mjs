@@ -12,6 +12,9 @@ import {
   qs,
   qsa,
   elementToMarkdown,
+  visibleText,
+  withoutNonContentNodes,
+  NON_CONTENT_TAGS,
   yamlEscape,
   yamlSerializeString,
   yamlSerializeArray,
@@ -442,6 +445,73 @@ await test('B.9 未知页面结构不应崩溃，应标记为失败', () => {
   const result = parseNoteDetail(weirdDoc, item);
   assertEqual(result.fetchStatus, 'failed', '未知结构应标记为失败');
   assertOk(result.fetchError.includes('正文容器未找到'), '应有明确错误信息');
+});
+
+// ============================================================
+// 测试 E: 正文里的页面脚本/样式必须剥掉（2026-12-16 真机报告的头号缺陷）
+//
+// 为什么夹具里要故意塞一段 <script>：真机豆瓣把「投诉 / 分享」按钮的初始化脚本写在
+// 正文容器（#link-report / #note_full .note）**内部**，而 textContent / innerHTML 不看标签。
+// 原来的夹具没有内联脚本，于是 33 条断言全绿而用户的 Obsidian 里满是 JS 源码——
+// 这正是"夹具比真实页面更干净"造成的假绿灯。
+// ============================================================
+
+await test('E.1 正文容器里的 <script>/<style> 一个字都不进 bodyMarkdown / bodyText / bodyHtml', () => {
+  const doc = parseHTML(noteDetailHTML);
+  const result = parseNoteDetail(doc, { subjectId: '1001', link: 'https://www.douban.com/note/1001/' });
+  const fields = { bodyMarkdown: result.bodyMarkdown, bodyText: result.bodyText, bodyHtml: result.bodyHtml };
+  for (const name of Object.keys(fields)) {
+    const text = String(fields[name] || '');
+    assertOk(text.length > 0, `${name} 不该是空的（剥过头了）`);
+    assertOk(!/DBX-NONCONTENT-MARKER/.test(text), `${name} 混进了页面脚本/样式`);
+    assertOk(!/querySelectorAll/.test(text), `${name} 混进了 JS 源码`);
+    assertOk(!/btn-report/.test(text), `${name} 混进了样式规则`);
+  }
+  assertOk(result.bodyMarkdown.includes('春天来了，万物复苏。'), '剥脚本不能把正文一起剥掉');
+  assertOk(result.bodyMarkdown.includes('今天的心情'), '标题结构必须保留');
+});
+
+await test('E.2 elementToMarkdown 跳过非内容标签，但保留同级的正常内容', () => {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = '<p>真段落</p><script>var leak = "LEAK-ME";</script><style>.x{color:red}</style><p>另一段</p>';
+  const md = elementToMarkdown(wrap);
+  assertOk(md.includes('真段落') && md.includes('另一段'), '正常段落要在');
+  assertOk(!/LEAK-ME/.test(md) && !/color:red/.test(md), `脚本/样式不该进 markdown：${md}`);
+});
+
+await test('E.3 链接文字里的脚本同样不抄（<a> 内嵌 script 的怪结构）', () => {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = '<a href="/subject/1/">书名<script>innerLeak()</script></a>';
+  const md = elementToMarkdown(wrap);
+  assertOk(md.includes('[书名](/subject/1/)'), `链接要正常产出：${md}`);
+  assertOk(!/innerLeak/.test(md), '链接里的脚本不能变成链接文字');
+});
+
+await test('E.4 visibleText == textContent（无脚本时），有脚本时只少脚本', () => {
+  const clean = document.createElement('div');
+  clean.innerHTML = '<p>甲 <strong>乙</strong> 丙</p>';
+  assertEqual(visibleText(clean), clean.textContent, '没有非内容节点时必须完全等价');
+  const dirty = document.createElement('div');
+  dirty.innerHTML = '<p>甲</p><script>zz()</script>';
+  assertEqual(visibleText(dirty), '甲', '有脚本时只去掉脚本部分');
+});
+
+await test('E.5 剥离用的是克隆：原容器还能继续被查询图片/嵌入链接', () => {
+  const doc = parseHTML(noteDetailHTML);
+  const result = parseNoteDetail(doc, { subjectId: '1001', link: 'https://www.douban.com/note/1001/' });
+  assertOk(result.images.length >= 2, `图片仍要收到（实际 ${result.images.length} 张）`);
+  assertOk(result.embeddedLinks.length >= 3, `嵌入链接仍要收到（实际 ${result.embeddedLinks.length} 条）`);
+  const host = doc.querySelector('#note_full .note');
+  assertOk(host.querySelector('script') !== null, '原 DOM 不许被改动（改了就影响后续抓取）');
+  const stripped = withoutNonContentNodes(host);
+  assertOk(stripped.querySelector('script') === null, '克隆上必须剥干净');
+  assertOk(host.querySelector('script') !== null, 'withoutNonContentNodes 不许动原节点');
+});
+
+await test('E.6 NON_CONTENT_TAGS 覆盖 script/style/noscript/template', () => {
+  for (const tag of ['script', 'style', 'noscript', 'template']) {
+    assertOk(NON_CONTENT_TAGS.indexOf(tag) >= 0, `缺少 ${tag}`);
+  }
 });
 
 // ============================================================

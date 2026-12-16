@@ -114,12 +114,26 @@ await test('B.2 CSV 不出现 [object Object]，也没有把整个对象 JSON �
   assert.ok(!/"repost":"\{/.test(csv) && !csv.includes('"bodyMarkdown"'), `单元格不应是整段 JSON：${csv.slice(0, 160)}`);
 });
 
-await test('B.3 Notion CSV：双语列名 + 正文与标签列都齐', () => {
+await test('B.3 Notion CSV：广播独立成库，中文列名 + 内容仍可读回', () => {
+  // 表头口径改了（任务书 §五-5：不该再是「动态类型 / Activity」这种中英混排）。
+  // 断言跟着换成新契约，并且**加严**：既要证明双语尾巴没了，也要证明内容没被丢掉。
   const d = run(new Set(['notion']));
-  const head = d.notion.content.split('\r\n')[0];
-  assert.ok(head.includes('广播内容 / Body'), head.slice(0, 200));
-  assert.ok(head.includes('动态类型 / Activity'), head.slice(0, 200));
+  const head = d.notion.content.replace(/^\uFEFF/, '').split('\r\n')[0];
+  assert.equal(d.notion.perDatabase, true, '整批都是广播时必须分库出表');
+  assert.equal(d.notion.fileName, '豆瓣广播.csv');
+  assert.ok(head.includes('"动态类型"'), head.slice(0, 240));
+  assert.ok(head.includes('"内容摘要"'), '正文走摘要列 + 页面文件，不进会被截断的属性');
+  assert.ok(!head.includes(' / '), `列名不该再有双语尾巴：${head}`);
   assert.ok(d.notion.content.includes('推荐网页'), '活动类型名应出现在数据行里');
+  assert.ok(d.notion.content.includes('阳台的多肉换完了盆'), '广播内容必须能在 Notion 交付里读回来');
+});
+
+await test('B.3b 广播 CSV 不被塞进日记专属列，也不带媒体字段', () => {
+  const d = run(new Set(['notion']));
+  const head = d.notion.content.replace(/^\uFEFF/, '').split('\r\n')[0];
+  for (const absent of ['标签', 'ISBN', '出版社', '豆瓣评分', '媒体类型', '正文']) {
+    assert.ok(!head.includes(`"${absent}"`), `广播库不该有列 ${absent}：${head}`);
+  }
 });
 
 await test('B.4 XLSX：SheetJS 读回来仍有广播正文', async () => {

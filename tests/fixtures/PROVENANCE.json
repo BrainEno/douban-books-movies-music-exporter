@@ -1,0 +1,167 @@
+{
+  "$comment": "第 10 轮 §三-5：夹具来源必须可机读地区分「合成」与「真实抓包」。真实样本只能由浏览器另存 / 诊断包导出后放入 tests/fixtures/real/，并在本文件里登记 sha256 与采集时间。",
+  "syntheticDir": "tests/fixtures/e2e, tests/fixtures/notes",
+  "realDir": "tests/fixtures/real",
+  "fixtures": {
+    "tests/fixtures/e2e/backup-book-do.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-book-p1.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-book-p2.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-book-wish.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-movie-do.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-movie-p1.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-movie-p2.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-movie-wish.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-music-do.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-music-p1.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/backup-music-wish.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100001.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100002.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100003.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100004.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100005.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100006.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100007.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-detail-100008.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-list-many.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-list-polluted.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-list-unknown-structure.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/book-list.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/broadcast-empty.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/broadcast-list-page2.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/broadcast-list.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/broadcast-login.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/doulist-detail-movie-300001.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/doulist.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/movie-detail-300001.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/movie-roles-list.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/music-detail-600001.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/music-roles-list.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/note-detail-2001.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/note-detail-2002.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/e2e/note-list.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/notes/note-detail-images.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/notes/note-detail-sample.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/notes/note-list-sample.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    },
+    "tests/fixtures/notes/note-login-blocked.html": {
+      "provenance": "synthetic",
+      "label": "合成夹具（手工构造，非豆瓣抓包快照）"
+    }
+  }
+}

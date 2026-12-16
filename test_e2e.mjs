@@ -119,7 +119,10 @@ class MockStorage {
   getItem(key) {
     return this.store.has(key) ? this.store.get(key) : null;
   }
-  setItem(key, value) {
+  setItem(rawKey, value) {
+    // 与真 localStorage 对齐：键强制成字符串。否则测试驱动传错 key 时 Map 里会留下
+    // undefined，后面的 states() 直接崩在驱动里，看起来像产品的错。
+    const key = String(rawKey);
     this.calls += 1;
     const bytes = String(value).length;
     let itemsLen = -1;
@@ -203,6 +206,7 @@ class MockStorage {
   states() {
     const out = [];
     for (const [k, v] of this.store) {
+      if (typeof k !== 'string') continue; // 防御：见 setItem 的字符串化
       if (k.startsWith('douban_media_export_state:')) {
         try {
           out.push({ key: k, state: JSON.parse(v) });
@@ -266,7 +270,7 @@ async function runBrowserExport({
   probe = null, // (w, ctx) => {...}：每个 tick 调用一次，供 a11y 断言记录对话框状态（E2E.22）
   seedStorage = null, // {'douban_media_export_pref:formats': '...'}：预置偏好（历史/旧版存档）
   timerClampMs = null, // 把 >timerClampMs 的 setTimeout 延迟压到 1ms：让 100 篇这类大负载跑得动
-  dialogPlan = [], // [{key, heading:/…/, label:/…/, uncheck:/…/}]：一键备份这类新增弹窗的推进步骤
+  dialogPlan = [], // [{key, heading:/…/, label:/…/, uncheck:/…/, check:/…/}]：一键备份这类新增弹窗的推进步骤
   dispatchBeforeUnload = false, // 收尾时派发 beforeunload，用于验证 Blob URL 是否被可靠释放
 }) {
   const virtualConsole = new VirtualConsole(); // 静默 jsdom 的 "Not implemented: navigation" 等噪音
@@ -485,6 +489,13 @@ async function runBrowserExport({
           if (step.uncheck.test((cb.parentElement?.textContent || '') + (cb.getAttribute('aria-label') || ''))) cb.checked = false;
         });
       }
+      if (step.check) {
+        // 第 10 轮 §一-3「任意组合」：先清空再只勾想要的（uncheck /.+/ + check /想读/）。
+        // 没有这一步就只能测"减法"，测不了"我只要这一档"。
+        [...w.document.querySelectorAll('input[type=checkbox]')].forEach((cb) => {
+          if (step.check.test((cb.parentElement?.textContent || '') + (cb.getAttribute('aria-label') || ''))) cb.checked = true;
+        });
+      }
       btn.click();
       dialogClicked[key] = true;
       dialogSteps.push(key);
@@ -697,6 +708,85 @@ await test(
 );
 
 // ============================================================
+// 场景 1B（REPORT.md §9 第 2 条）：格式对话框点「存为方案…」之后，本次导出必须继续
+//   真机现象：存完方案格式对话框直接关掉，导出没跑，得重新点一次「开始导出」。
+//   第 7 轮的 save-profile 分支只被 test_profile_ui 的单元层覆盖（那里没有导出主流程），
+//   所以"保存后是否继续"这件事一直没人在真实链路上验。
+// ============================================================
+
+console.log('\n--- 场景 1B：存为方案后必须继续本次导出 ---');
+
+const spState = { entry: 0, nameFilled: 0, saved: 0 };
+let sSaveProfile;
+try {
+  sSaveProfile = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['spreadsheet'],
+    budgetMs: 25000,
+    probe: (w) => {
+      const dialogs = [...w.document.querySelectorAll('[role="dialog"]')];
+      const fmtDlg = dialogs.find((d) => /选择要导出的文件格式/.test(d.textContent || ''));
+      if (!fmtDlg) return null;
+      const box = fmtDlg.querySelector('[data-dbx-inline-save-box]');
+      if (!box) return spState.entry === 0 ? { step: 'entry-missing' } : null;
+      if (spState.saved) return null;
+      // 三步一口气做完：驱动器在同一个 tick 里就会去点「确认导出」，
+      // 分几个 tick 会被抢先，探到的是"导出已经开始了"而不是内联保存本身。
+      spState.entry = 1;
+      box.open = true;
+      const input = box.querySelector('input[type="text"]');
+      const btn = box.querySelector('[data-dbx-inline-save]');
+      if (!input || !btn) return { step: 'parts-missing' };
+      input.value = '真机复测方案';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      spState.nameFilled = 1;
+      btn.click();
+      spState.saved = 1;
+      return {
+        step: 'save',
+        statusText: (box.querySelector('[data-dbx-inline-save-status]') || {}).textContent || '',
+        // 内联保存绝不能顺带把对话框关掉
+        dialogStillOpen: Boolean(w.document.querySelector('[role=\"dialog\"]')),
+        formatsStillThere: Boolean(w.document.querySelector('[data-dbx-inline-save-box]')),
+      };
+      return null;
+    },
+  });
+} catch (e) {
+  sSaveProfile = null;
+  console.log(`  ! 场景执行异常：${e.message}`);
+}
+
+await test('E2E.72 存为方案是内联保存：不关窗、不取消导出，且方案真的落盘（REPORT §9-2）', () => {
+  assertDriven(sSaveProfile, '场景 1B');
+  const steps = sSaveProfile.probeHits.map((h) => h.step);
+  assert.equal(spState.entry, 1, `格式对话框里应内嵌「存为导出方案」行，实际 probe 步骤：${JSON.stringify(steps)}`);
+  assert.equal(spState.nameFilled, 1, '方案名输入框应可填写');
+  assert.equal(spState.saved, 1, '应能点到「保存为方案」');
+  const savedHit = sSaveProfile.probeHits.find((h) => h.step === 'save');
+  assert.ok(savedHit && /已保存方案/.test(savedHit.statusText), `保存后应就地给出回执，实际：${JSON.stringify(savedHit)}`);
+  assert.equal(savedHit.dialogStillOpen, true, '内联保存不得关闭格式对话框（真机上表现为"存完方案导出被取消"）');
+  assert.equal(savedHit.formatsStillThere, true, '保存后格式勾选列表应还在原处');
+  assert.ok(
+    sSaveProfile.downloads.length >= 1,
+    `保存方案后必须照常产出下载文件，实际 ${sSaveProfile.downloads.length} 个｜状态：${JSON.stringify(sSaveProfile.statusText.slice(0, 90))}`,
+  );
+  const rawPref = sSaveProfile.storage.getItem('douban_media_export_pref:profiles');
+  assert.ok(rawPref, 'localStorage 里应出现方案键（存为方案真的落盘）');
+  const stored = JSON.parse(rawPref);
+  const names = (stored.profiles || stored.values || []).map((x) => x && x.name);
+  assert.ok(names.includes('真机复测方案'), `方案应被保存，实际：${JSON.stringify(names)}`);
+});
+
+if (process.env.E2E_ONLY_SAVE_PROFILE) {
+  console.log(`\n===== 快速复现结束：entry=${spState.entry} name=${spState.nameFilled} saved=${spState.saved} downloads=${sSaveProfile ? sSaveProfile.downloads.length : 'n/a'} terminal=${sSaveProfile ? sSaveProfile.terminal : 'n/a'} =====`);
+  if (sSaveProfile) console.log('状态文案：', JSON.stringify(sSaveProfile.statusText.slice(0, 200)));
+  process.exit(0);
+}
+
+// ============================================================
 // 场景 2：全格式导出（对照组，证明夹具与驱动本身可用）
 // ============================================================
 
@@ -718,11 +808,35 @@ try {
 await test('E2E.3 全格式导出：5 类文件均成功产生下载', () => {
   assertDriven(s2, '场景 2（对照组）');
   assert.ok(!s2.crashed, `不应崩溃，实际状态：${JSON.stringify(s2.statusText.slice(0, 80))}`);
-  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.json', '.md']) {
+  // Obsidian 的交付物变了：不再是散落的单个 .md，而是**一个 zip**（内含每个条目一篇 .md、
+  // 每类型一个 .base 表格视图、以及整包只声明一次来源的 README.txt）。
+  // 这正是 REPORT.md §9 第 9 条要的形态，所以这里进包里核对结构，而不是只看文件名。
+  // 第 9 轮 §五：Notion 不再是"一份 .notion.csv 全库混装"，而是**每库一个 CSV，
+  // 文件名就是库名**（豆瓣书籍.csv / 豆瓣影视.csv …），因为 Notion 导入时用文件名当库名，
+  // 用户不必再手动重命名。所以这里按库名核对，而不是按 .notion.csv 后缀。
+  assert.ok(s2.byName('.csv').some((f) => /^豆瓣书籍\.csv$/.test(f.fileName)),
+    `应交付以库名命名的 Notion CSV（豆瓣书籍.csv），实际：${s2.downloads.map((d) => d.fileName).join(', ')}`);
+  for (const ext of ['.csv', '.xlsx', '.json', '.obsidian.zip']) {
     assert.ok(s2.byName(ext).length >= 1, `应生成 ${ext} 文件，实际：${s2.downloads.map((d) => d.fileName).join(', ')}`);
   }
+  const obsParsed = parseZip(s2.firstByName('.obsidian.zip').bytes);
+  assert.deepEqual(obsParsed.errors, [], 'Obsidian 包必须是合法 zip');
+  const obsNames = obsParsed.entries.map((e) => e.name);
+  assert.ok(obsNames.some((n) => /Douban\/书\/.+\.md$/.test(n)), `包内应有按类型分目录的条目笔记：${obsNames.join(', ')}`);
+  assert.ok(obsNames.some((n) => n.endsWith('.base')), '包内应有 .base 表格视图（Bases 零配置出表格）');
+  assert.ok(obsNames.some((n) => n.endsWith('README.txt')), '包内应有使用说明');
+  const subjectName = obsParsed.entries.find((e) => /Douban\/书\/.+\.md$/.test(e.name)).name;
+  const subjectMd = zipEntryText(obsParsed, subjectName);
+  assert.equal(
+    (subjectMd.match(/douban-books-movies-music-exporter/g) || []).length,
+    1,
+    '导出工具名在单篇笔记里只应出现一次（YAML 属性），不再逐条刷"来源"行',
+  );
+  assert.ok(!/抓取状态|pending/.test(subjectMd), '条目正文不该出现抓取状态');
   assert.ok(s2.requests.length >= 2, '应逐条访问详情页补全字段');
 }, '-');
+
+if (process.env.E2E_STOP_AFTER_S2) process.exit(0);
 
 // ============================================================
 // 场景 3：书影音 CSV 的列语义（Media Type / Raw Info）
@@ -1523,20 +1637,27 @@ await test('E2E.27 mammoth（真实 docx 读取库）能打开端到端产出的
   assert.match(r.value, /搬家/, '标签应读得回来');
 });
 
-await test('E2E.28 日记导出的 Notion CSV 必须带正文/标签列（审计缺陷的回归防线）', () => {
+await test('E2E.28 日记的 Notion 交付必须带正文与标签，且表头是纯中文', () => {
   assertDriven(s14, '场景 14');
-  const notion = (s14.files || []).find((f) => /\.notion\.csv$/.test(f.fileName));
-  assert.ok(notion && notion.content, `应产出 .notion.csv，实际：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
-  // 列名沿用本仓库既有约定：表头写中英双语 label（Notion 导入后属性名即"正文 / Body"），
-  // 与 E2E.10 断言 "条目ID / Subject ID" 是同一套。
-  const rows = csvTable(notion.content);
-  const header = Object.keys(rows[0] || {});
-  for (const col of ['正文 / Body', '标签 / Tags', '发布时间 / Published At']) {
-    assert.ok(header.includes(col), `Notion CSV 表头应含「${col}」（否则日记导入 Notion 后是空页），实际：${JSON.stringify(header.slice(0, 8))}`);
+  // 第 9 轮 §三/§五：日记正文**不进 Notion 属性**（富文本属性约 2000 字上限，
+  // 塞进去就是静默截断）。交付形态改为：一个 .notion.zip = 属性 CSV（含显式标注的
+  // 正文摘要列）+ 每篇一页的 豆瓣日记/*.md。断言也随之从"CSV 里有整篇正文"
+  // 改成"摘要在 CSV、全文在页面"，强度不降：两处都要读得回正文。
+  const notion = notionDeliverable(s14);
+  assert.equal(notion.kind, 'zip', `日记应交付 .notion.zip（属性 CSV + 每条一页），实际：${(s14.downloads || []).map((d) => d.fileName).join(', ')}`);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0] || [];
+  assert.ok(!header.some((h) => /\/[A-Za-z]/.test(h)), `Notion 表头不该是中英双语（"正文 / Body"），实际：${header.join(' | ')}`);
+  for (const col of ['正文摘要', '标签', '发布时间']) {
+    assert.ok(header.includes(col), `属性 CSV 表头应含「${col}」，实际：${JSON.stringify(header.slice(0, 10))}`);
   }
-  const bodyCell = (rows[0] || {})['正文 / Body'] || '';
-  assert.match(bodyCell, /堆积了三年/, '正文单元格必须真的有正文内容');
-  assert.match((rows[0] || {})['标签 / Tags'] || '', /搬家/, '标签列必须有值');
+  const bodyIdx = header.indexOf('正文摘要');
+  assert.ok(String((rows[1] || [])[bodyIdx] || '').length > 4, '摘要列要真的有内容，不是空串');
+  assert.equal(notion.pages.length >= 2, true, `包内应每篇日记一个 .md，实际：${notion.pages.map((x) => x.name).join(', ')}`);
+  assert.ok(notion.pages.some((x) => /豆瓣日记\//.test(x.name)), '页面文件应在 豆瓣日记/ 目录下');
+  const full = notion.pages.map((x) => x.text).join('\n');
+  assert.match(full, /堆积了三年/, '正文全文必须能在页面里读回来');
+  assert.match(full, /搬家/, '标签要进页面');
 });
 
 await test('E2E.29 表格 CSV 在日记导出里同样带正文列，书影音导出不带（避免空列噪声）', () => {
@@ -1800,9 +1921,11 @@ await test('E2E.36 面板明确选了 Notion：历史（表格+Markdown）不得
   assert.ok(hit, '前置：驱动器应看到格式对话框');
   assert.deepEqual(hit.checked, ['notion'], `对话框应只勾 notion（面板的本次选择），实际 ${JSON.stringify(hit.checked)}`);
   assert.ok(/面板|你在面板/.test(hit.notice), `提示应说明勾选来自面板选择，实际：${hit.notice}`);
-  const csvFiles = s16panel.downloads.filter((d) => /\.csv$/.test(d.fileName));
-  assert.equal(csvFiles.length, 1, `只应下载 Notion CSV 一份，实际：${s16panel.downloads.map((d) => d.fileName).join(', ')}`);
-  assert.ok(/\.notion\.csv$/.test(csvFiles[0].fileName), '下载的必须是 .notion.csv');
+  // 日记勾 Notion 时的交付物是一份 .notion.zip（属性 CSV 在包里），仍然只有一份文件
+  const hits = s16panel.downloads.filter((d) => /\.notion\.zip$|^豆瓣.+\.csv$/.test(d.fileName));
+  assert.equal(hits.length, 1, `只应下载 Notion 产物一份，实际：${s16panel.downloads.map((d) => d.fileName).join(', ')}`);
+  assert.ok(/\.notion\.zip$/.test(hits[0].fileName) || /^豆瓣.+\.csv$/.test(hits[0].fileName),
+    `下载的必须是 Notion 交付物，实际 ${hits[0].fileName}`);
 }, 'PR#7-3');
 
 await test('E2E.37 面板留在默认「全部导出」时仍沿用历史（记忆功能不能被优先级修死）', () => {
@@ -1968,6 +2091,43 @@ try {
       })
     : null;
 } catch (e) { sBcAll = null; console.log(`  ! 广播全格式场景异常：${e.message}`); }
+
+// ------------------------------------------------------------
+// 真机形态复现（REPORT.md §9 第 1、3 条）：分页链接**不带 start**
+//   旧实现把"这是第几页"完全押在 start 参数上，于是每页游标都是 0：
+//     · 恢复导出对话框每翻一页弹一次（实测 15 页点了 15 次）；
+//     · pages 按 start 去重 → 状态栏「已翻 1 页」永远不动。
+//   夹具把 start= 全部剥掉即可复现，第二页用脚本自己导航出去的 URL（应带 dbx_page）。
+// ------------------------------------------------------------
+const BC_NS1 = BC_LIST.replace(/[?&]start=\d+/g, '');
+// 第二页仍然要**有分页链接**：BC_PAGE2 是末页，脚本会当场交付，
+// 「已翻 N 页」那句状态在同一批同步代码里就被覆盖掉，驱动器的采样看不见。
+// 复用第一页夹具（条目 id 相同 → 走合并去重）才是"还在往下翻"的中间态。
+const BC_NS2 = BC_NS1;
+function bcUrlNoStart(extra = '') {
+  return (
+    `https://www.douban.com/people/test/statuses?${EXPORT_FLAG_PARAM}` +
+    `&media=broadcast&export_mode=broadcast&source_id=test&format=all${extra}`
+  );
+}
+let sBcNs1 = null, sBcNs2 = null, sBcNsNav = '';
+try {
+  sBcNs1 = await runBrowserExport({ url: bcUrlNoStart(), listHtml: BC_NS1, formats: ['spreadsheet'], budgetMs: 30000 });
+  sBcNsNav = sBcNs1 && sBcNs1.navigations && sBcNs1.navigations[0] ? sBcNs1.navigations[0].url : '';
+  const carry = sBcNs1 && sBcNs1.states[0] ? { key: sBcNs1.states[0].key, value: sBcNs1.states[0].state } : null;
+  if (sBcNsNav && carry) {
+    sBcNs2 = await runBrowserExport({
+      url: sBcNsNav,
+      listHtml: BC_NS2,
+      formats: ['spreadsheet'],
+      seedState: carry,
+      budgetMs: 40000,
+      timerClampMs: 50,
+    });
+  }
+} catch (e) {
+  console.log(`  ! 广播无 start 场景异常：${e.message}`);
+}
 try {
   // 自定义范围 2026-10：第一页收集 → 翻页 → 第二页跑完导出（第二页没有分页链接）
   const rangeQs = '&t_mode=custom&t_from=2026-10-01&t_to=2026-10-31';
@@ -2118,14 +2278,19 @@ await test('E2E.47 页面结构不是广播列表时必须报结构问题（不�
 await test('E2E.48 六种格式都产出，且广播正文在每一种产物里都活着', async () => {
   assertDriven(sBcAll, '广播全格式');
   const names = sBcAll.downloads.map((d) => d.fileName);
-  for (const ext of ['.csv', '.notion.csv', '.xlsx', '.obsidian.zip', '.docx', '.json']) {
+  for (const ext of ['.csv', '.notion.zip', '.xlsx', '.obsidian.zip', '.docx', '.json']) {
     assert.ok(names.some((n) => n.endsWith(ext)), `缺少 ${ext} 产物：${names.join(', ')}`);
   }
   const csv = sBcAll.byName('.csv')[0].content;
   assert.ok(csv.includes('广播内容 / Body') || csv.includes('正文 / Body'), 'CSV 应有广播正文列');
   assert.ok(csv.includes('这个说法有意思'), 'CSV 应含广播文本（转播按语）');
-  const notion = sBcAll.byName('.notion.csv')[0].content;
-  assert.ok(notion.includes('动态类型 / Activity'), 'Notion CSV 应有活动类型列');
+  // 广播同日记：正文走页面文件，属性 CSV 只留标注过的摘要列（§三-4 禁止静默截断）
+  const notion = notionDeliverable(sBcAll);
+  const bcHeader = (parseCsvRows(notion.csv)[0] || []).join('|');
+  assert.ok(/动态类型/.test(bcHeader), `Notion 属性表应有活动类型列，实际：${bcHeader}`);
+  assert.ok(!/\/[A-Za-z]/.test(bcHeader), `Notion 表头不该中英双语：${bcHeader}`);
+  assert.ok(notion.pages.length >= 10, `广播应每条一页，实际 ${notion.pages.length} 页`);
+  assert.ok(notion.pages.some((x) => x.text.includes('植物是需要谈话的')), '转发原文要在页面里读得回来');
   const json = JSON.parse(sBcAll.byName('.json')[0].content);
   assert.equal(json.length, 11, `两页去重后应 11 条，实际 ${json.length}`);
   const reshare = json.find((x) => x.broadcastId === '4004');
@@ -2145,6 +2310,26 @@ await test('E2E.48 六种格式都产出，且广播正文在每一种产物里�
   const repostEntry = mdNames.find((n) => n.includes('4004'));
   assert.ok(repostEntry, '转发广播应有自己的 .md');
   assert.ok(zipEntryText(pkg, repostEntry).includes('转播来源'), 'MD 应含转发分节');
+});
+
+await test('E2E.73 分页不带 start 时：翻页 URL 自带页码游标，且第二页不再弹「恢复导出」（REPORT §9-1）', () => {
+  assertDriven(sBcNs1, '广播无 start 第一页');
+  assertDriven(sBcNs2, '广播无 start 第二页');
+  assert.ok(/dbx_page=\d+/.test(sBcNsNav), `翻页 URL 应显式带页码游标，实际：${sBcNsNav}`);
+  assert.ok(!/start=/.test(sBcNsNav), `夹具前提：站点链接里没有 start（否则测不到这个形态）`);
+  assert.ok(!sBcNs2.clicked.resume, `第二页不该再弹「恢复导出」，实际点了 ${sBcNs2.clicked.resume ? 1 : 0} 次｜状态：${JSON.stringify(sBcNs2.statusText.slice(0, 80))}`);
+});
+
+await test('E2E.74 页码计数随翻页增长（「已翻 N 页」不再恒为 1，REPORT §9-3）', () => {
+  assertDriven(sBcNs1, '广播无 start 第一页');
+  assertDriven(sBcNs2, '广播无 start 第二页');
+  const seenPages = (r) => Math.max(...r.timeline.map((t) => Number(((t.status || '').match(/已翻 (\d+) 页/) || [])[1] || 0)));
+  assert.equal(seenPages(sBcNs1), 1, `第一页应显示已翻 1 页，状态轨迹：${JSON.stringify(sBcNs1.timeline.map((t) => t.status))}`);
+  assert.equal(
+    seenPages(sBcNs2),
+    2,
+    `第二页应累计到已翻 2 页（同一存档续跑），实际状态轨迹：${JSON.stringify(sBcNs2.timeline.map((t) => t.status))}`,
+  );
 });
 
 await test('E2E.49 时间筛选作用在数据层：导出集合里只有范围内的条目', () => {
@@ -2291,6 +2476,9 @@ const BK = {
   movieP1: loadFixture('backup-movie-p1.html'),
   movieP2: loadFixture('backup-movie-p2.html'),
   movieWish: loadFixture('backup-movie-wish.html'),
+  bookDo: loadFixture('backup-book-do.html'),
+  movieDo: loadFixture('backup-movie-do.html'),
+  musicDo: loadFixture('backup-music-do.html'),
   musicP1: loadFixture('backup-music-p1.html'),
   musicWish: loadFixture('backup-music-wish.html'),
   notes: loadFixture('note-list.html'),
@@ -2308,6 +2496,9 @@ const BK_ROUTES_FULL = {
   'movie.douban.com/people/braineno/collect?start=30': BK.movieP2,
   'movie.douban.com/people/braineno/collect': BK.movieP1,
   'movie.douban.com/people/braineno/wish': BK.movieWish,
+  'book.douban.com/people/braineno/do': BK.bookDo,
+  'movie.douban.com/people/braineno/do': BK.movieDo,
+  'music.douban.com/people/braineno/do': BK.musicDo,
   'music.douban.com/people/braineno/collect': BK.musicP1,
   'music.douban.com/people/braineno/wish': BK.musicWish,
   'www.douban.com/people/braineno/notes?start=20': BK.notes,
@@ -2343,11 +2534,15 @@ function backupUrl(extra = '') {
   );
 }
 const BK_BACKUP_KEY = 'douban_media_export_state:backup-braineno:backup:full';
+// 第 10 轮 §一-6：交付前会再问一次「要导出哪些收藏状态」。默认全勾，
+// 驱动器直接点「按所选状态导出」——它同时证明这个对话框确实出现了。
+const BK_STATUS_STEP = { key: 'status', heading: /选择要交付的收藏状态/, label: /按所选状态导出/ };
 const BK_PLAN_RESUME_CONTINUE = [
   { key: 'resume', heading: /检测到上一次备份的进展/, label: /继续抓取未完成部分/ },
   { key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ },
+  BK_STATUS_STEP,
 ];
-const BK_PLAN_SCOPE = [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ }];
+const BK_PLAN_SCOPE = [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ }, BK_STATUS_STEP];
 
 /** 从下载的 zip 里取出 MANIFEST 对象 + 解析器报错列表（一次解析多处断言用） */
 function backupZipArtifacts(run) {
@@ -2371,13 +2566,19 @@ function backupSeedState(doneTasks) {
     ['book-wish', '书籍 · 想读', 'subject', 'book', 'wish', 'book.douban.com', 'wish', 1, 1],
     ['movie-collect', '电影 · 看过', 'subject', 'movie', 'collect', 'movie.douban.com', 'collect', 2, 3],
     ['movie-wish', '电影 · 想看', 'subject', 'movie', 'wish', 'movie.douban.com', 'wish', 1, 1],
+    ['book-do', '书籍 · 在读', 'subject', 'book', 'do', 'book.douban.com', 'do', 1, 2],
+    ['movie-do', '电影 · 在看', 'subject', 'movie', 'do', 'movie.douban.com', 'do', 1, 1],
     ['music-collect', '音乐 · 听过', 'subject', 'music', 'collect', 'music.douban.com', 'collect', 1, 2],
+    ['music-do', '音乐 · 在听', 'subject', 'music', 'do', 'music.douban.com', 'do', 1, 1],
     ['music-wish', '音乐 · 想听', 'subject', 'music', 'wish', 'music.douban.com', 'wish', 1, 1],
     ['notes', '日记', 'note', 'note', 'note', 'www.douban.com', 'notes', 1, 2],
     ['broadcasts', '广播', 'broadcast', 'broadcast', 'broadcast', 'www.douban.com', 'statuses', 2, 11],
   ];
+  const STATUS_LABEL = { wish: { book: '想读', movie: '想看', music: '想听' }, do: { book: '在读', movie: '在看', music: '在听' }, collect: { book: '读过', movie: '看过', music: '听过' } };
   const tasks = defs.map(([key, label, kind, media, mode, host, path, pages, items]) => ({
     key, label, kind, media, mode, host, path, people: 'braineno',
+    statusCode: kind === 'subject' ? mode : '',
+    statusLabel: kind === 'subject' ? (STATUS_LABEL[mode] || {})[media] || '' : '',
     url: `https://${host}/people/braineno/${path}?start=0`,
     status: doneTasks.includes(key) ? 'done' : 'pending',
     pages: doneTasks.includes(key) ? pages : 0,
@@ -2415,7 +2616,7 @@ function backupSeedState(doneTasks) {
       ),
     backup: {
       startedAt: '2026-12-12T00:00:00.000Z',
-      scope: Object.fromEntries(tasks.map((t) => [t.key, true])),
+      scope: { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: { book: ['wish', 'do', 'collect'], movie: ['wish', 'do', 'collect'], music: ['wish', 'do', 'collect'] } },
       filter: { mode: 'all' },
       filterLabel: '全部时间',
       tasks,
@@ -2486,7 +2687,11 @@ try {
     listHtml: PEOPLE_HOME,
     routes: BK_ROUTES_FULL,
     formats: ['spreadsheet', 'json'],
-    dialogPlan: [{ key: 'resume', heading: /检测到上一次备份的进展/, label: /直接打包上次的结果/ }],
+    // 直接打包也要过第 10 轮新增的「交付哪些收藏状态」这一层，驱动器必须替用户点掉它
+    dialogPlan: [
+      { key: 'resume', heading: /检测到上一次备份的进展/, label: /直接打包上次的结果/ },
+      BK_STATUS_STEP,
+    ],
     seedState: { key: BK_BACKUP_KEY, value: backupSeedState(['book-collect', 'book-wish', 'notes', 'broadcasts']) },
     budgetMs: 40000,
     timerClampMs: 30,
@@ -2495,13 +2700,19 @@ try {
   console.log(`  [基础设施] 一键备份场景未能跑完：${String(err.message).split('\n')[0]}`);
 }
 
-await test('E2E.57 一次点击跑完 8 类：只交付一个 zip，且确实跨了 3 个站点', () => {
+await test('E2E.57 一次点击跑完 11 类（3 媒体 × 3 状态 + 日记 + 广播）：只交付一个 zip，且确实跨了 3 个站点', () => {
   assertDriven(sBk1, '一键备份全量成功');
   assert.equal(sBk1.navigations.length, 0, '一键备份应在当前页内抓取，不该靠跳页');
   const hosts = new Set(sBk1.requests.map((u) => new URL(u).host));
   assert.deepEqual([...hosts].sort(), ['book.douban.com', 'movie.douban.com', 'music.douban.com', 'www.douban.com']);
-  // 8 个任务：书/影各有第 2 页 + 广播第 2 页 = 11 次请求；多出来就是重复抓取
-  assert.equal(sBk1.requests.length, 11, `抓取请求数应为 11，实际 ${sBk1.requests.length}：${sBk1.requests.join(' ')}`);
+  // 11 个任务：书/影各有第 2 页 + 广播第 2 页 = 14 次请求（含三档 /do）；多出来就是重复抓取
+  assert.equal(sBk1.requests.length, 14, `抓取请求数应为 14，实际 ${sBk1.requests.length}：${sBk1.requests.join(' ')}`);
+  for (const media of ['book', 'movie', 'music']) {
+    assert.ok(
+      sBk1.requests.some((u) => u.includes(`${media}.douban.com/people/braineno/do`)),
+      `${media} 的「在」档必须真的发了请求：${sBk1.requests.join(' ')}`
+    );
+  }
   assert.equal(sBk1.downloads.length, 1, '一键备份必须只下载一个文件，而不是 8 个');
   assert.match(sBk1.downloads[0].fileName, /^douban-backup-\d{4}-\d{2}-\d{2}\.zip$/);
 });
@@ -2517,13 +2728,27 @@ await test('E2E.58 zip 内部是分类别的目录树，且含 MANIFEST.json / R
   // 8 个任务全部 done，但广播夹具里刻意含一条"已删除/不可见"（4008）：
   // 那一格的 fetchStatus=failed → 清单必须仍然承认 incomplete=true（内容读不到 = 没备全），
   // 同时任务级记账要干净。两个层次混成一个数字，用户就没法判断该重跑还是该手工补。
-  assert.deepEqual(manifest.tasks.map((t) => t.status), ['done', 'done', 'done', 'done', 'done', 'done', 'done', 'done']);
+  assert.deepEqual(
+    manifest.tasks.map((t) => `${t.key}:${t.status}`),
+    [
+      'book-wish:done', 'book-do:done', 'book-collect:done',
+      'movie-wish:done', 'movie-do:done', 'movie-collect:done',
+      'music-wish:done', 'music-do:done', 'music-collect:done',
+      'notes:done', 'broadcasts:done',
+    ],
+    JSON.stringify(manifest.tasks.map((t) => [t.key, t.status]))
+  );
+  // 每行都要写清自己是哪个收藏状态（§一-5：三档各自独立记账）
+  assert.deepEqual(
+    manifest.tasks.filter((t) => t.kind === 'subject').map((t) => t.statusLabel),
+    ['想读', '在读', '读过', '想看', '在看', '看过', '想听', '在听', '听过']
+  );
   assert.equal(manifest.totals.fetchFailed, 1, `应识别出那条读不到的广播：${JSON.stringify(manifest.totals)}`);
   assert.equal(manifest.incomplete, true, '有条目内容不可读时不能声称"完整备份"');
   assert.deepEqual(Object.keys(manifest.totals.byMedia).sort(), ['book', 'broadcast', 'movie', 'music', 'note']);
-  assert.equal(manifest.totals.byMedia.book, 4, `书 = 读过 3 条（翻页后）+ 想读 1 条，实际 ${JSON.stringify(manifest.totals.byMedia)}`);
+  assert.equal(manifest.totals.byMedia.book, 6, `书 = 读过 3 条（翻页后）+ 想读 1 条 + 在读 2 条，实际 ${JSON.stringify(manifest.totals.byMedia)}`);
   assert.equal(manifest.totals.byMedia.broadcast, 11, '广播 = 第 1 页 9 条 + 第 2 页去重后新增 2 条');
-  assert.deepEqual(manifest.totals.byDir, { books: 4, movies: 4, music: 3, notes: 2, broadcasts: 11 });
+  assert.deepEqual(manifest.totals.byDir, { books: 6, movies: 5, music: 4, notes: 2, broadcasts: 11 });
 });
 
 await test('E2E.59 每类各出一套所选格式，列不互相污染（书的表里没有广播正文列）', () => {
@@ -2553,13 +2778,13 @@ await test('E2E.60 MANIFEST 自报的体积与 zip 里的真实大小一致', ()
   assert.ok(zip.bytes.length > self.bytes, '整包体积应大于清单自身');
 });
 
-await test('E2E.61 音乐站点取不到：其它 6 类照常交付，清单承认不完整', () => {
+await test('E2E.61 音乐站点取不到：其它类别照常交付，三档音乐任务各自记失败', () => {
   assertDriven(sBkNoMusic, '音乐任务失败隔离');
   const { manifest, names } = backupZipArtifacts(sBkNoMusic);
   assert.equal(manifest.incomplete, true, '有任务失败时必须标记不完整');
   const music = manifest.tasks.filter((t) => t.media === 'music');
   assert.ok(music.every((t) => t.mode), '清单每行都要写 media/mode（核对目录时不用去猜）');
-  assert.equal(music.length, 2, `清单里应有两个音乐任务，实际 ${JSON.stringify(manifest.tasks.map((t) => [t.key, t.status]))}`);
+  assert.equal(music.length, 3, `清单里应有三个音乐任务（想听/在听/听过），实际 ${JSON.stringify(manifest.tasks.map((t) => [t.key, t.status]))}`);
   for (const t of music) {
     assert.equal(t.status, 'failed', `一个条目都没抓到、且每页都失败的类别必须是 failed（不能粉饰成 partial）：${t.key}=${t.status} error=${t.error}`);
     assert.match(t.error, /夹具|失败|Error|http/i, `失败原因要留在清单里：${t.error}`);
@@ -2579,26 +2804,57 @@ await test('E2E.62 撞上登录墙：立刻熔断后续类别，已抓部分照�
   assert.equal(manifest.incomplete, true);
   assert.ok(manifest.warnings.some((w) => /登录|验证/.test(w)), `清单要写出熔断原因：${JSON.stringify(manifest.warnings)}`);
   const done = manifest.tasks.filter((t) => t.status === 'done');
-  assert.ok(done.length >= 2, '书的两类应在熔断前完成');
-  for (const t of manifest.tasks.filter((x) => x.media === 'movie' || ['music', 'notes', 'broadcasts'].includes(x.media))) {
+  assert.ok(done.length >= 2, '书的三类应在熔断前完成');
+  // 撞墙的是 movie-collect（登录页挂在 collect 路由上）；它排在 movie-wish/do 之后，
+  // 所以那两档本来就该已完成——不能反过来要求它们"未完成"。
+  assert.ok(
+    manifest.tasks.filter((x) => x.media === 'movie').some((t) => t.status !== 'done'),
+    '撞墙的那一档不能算完成'
+  );
+  for (const t of manifest.tasks.filter((x) => ['music', 'notes', 'broadcasts'].includes(x.media))) {
     assert.ok(t.status === 'pending' || t.status === 'partial' || t.status === 'failed', `被熔断的类别不能算完成：${t.key}=${t.status}`);
   }
   const kept = sBkLoginWall.states.find((x) => x.key === BK_BACKUP_KEY);
   assert.ok(kept, '不完整时绝不能清存档，否则下次从头再抓');
   assert.ok(kept.state.backup.tasks.some((t) => t.status === 'done'), '已完成类别的记账要留住');
+  assert.ok(kept.state.backup.tasks.some((t) => t.media === 'movie' && t.status !== 'done'), '撞墙那档要留待下次续跑');
   assert.match(sBkLoginWall.statusText, /再点一次|从断点继续|部分完成/);
 });
 
 await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接打包上次结果且不再发请求', () => {
   assertDriven(sBkResume, '一键备份断点续跑');
-  const refetched = sBkResume.requests.filter((u) => /book\.douban\.com|movie\.douban\.com/.test(u));
-  assert.deepEqual(refetched, [], `已完成的类别不该重抓，实际重抓：${refetched.join(' ')}`);
+  // 续跑时只该抓"上次没跑完的"档：存档里 book/movie 的 collect+wish 已 done，
+  // 它们的 URL 不能再次出现；/do 是新加的一档，第一次跑当然要去抓（不算重抓）。
+  const refetched = sBkResume.requests.filter((u) => /book\.douban\.com|movie\.douban\.com/.test(u) && !/\/do\?/.test(u));
+  assert.deepEqual(refetched, [], `已完成的状态不该重抓，实际重抓：${refetched.join(' ')}`);
   assert.equal(sBkResume.dialogSteps.includes('resume'), true, '应先问「继续/重新/直接打包」');
-  const rManifest = backupZipArtifacts(sBkResume).manifest;
+  const resumeArt = backupZipArtifacts(sBkResume);
+  const artNames = resumeArt.names;
+  const artParsed = resumeArt.parsed;
+  const rManifest = resumeArt.manifest;
   const bookRow = rManifest.tasks.find((t) => t.key === 'book-collect');
   assert.equal(bookRow.status, 'done');
   assert.equal(bookRow.pages, 2, '续跑要沿用存档里的第 2 页记账，而不是从零重算');
-  assert.equal(rManifest.totals.byDir.books, 4, '已存档的书条目仍要进包');
+  // 第 9 轮 §四：存档里同一 Subject ID 的重复行会按"终态优先"合并，
+  // 所以 4 条输入进包是 3 条 —— 合并必须发生在**报告里可见**的地方，不能悄悄丢数据。
+  // 第 10 轮起本轮还会新增「想读 / 在读」两档，绝对条数会随夹具变化；
+  // 这里钉的是**去重这个动作本身**：清单里的条数必须等于产物行数，且行数等于唯一 subjectId 数。
+  const rBookJson = artNames.find((n) => /\/books\/data\/.*\.json$/.test(n));
+  assert.ok(rBookJson, `包里应有书籍 JSON，实际：${artNames.filter((n) => /books\/data\//.test(n)).join(', ') || '（无）'}`);
+  const rBookRows = JSON.parse(zipEntryText(artParsed, rBookJson));
+  assert.equal(rManifest.totals.byDir.books, rBookRows.length,
+    `MANIFEST 报的书条目数必须与产物行数一致（清单 ${rManifest.totals.byDir.books} / 产物 ${rBookRows.length}）`);
+  const rBookIds = rBookRows.map((row) => String(row.subjectId || '')).filter(Boolean);
+  assert.equal(new Set(rBookIds).size, rBookIds.length,
+    `进包的书条目不得留下重复 subjectId：${rBookIds.join(',')}`);
+  assert.ok(rBookIds.includes('100001'), '存档里的 100001 必须仍在产物中（去重不是丢弃）');
+  assert.ok(rBookRows.length < 4 + 5 + 1,
+    `4 条存档 + 本轮新增条目去重后不应再是简单相加（实际 ${rBookRows.length} 行）`);
+  const dedupeName = artNames.find((n) => n.endsWith('reports/dedupe-report.md'));
+  assert.ok(dedupeName, `包里应有去重报告，实际报告目录：${artNames.filter((n) => /reports\//.test(n)).join(', ') || '（无）'}`);
+  const dedupeMd = zipEntryText(artParsed, dedupeName);
+  assert.match(dedupeMd, /同 ID 合并 1 次/, `去重报告要写清合并了几次：${dedupeMd.slice(0, 400)}`);
+  assert.match(dedupeMd, /100001/, '被合并的条目 ID 要能在报告里查到');
   assert.equal(backupZipArtifacts(sBkResume).names.some((n) => n.includes('/books/')), true);
 
   assertDriven(sBkRepack, '一键备份直接打包');
@@ -2609,6 +2865,351 @@ await test('E2E.63 带存档进来：可续抓未完成的类别，也可直接�
   assert.deepEqual(Object.keys(pManifest.totals.byDir).sort(), ['books', 'broadcasts', 'notes'], `打包目录应与存档里真有条目的类别一致：${JSON.stringify(pManifest.totals.byDir)}`);
   assert.equal(sBkRepack.dialogSteps.includes('resume'), true, '有存档时要先问用户怎么处理，不能直接开抓');
 });
+
+// ============================================================
+// 第 9 轮：Notion 交付物的读取 helper
+//
+// 分库以后 Notion 的产物有两种形状：书/影/音是**每库一个 CSV**（文件名就是库名，
+// 免得用户导入后还要手动重命名），日记/广播是一个 **.notion.zip**（属性 CSV +
+// 每条一页的 .md —— Notion 富文本属性有约 2000 字上限，长正文只能走页面）。
+// 断言必须接受这两种形状，否则一改交付格式就会假红。
+// ============================================================
+
+function notionDeliverable(run) {
+  const zip = run.files.find((f) => f.fileName.endsWith('.notion.zip'));
+  if (zip) {
+    const pkg = parseZip(zip.bytes);
+    assert.deepEqual(pkg.errors, [], 'Notion 交付包必须是合法 zip');
+    const csvEntry = pkg.entries.find((e) => e.name.endsWith('.csv'));
+    const viewsEntry = pkg.entries.find((e) => e.name.endsWith('notion-views.json'));
+    const guideEntry = pkg.entries.find((e) => /NOTION-.*\.md$/.test(e.name));
+    return {
+      kind: 'zip',
+      pkg,
+      csvName: csvEntry ? csvEntry.name : '',
+      csv: csvEntry ? zipEntryText(pkg, csvEntry.name) : '',
+      views: viewsEntry ? zipEntryText(pkg, viewsEntry.name) : '',
+      guide: guideEntry ? zipEntryText(pkg, guideEntry.name) : '',
+      pages: pkg.entries.filter((e) => e.name.endsWith('.md') && !/NOTION-/.test(e.name))
+        .map((e) => ({ name: e.name, text: zipEntryText(pkg, e.name) })),
+    };
+  }
+  const csv = run.files.find((f) => /^豆瓣.+\.csv$/.test(f.fileName) || f.fileName.endsWith('.notion.csv'));
+  assert.ok(csv, `应交付 Notion CSV，实际：${run.files.map((f) => f.fileName).join(', ') || '（无）'}`);
+  return { kind: 'csv', csvName: csv.fileName, csv: csv.content, pages: [], views: '', guide: '' };
+}
+
+/** 带引号感知的 CSV 解析（正文摘要里出现逗号/引号是常态，split(',') 会切碎） */
+function parseCsvRows(text) {
+  const body = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = '';
+  let quoted = false;
+  let cur = [];
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quoted) {
+      if (ch === '"') { if (body[i + 1] === '"') { row += '"'; i += 1; } else quoted = false; }
+      else row += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ',') { cur.push(row); row = ''; }
+    else if (ch === '\n') { cur.push(row); rows.push(cur); cur = []; row = ''; }
+    else if (ch !== '\r') row += ch;
+  }
+  if (row || cur.length) { cur.push(row); rows.push(cur); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ''));
+}
+
+// ============================================================
+// 第 9 轮 §一：补详情开/关两种情况的账目（真实链路上验，不信单元层的说法）
+// ============================================================
+
+let sBkNoEnrich, sBkIncremental;
+try {
+  sBkNoEnrich = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: {
+      ...BK_ROUTES_FULL,
+      '/subject/100001/': loadFixture('book-detail-100001.html'),
+      '/subject/100002/': loadFixture('book-detail-100002.html'),
+      '/subject/100003/': loadFixture('book-detail-100003.html'),
+    },
+    formats: ['notion', 'json'],
+    // 把「补全书影音详情页」取消勾选：这一轮**一个详情页都不该发**，
+    // 而产物必须老实说"只抓了列表页"，不能写成"待补抓 pending"糊弄人。
+    dialogPlan: [
+      { key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全书影音详情页/ },
+      BK_STATUS_STEP,
+    ],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sBkIncremental = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: {
+      ...BK_ROUTES_FULL,
+      '/subject/100002/': loadFixture('book-detail-100002.html'),
+      '/subject/100003/': loadFixture('book-detail-100003.html'),
+    },
+    formats: ['json', 'notion'],
+    // 这次**勾上**「补全书影音详情页」：只该发给没抓过的条目
+    dialogPlan: [
+      { key: 'resume', heading: /检测到上一次备份的进展/, label: /继续抓取未完成部分/ },
+      { key: 'scope', heading: /选择范围/, label: /开始备份/ },
+      BK_STATUS_STEP,
+    ],
+    seedState: {
+      key: BK_BACKUP_KEY,
+      value: (() => {
+        const seed = backupSeedState(['book-collect', 'book-wish', 'movie-collect', 'movie-wish', 'music-collect', 'music-wish', 'notes', 'broadcasts']);
+        // 存档里两类状态并存：100001 已补过详情（不该再抓），100002/100003 是"上次只备了列表页"
+        seed.items = [
+          { media: 'book', mediaType: 'book', subjectId: '100001', title: '已补过的书', link: 'https://book.douban.com/subject/100001/', status: '读过', fetchStatus: 'completed', creators: '老数据', markedAt: '2020-01-01', myRating: 5, comment: '我写的简评' },
+          { media: 'book', mediaType: 'book', subjectId: '100002', title: '活着', link: 'https://book.douban.com/subject/100002/', status: '读过', fetchStatus: 'skipped', markedAt: '2021-02-02', myRating: 4 },
+          { media: 'book', mediaType: 'book', subjectId: '100003', title: '许三观卖血记', link: 'https://book.douban.com/subject/100003/', status: '想读', fetchStatus: 'pending' },
+        ];
+        seed.visitedStarts = [];
+        return seed;
+      })(),
+    },
+    budgetMs: 60000,
+    timerClampMs: 30,
+  });
+} catch (err) {
+  console.log(`  [基础设施] 补详情开/关场景未能跑完：${String(err && err.message).split('\n')[0]}`);
+  console.log(err && err.stack ? `  [基础设施] ${err.stack.split('\n').slice(0, 4).join(' | ')}` : '');
+}
+
+await test('E2E.75 关着「补详情」跑完：条目记成 skipped，产物说"仅列表页"而不是 pending', () => {
+  assertDriven(sBkNoEnrich, '一键备份（关补详情）');
+  const detailHits = sBkNoEnrich.requests.filter((u) => /\/subject\/\d+/.test(u));
+  assert.equal(detailHits.length, 0, `取消勾选后一个详情页都不该请求，实际：${detailHits.join(' ')}`);
+  const art = backupZipArtifacts(sBkNoEnrich);
+  const counts = art.manifest.fetchStatus.counts;
+  assert.ok(counts.skipped > 0, `书影音条目应记为 skipped（仅列表页），实际 ${JSON.stringify(counts)}`);
+  assert.equal(counts.pending, 0, `不该再有"排队中 pending"的假象：${JSON.stringify(counts)}`);
+  assert.equal(art.manifest.fetchStatus.scope, 'subject-detail', '这本账要写清只统计走详情页补抓的条目');
+  const readme = zipEntryText(art.parsed, art.names.find((n) => n.endsWith('README.txt')));
+  assert.ok(/列表页|未补详情|仅列表页/.test(readme), `README 要说明这轮没补详情页：${readme.slice(0, 400)}`);
+  // 每库一个 CSV，文件名就是库名（Notion 用文件名当库名），且表头是纯中文
+  const notionCsvs = art.names.filter((n) => /豆瓣(书籍|影视|音乐|日记|广播)\.csv$/.test(n));
+  assert.ok(notionCsvs.length >= 3, `应交付按库拆分的 CSV，实际：${art.names.filter((n) => n.endsWith('.csv')).join(', ')}`);
+  const bookCsv = art.names.find((n) => n.endsWith('豆瓣书籍.csv'));
+  const headerLine = parseCsvRows(zipEntryText(art.parsed, bookCsv))[0].join('|');
+  assert.ok(!/\/[A-Za-z]/.test(headerLine), `表头不该是"标题 / Name"这种中英双语：${headerLine}`);
+  assert.ok(art.names.some((n) => n.endsWith('notion/notion-views.json')), '包里应有分库视图定义');
+  assert.ok(art.names.some((n) => /NOTION-.*\.md$/.test(n)), '包里应有导入指南');
+});
+
+await test('E2E.76 勾上「补详情」续跑：只补没抓过的条目，已抓的不重抓、用户数据不被覆盖', () => {
+  assertDriven(sBkIncremental, '一键备份（续跑补详情）');
+  const detailHits = sBkIncremental.requests.filter((u) => /\/subject\/\d+/.test(u));
+  const hitIds = detailHits.map((u) => (u.match(/\/subject\/(\d+)/) || [])[1]).filter(Boolean);
+  assert.ok(!hitIds.includes('100001'), `已 completed 的条目不得重抓，实际请求：${detailHits.join(' ')}`);
+  assert.ok(hitIds.includes('100002') && hitIds.includes('100003'),
+    `存档里 skipped/pending 的两条必须补上，实际：${detailHits.join(' ')}`);
+  // 第 10 轮起「想读 / 在读」两档也是本轮新抓的条目，给它们补详情是对的；
+  // 不能容忍的是**回扫已抓完的老数据**，以及**同一 ID 抓两次**。
+  const alreadyDone = ['100001', '1073760', '200001', '300001'];
+  assert.deepEqual(hitIds.filter((id) => alreadyDone.includes(id)), [],
+    `已 completed 的条目不得重抓（老数据已带用户评分/简评），实际：${hitIds.join(',')}`);
+  assert.equal(new Set(hitIds).size, hitIds.length,
+    `详情页请求不得出现重复 subjectId：${hitIds.join(',')}`);
+  const art = backupZipArtifacts(sBkIncremental);
+  const jsonName = art.names.find((n) => n.includes('/books/data/') && n.endsWith('.json'));
+  const rows = JSON.parse(zipEntryText(art.parsed, jsonName));
+  const done = rows.find((r) => r.subjectId === '100002');
+  assert.equal(done.fetchStatus, 'completed', '补抓成功后状态要落 completed');
+  assert.ok(done.summary && String(done.summary).length > 4, `详情页字段要真的进产物：${JSON.stringify(done.summary)}`);
+  assert.equal(done.myRating, 4, '用户自己的评分不能被一轮补抓覆盖');
+  assert.equal(done.markedAt, '2021-02-02', '标记日期要保住');
+  const kept = rows.find((r) => r.subjectId === '100001');
+  assert.equal(kept.comment, '我写的简评', '已抓过条目的简评一个字都不该动');
+  assert.equal(kept.creators, '老数据', '没重抓就不该被详情页数据改写');
+  assert.ok(art.manifest.fetchStatus.counts.completed >= 3,
+    `至少 100001/100002/100003 三条带详情：${JSON.stringify(art.manifest.fetchStatus.counts)}`);
+  assert.equal(art.manifest.fetchStatus.counts.skipped, 0, '补抓后不应再有「仅列表页」');
+  assert.equal(art.manifest.fetchStatus.counts.pending, 0, '勾了补详情续跑后不应留下待补抓');
+});
+
+// ============================================================
+// 场景 25：诊断包（页面样本）按钮 —— §八 要求的"能把真实页面发出来"
+// ============================================================
+
+console.log('\n--- 场景 25：诊断包 ---');
+
+let sDiagnostic = null;
+let diagClicked = false;
+try {
+  sDiagnostic = await runBrowserExport({
+    url: BOOK_URL,
+    listHtml: loadFixture('book-list.html'),
+    routes: BOOK_ROUTES,
+    formats: ['json'],
+    dialogPlan: [{ key: 'diag', heading: /导出诊断包/, label: /生成并下载/ }],
+    probe: (w, ctx) => {
+      // 必须等本轮抓完再点：诊断包的内容就是"这一轮抓到的页面"，
+      // 页面刚加载、一个请求都没发的时候点，包里没有样本是理所当然的。
+      if (diagClicked) return null;
+      if (!/导出完成|已导出本轮完成的/.test(String(ctx.status || ''))) return null;
+      const btn = w.document.getElementById('douban-diagnostic-button');
+      if (!btn) return null;
+      btn.click();
+      diagClicked = true;
+      return { kind: 'diagnostic', status: String(ctx.status || '').slice(0, 40) };
+    },
+    budgetMs: 30000,
+    timerClampMs: 30,
+  });
+} catch (e) {
+  console.log(`  ! [基础设施] 场景 25 执行异常：${e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e}`);
+}
+
+await test('E2E.79 面板上的「导出诊断包」交出一个可读的 zip（含真实抓取到的页面样本）', () => {
+  assertDriven(sDiagnostic, '场景 25（诊断包）');
+  assert.ok(diagClicked, '面板里应出现「导出诊断包」按钮（第 9 轮 §八：样本不能只靠用户手动另存网页）');
+  const pkgFile = (sDiagnostic.files || []).find((f) => /^douban-diagnostic-.*\.zip$/.test(f.fileName));
+  assert.ok(pkgFile && pkgFile.bytes, `应下载到诊断包 zip，实际：${sDiagnostic.files.map((f) => f.fileName).join(', ') || '（无）'}`);
+  const pkg = parseZip(pkgFile.bytes);
+  assert.deepEqual(pkg.errors, [], '诊断包必须是合法 zip');
+  const names = pkg.entries.map((e) => e.name);
+  assert.ok(names.includes('README.txt'), `应有说明文件：${names.join(', ')}`);
+  assert.ok(names.includes('summary.json'), '应有样本清单');
+  assert.ok(names.includes('this-page.html'), '应含当前页面');
+  const samples = names.filter((n) => n.startsWith('samples/') && n.endsWith('.html'));
+  assert.ok(samples.length >= 1, `应含本轮抓取到的页面样本：${names.join(', ')}`);
+  const readme = zipEntryText(pkg, 'README.txt');
+  assert.ok(/版本：/.test(readme), 'README 要写清是哪个版本产出的样本');
+  // §三-4 隐私：包里必须自带披露，并交代"没放日记正文、没放凭据"
+  assert.match(readme, /不含 Cookie、dbcl2、bid、ck、Authorization/);
+  assert.match(readme, /日记与广播的正文已从样本中移除/);
+  assert.match(readme, /脚本没有把任何东西上传/);
+  const summary = JSON.parse(zipEntryText(pkg, 'summary.json'));
+  assert.equal(summary.privacy.credentialsIncluded, false, '隐私账必须声明未含凭据');
+  assert.equal(summary.privacy.personalBodiesIncluded, false, '未点同意就不该含正文');
+  assert.equal(summary.privacy.userTriggered, true, '诊断包只能是用户主动触发');
+  assert.equal(summary.privacy.sampleCountLimit, 12);
+  assert.ok(summary.privacy.sampleByteLimit > 0, '必须有单份体积上限');
+  assert.deepEqual(summary.privacy.archiveContents.match(/items|fields/g) || [], [], '存档概况只能有条数，不能有条目内容');
+  const joined = names.filter((n) => n.endsWith('.html')).map((n) => zipEntryText(pkg, n) || '').join('\n');
+  for (const leak of ['dbcl2', 'Set-Cookie', 'Authorization:', 'Cookie:']) {
+    assert.equal(joined.includes(leak), false, `诊断包里出现了凭据字样：${leak}`);
+  }
+  assert.equal(summary.samples.length, samples.length, 'summary.json 的清单必须与包内样本一致');
+  assert.ok(Object.keys(summary.byKind).length >= 1 && summary.samples.length <= 12, '样本数量必须受上限约束');
+  // 样本得是**真页面**，不是空壳：列表夹具里的标记要能在样本里读回来
+  const listSample = samples.find((n) => /subject-list|other/.test(n));
+  const anyHtml = zipEntryText(pkg, listSample || samples[0]);
+  // 样本必须是**原始 HTML**（带标签与属性），不是解析后的文本
+  assert.ok(/<\/?html|class="pl"|property="v:average"|grid-view/.test(anyHtml), `样本页应是原始 HTML，实际开头：${anyHtml.slice(0, 80)}`);
+  assert.ok(!/^\s*$/.test(anyHtml), '样本页不该是空壳');
+  // 上限：同类样本不会无限堆（每类 ≤4）
+  for (const kind of Object.keys(summary.byKind)) {
+    assert.ok(summary.byKind[kind] <= 4, `${kind} 类样本 ${summary.byKind[kind]} 份，超过每类 4 份的上限`);
+  }
+});
+
+// ============================================================
+
+console.log('\n--- 场景 24：电影/音乐详情页字段 ---');
+
+const MOVIE_ROLES_URL =
+  `https://movie.douban.com/people/test/collect?${EXPORT_FLAG_PARAM}` +
+  '&start=0&mode=list&media=movie&export_mode=collect&source_id=test&format=all';
+const MUSIC_ROLES_URL =
+  `https://music.douban.com/people/test/collect?${EXPORT_FLAG_PARAM}` +
+  '&start=0&mode=list&media=music&export_mode=collect&source_id=test&format=all';
+
+let sRolesMovie, sRolesMusic;
+try {
+  sRolesMovie = await runBrowserExport({
+    url: MOVIE_ROLES_URL,
+    listHtml: loadFixture('movie-roles-list.html'),
+    routes: { '/subject/300001/': loadFixture('movie-detail-300001.html') },
+    formats: ['json', 'spreadsheet', 'notion'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+  sRolesMusic = await runBrowserExport({
+    url: MUSIC_ROLES_URL,
+    listHtml: loadFixture('music-roles-list.html'),
+    routes: { '/subject/600001/': loadFixture('music-detail-600001.html') },
+    formats: ['json', 'spreadsheet', 'notion'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+} catch (e) {
+  sRolesMovie = sRolesMovie || null;
+  sRolesMusic = null;
+  console.log(`  ! [基础设施] 场景 24 执行异常：${e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e}`);
+}
+
+function jsonItemsOf(run) {
+  assertDriven(run, '场景 24（电影/音乐详情）');
+  const f = run.files.find((x) => x.fileName.endsWith('.json'));
+  assert.ok(f && f.content, `应交付 JSON，实际：${run.files.map((x) => x.fileName).join(', ') || '（无）'}`);
+  const parsed = JSON.parse(f.content);
+  const arr = Array.isArray(parsed) ? parsed : (parsed.items || []);
+  assert.ok(arr.length >= 1, 'JSON 里应有条目');
+  return arr;
+}
+
+await test('E2E.77 电影详情页：导演/编剧/主演/IMDb 拆成四个不同字段（不再只有一个"创作者"）', () => {
+  const items = jsonItemsOf(sRolesMovie);
+  const hit = items.filter((i) => String(i.subjectId) === '300001');
+  assert.equal(hit.length, 1, `夹具里的 300001 应被抓到，实际 subjectId：${items.map((i) => i.subjectId).join(', ')}`);
+  const m = hit[0];
+  assert.equal(m.fetchStatus, 'completed', '详情页抓成功要落 completed');
+  assert.equal(m.director, '宫崎骏', `导演取错：${JSON.stringify(m.director)}`);
+  assert.equal(m.writers, '宫崎骏', `编剧取错：${JSON.stringify(m.writers)}`);
+  assert.ok(String(m.casts).includes('柊瑠美') && String(m.casts).includes('入野自由'),
+    `主演要多个演员都在（旧实现根本没有这一列）：${JSON.stringify(m.casts)}`);
+  assert.equal(m.imdb, 'tt0245429', `IMDb 取错：${JSON.stringify(m.imdb)}`);
+  assert.equal(m.language, '日语', `语言取错：${JSON.stringify(m.language)}`);
+  assert.equal(m.countryOrRegion, '日本', `制片国家/地区取错：${JSON.stringify(m.countryOrRegion)}`);
+  assert.equal(m.genre, '动画 / 奇幻 / 冒险', `类型取错：${JSON.stringify(m.genre)}`);
+  assert.equal(m.doubanRating, '9.4', '豆瓣评分要来自 v:average');
+  assert.ok(String(m.summary).includes('隧道'), `简介要来自 v:summary：${JSON.stringify(m.summary)}`);
+  assert.equal(m.year, '2001', `年份要从 h1 .year 取：${JSON.stringify(m.year)}`);
+  // 三个角色必须是三个字段：主演绝不能等于导演（旧实现把导演塞进"创作者"，
+  // 于是"主演"整列是空的）
+  assert.notEqual(m.casts, m.director, '主演与主演不能是同一个值');
+  assert.ok(!/宫崎骏/.test(String(m.casts)), '主演里不该混进导演');
+});
+
+await test('E2E.78 音乐详情页：条形码/厂牌/介质/唱片数都是真字段，且进 Notion 列', () => {
+  const items = jsonItemsOf(sRolesMusic);
+  const hit = items.filter((i) => String(i.subjectId) === '600001');
+  assert.equal(hit.length, 1, `夹具里的 600001 应被抓到，实际：${items.map((i) => i.subjectId).join(', ')}`);
+  const mu = hit[0];
+  assert.equal(mu.fetchStatus, 'completed');
+  assert.equal(mu.identifier, '4710149613527', `条形码取错：${JSON.stringify(mu.identifier)}`);
+  assert.equal(mu.publisherOrStudio, '阿尔发音乐', `厂牌取错：${JSON.stringify(mu.publisherOrStudio)}`);
+  assert.equal(mu.medium, 'CD', `介质取错：${JSON.stringify(mu.medium)}`);
+  assert.equal(mu.discCount, '1', `唱片数取错：${JSON.stringify(mu.discCount)}`);
+  assert.equal(mu.genre, '流行', `流派取错：${JSON.stringify(mu.genre)}`);
+  assert.equal(mu.countryOrRegion, '中国台湾', `唱片地区取错：${JSON.stringify(mu.countryOrRegion)}`);
+  assert.equal(mu.dateText, '2001-09-14', `发行时间取错：${JSON.stringify(mu.dateText)}`);
+  assert.equal(mu.creators, '周杰伦', `表演者取错：${JSON.stringify(mu.creators)}`);
+  // 介质曾经被当成"国家/地区"导出（P1-17），这里再钉一次
+  assert.notEqual(mu.countryOrRegion, mu.medium, '介质不得再被写进国家/地区列');
+
+  const notion = notionDeliverable(sRolesMusic);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0];
+  assert.ok(notion.csvName.includes('豆瓣音乐'), `音乐库文件应叫 豆瓣音乐.csv，实际 ${notion.csvName}`);
+  for (const col of ['条形码', '唱片厂牌', '介质', '流派', '专辑名称']) {
+    assert.ok(header.includes(col), `Notion 表头应含 ${col}，实际：${header.join(' | ')}`);
+  }
+  const idx = header.indexOf('条形码');
+  const dataRow = rows.slice(1).find((r) => String(r[idx] || '').includes('4710149613527'));
+  assert.ok(dataRow, `条形码要真的落到 Notion 行里，实际第一行：${JSON.stringify(rows[1])}`);
+});
+
 
 await test('E2E.65 分页链接指向别的用户：停在本类别，不顺着链接去抓别人的资料', () => {
   assertDriven(sBkForeign, '跨用户分页守卫');
@@ -2696,7 +3297,7 @@ await test('E2E.66 面板列出本地断点存档，并能一键清掉（含读�
   const text = (hits.find((h) => h.text) || {}).text || '';
   assert.match(text, /本地断点存档/);
   assert.match(text, /共 1 份存档 · 2 条目/, `汇总行不对：${text}`);
-  assert.match(text, /书籍 · 已标记/, `类别名要给人看得懂：${text}`);
+  assert.match(text, /书籍 · 读过/, `类别名要用人看得懂的状态词（不是"已标记"这种内部说法）：${text}`);
   assert.match(text, /1 条待补抓/, `待补抓条数要看得见：${text}`);
   assert.match(text, /另有 1 份存档读不出来/, `坏数据必须单独报出，而不是当成"没有存档"：${text}`);
   assert.equal(text.includes('douban_media_export_pref'), false, '偏好键不能被当成存档列出来');
@@ -2873,6 +3474,267 @@ await test('E2E.69 没勾「直接导出」时方案只作预选，对话框照�
   assert.ok(fmt, '格式对话框必须出现：默认路径永远保留逐项确认');
   assert.deepEqual(fmt.checked, ['spreadsheet'], `预选应来自方案里存的格式，实际：${fmt.checked.join(',')}`);
   assert.match(fmt.notice, /方案/, `提示条要说明这次是按方案预填的，实际：${fmt.notice}`);
+});
+
+// ============================================================
+// 第 8 轮：真机报告修复 E2E.71
+//
+// 用户在真机把日记导进 Obsidian 后，正文下面出现了豆瓣页面自己的初始化脚本
+// （`.btn-report`、`document.querySelectorAll(...)`）。根因在解析层：正文容器
+// （#note_full / #link-report）里就带着 <script>，而 textContent / innerHTML 不看标签。
+// 单元测试已经守住字段层，这里守的是**交付层**：六种格式的真实产物里都不许有 JS 源码——
+// 因为用户看到的是文件，不是 item 对象。
+// ============================================================
+
+const LEAK_PATTERNS = [/querySelectorAll/, /btn-report/, /DBX-NONCONTENT-MARKER/, /createElement\("span"\)/];
+
+await test('E2E.71 日记的六种产物里都不含页面脚本/样式（Obsidian 与 Notion 同一条链路）', async () => {
+  assert.ok(s15allFormats, '全格式场景应完成');
+  assertDriven(s15allFormats, '日记全格式场景');
+  const texts = [];
+
+  const csv = s15allFormats.firstByName('.csv');
+  assert.ok(csv && csv.content, '应有表格 CSV');
+  texts.push(['表格 CSV', csv.content]);
+
+  // Notion 侧同样要查（日记的正文交付在 zip 里的 .md 页面），只修 Obsidian 等于没修
+  const notionDel = notionDeliverable(s15allFormats);
+  assert.ok(notionDel.csv, `应有 Notion 属性表，实际下载：${(s15allFormats.files || []).map((f) => f.fileName).join(', ')}`);
+  texts.push(['Notion CSV', notionDel.csv]);
+  assert.ok(notionDel.pages.length >= 1, '日记应交付正文页面文件');
+  for (const page of notionDel.pages) texts.push([`Notion 页面 ${page.name}`, page.text]);
+
+  const json = s15allFormats.firstByName('.json');
+  if (json && json.content) texts.push(['JSON', json.content]);
+
+  const zip = s15allFormats.firstByName('.obsidian.zip');
+  assert.ok(zip && zip.bytes, '多篇日记应打包成 .obsidian.zip');
+  const parsed = parseZip(zip.bytes);
+  const mdEntry = parsed.entries.find((e) => /\.md$/.test(e.name));
+  assert.ok(mdEntry, `zip 里应有 .md，实际：${parsed.entries.map((e) => e.name).join(', ')}`);
+  texts.push(['Obsidian Markdown', zipEntryText(parsed, mdEntry.name)]);
+  const zipReadme = parsed.entries.find((e) => /README\.md$/.test(e.name));
+  if (zipReadme) texts.push(['Obsidian README', zipEntryText(parsed, zipReadme.name)]);
+
+  const docx = s15allFormats.firstByName('.docx');
+  if (docx && docx.bytes) {
+    // mammoth 读回的是渲染后的正文文本：这一条最接近"用户在 Word 里看到什么"
+    const extracted = await mammoth.extractRawText({ buffer: Buffer.from(docx.bytes) });
+    texts.push(['Word DOCX', String(extracted.value || '')]);
+  }
+
+  assert.ok(texts.length >= 4, `应至少验到 4 种产物，实际 ${texts.length}：${texts.map((t) => t[0]).join(', ')}`);
+  for (const [label, text] of texts) {
+    for (const re of LEAK_PATTERNS) {
+      assert.equal(re.test(text), false, `${label} 混进了页面脚本/样式（命中 ${re}）：\n${text.slice(0, 200)}`);
+    }
+  }
+  // 反向哨兵：不能为了剥脚本把正文一起剥没
+  const mdText = texts.find((t) => t[0] === 'Obsidian Markdown')[1];
+  assert.match(mdText, /春天|搬家|纸箱/, `正文必须还在：${mdText.slice(0, 120)}`);
+});
+
+// ============================================================
+// 第 10 轮 §一 / §五：收藏状态选择（抓取前 + 导出时）
+//
+// 这组场景要证明的不是"UI 上有三个复选框"，而是那条会被用户直接感知的因果：
+//   没勾的状态 = 一个请求都不发（省时间、省风控），而不是抓完再偷偷丢；
+//   导出时再筛 = 只影响交付文件，本地存档一个字都不改（下次还能换种组合再导）；
+//   某一档空/失败 = 其它档照常交付，清单承认缺了什么。
+// 夹具是合成的（tests/fixtures/PROVENANCE.json 记着），豆瓣真实结构见真机复验清单。
+// ============================================================
+
+/** 交付阶段的状态对话框：可指定要取消勾选的状态词 */
+const bkStatusStep = (uncheck) => ({ key: 'status', heading: /选择要交付的收藏状态/, label: /按所选状态导出/, uncheck });
+const BK_PLAN_NO_DO = [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全|在读|在看|在听/ }, bkStatusStep()];
+const BK_PLAN_BOOK_WISH_ONLY = [
+  // 先全部清空，再只勾"书籍 · 想读"：这一档之外的东西一个请求都不该发
+  { key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /.+/, check: /^想读/ },
+  bkStatusStep(),
+];
+const BK_PLAN_EXPORT_DROP_DO = [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ }, bkStatusStep(/在读|在看|在听/)];
+const BK_ROUTES_DO_EMPTY = {
+  ...BK_ROUTES_FULL,
+  'music.douban.com/people/braineno/do':
+    '<!DOCTYPE html><html><body><div class="grid-view"></div><div class="paginator"></div></body></html>',
+};
+/** 故意不给 movie-do 的夹具：驱动器会让它 onerror，用来验"一档失败不带走其它档" */
+const BK_ROUTES_DO_FAIL = Object.fromEntries(Object.entries(BK_ROUTES_FULL).filter(([k]) => k !== 'movie.douban.com/people/braineno/do'));
+
+let sStNoDo, sStWishOnly, sStEmpty, sStExportFilter, sStDoEmpty, sStDoFail;
+try {
+  sStNoDo = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json'], dialogPlan: BK_PLAN_NO_DO, budgetMs: 45000, timerClampMs: 30,
+  });
+  sStWishOnly = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'], dialogPlan: BK_PLAN_BOOK_WISH_ONLY, budgetMs: 45000, timerClampMs: 30,
+  });
+  sStExportFilter = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json', 'xlsx', 'notion', 'obsidian'],
+    dialogPlan: [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /补全/ }, bkStatusStep(/在读|在看|在听/)],
+    budgetMs: 60000, timerClampMs: 30,
+  });
+  sStDoEmpty = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_DO_EMPTY,
+    formats: ['spreadsheet'], dialogPlan: BK_PLAN_EXPORT_DROP_DO, budgetMs: 45000, timerClampMs: 30,
+  });
+  sStDoFail = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_DO_FAIL,
+    formats: ['spreadsheet'], dialogPlan: BK_PLAN_EXPORT_DROP_DO, budgetMs: 45000, timerClampMs: 30,
+  });
+  sStEmpty = await runBrowserExport({
+    url: backupUrl(), listHtml: PEOPLE_HOME, routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'],
+    dialogPlan: [{ key: 'scope', heading: /选择范围/, label: /开始备份/, uncheck: /.+/ }],
+    budgetMs: 8000, timerClampMs: 30,
+    probe: (w) => {
+      const err = w.document.querySelector('[data-dbx-dialog-error]');
+      const open = w.document.querySelector('[data-dbx-dialog]');
+      return err && open && err.textContent ? { blocked: err.textContent } : null;
+    },
+  });
+} catch (err) {
+  console.log(`  [基础设施] 收藏状态场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.80 取消「在」档：/do 一个请求都不发，清单里没有该任务（§一-3 抓取前过滤，不是抓完再筛）', () => {
+  assertDriven(sStNoDo, '去掉在档的抓取');
+  const doRequests = sStNoDo.requests.filter((u) => /\/(do|doing)\b/.test(u));
+  assert.deepEqual(doRequests, [], `没勾"在读/在看/在听"却仍然发了 /do 请求：${doRequests.join(' ')}`);
+  const { manifest } = backupZipArtifacts(sStNoDo);
+  // 「没勾」在清单里是 skipped（故意没备），不是 failed / 不是凭空消失 ——
+  // 半年后看这份包要能分辨"我当时没要"与"我抓漏了"。
+  for (const key of ['book-do', 'movie-do', 'music-do']) {
+    const row = manifest.tasks.find((t) => t.key === key);
+    assert.ok(row, `清单里应保留被跳过的任务行：${key}`);
+    assert.equal(row.status, 'skipped', `${key} 必须是 skipped，实际 ${row.status}`);
+    assert.equal(row.items, 0, `${key} 没抓就不该有条目`);
+  }
+  for (const key of ['book-wish', 'book-collect', 'movie-wish', 'movie-collect', 'music-wish', 'music-collect']) {
+    assert.equal(manifest.tasks.find((t) => t.key === key).status, 'done', `${key} 应正常完成`);
+  }
+  assert.equal(manifest.statusFilter.fetch.book.codes.join(','), 'wish,collect', JSON.stringify(manifest.statusFilter));
+  assert.deepEqual(manifest.statusFilter.fetch.book.labels, ['想读', '读过']);
+  assert.deepEqual(manifest.statusFilter.fetch.movie.codes, ['wish', 'collect']);
+  assert.ok(!manifest.statusFilter.fetch.book.unknown.length, '不该出现无法识别的选择值');
+  // 交付文件里也不许混进在读条目（清单没这任务 = 数据根本不存在）
+  const { parsed, names } = backupZipArtifacts(sStNoDo);
+  const bookCsv = names.find((n) => /books[\/]tables\/.*\.csv$/.test(n));
+  const rows = parseCsvRows(zipEntryText(parsed, bookCsv));
+  assert.ok(rows.length, '书籍 CSV 应有数据行');
+  assert.equal(rows.filter((r) => Object.values(r).includes('在读')).length, 0, '在读条目不该出现');
+});
+
+await test('E2E.81 只勾书籍·想读一项：其余类别零请求，日记广播也不抓（§一-3 任意组合）', () => {
+  assertDriven(sStWishOnly, '只导想读');
+  const hosts = new Set(sStWishOnly.requests.map((u) => new URL(u).host));
+  assert.deepEqual([...hosts], ['book.douban.com'], `应只对 book.douban.com 发请求，实际：${[...hosts].join(',')}`);
+  const paths = new Set(sStWishOnly.requests.map((u) => new URL(u).pathname));
+  assert.deepEqual([...paths], ['/people/braineno/wish'], JSON.stringify([...paths]));
+  const { manifest, names } = backupZipArtifacts(sStWishOnly);
+  assert.equal(manifest.tasks.find((t) => t.key === 'book-wish').status, 'done');
+  assert.deepEqual(
+    manifest.tasks.filter((t) => t.status !== 'skipped').map((t) => t.key),
+    ['book-wish'],
+    JSON.stringify(manifest.tasks.map((t) => [t.key, t.status]))
+  );
+  assert.equal(names.some((n) => n.includes('/movies/')), false, '没勾电影就不该有 movies 目录');
+  assert.equal(names.some((n) => n.includes('/notes/') || n.includes('/broadcasts/')), false, '日记/广播没勾就不该出现');
+  assert.equal(manifest.totals.byMedia.book >= 1, true, JSON.stringify(manifest.totals.byMedia));
+});
+
+await test('E2E.82 一个都不勾：拦住「开始备份」，说清原因，且零请求（§一-4）', () => {
+  assert.ok(sStEmpty, '空选择场景需要跑完（含超时收工）');
+  assert.equal(sStEmpty.requests.length, 0, `空选择绝不能发任何请求，实际 ${sStEmpty.requests.length} 个`);
+  assert.equal(sStEmpty.downloads.length, 0, '没选任何东西就不该交付文件');
+  const hit = (sStEmpty.probeHits || []).find((h) => h && h.blocked);
+  assert.ok(hit, `对话框里必须出现拦截提示，实际探针：${JSON.stringify(sStEmpty.probeHits).slice(0, 200)}`);
+  assert.match(hit.blocked, /至少勾选|没有任何东西可抓/);
+});
+
+await test('E2E.83 交付前再筛一次：只导想读+读过，不重抓、不改存档（§一-6）', () => {
+  assertDriven(sStExportFilter, '导出阶段筛选');
+  const before = sStExportFilter.requests.filter((u) => /\/do\b/.test(u)).length;
+  assert.ok(before >= 3, `抓取阶段三档 /do 都应发过请求，实际 ${before}`);
+  const { manifest, parsed, names } = backupZipArtifacts(sStExportFilter);
+  const statusFilter = manifest.statusFilter;
+  assert.ok(statusFilter, 'MANIFEST 要记下交付阶段的筛选');
+  assert.equal(statusFilter.export.book.labels.join('+'), '想读+读过', JSON.stringify(statusFilter.export));
+  assert.equal(statusFilter.stats.dropped > 0, true, `应当真的筛掉了一些条目：${JSON.stringify(statusFilter.stats)}`);
+  // 1) 底层存档没被改动：交付少掉的条目，存档里仍然数得出来
+  const kept = sStExportFilter.states.find((x) => x.key === BK_BACKUP_KEY);
+  assert.ok(kept, '应保留断点存档');
+  const archived = kept.state.items.filter((i) => (i.media === 'book' || i.media === 'movie' || i.media === 'music') && ['在读', '在看', '在听'].includes(i.status));
+  assert.ok(archived.length >= 3, `存档里的"在"档条目必须原样留着，实际 ${archived.length} 条`);
+  assert.equal(kept.state.backup.scope.statuses.book.join(','), 'wish,do,collect', '抓取范围记录也不许被导出筛选改写');
+  // 2) 五种格式口径一致：被筛掉的状态在任何一份产物里都看不到
+  const bookCsv = names.find((n) => /books[\/]tables\/.*\.csv$/.test(n));
+  const rows = parseCsvRows(zipEntryText(parsed, bookCsv));
+  assert.equal(rows.filter((r) => Object.values(r).includes('在读')).length, 0, 'CSV 里不许有在读');
+  assert.ok(rows.some((r) => Object.values(r).includes('想读')) && rows.some((r) => Object.values(r).includes('读过')), '想读与读过都必须在');
+  const jsonName = names.find((n) => /books[\/]tables\/.*\.json$/.test(n) || n.endsWith('books/data.json'));
+  const jsonAlt = names.filter((n) => n.endsWith('.json') && !n.endsWith('MANIFEST.json') && !n.includes('notion'));
+  const target = jsonName || jsonAlt[0];
+  assert.ok(target, `应能在包里找到 JSON：${names.join(', ')}`);
+  const jsonText = zipEntryText(parsed, target);
+  const bookJson = JSON.parse(jsonText);
+  const flat = Array.isArray(bookJson) ? bookJson : bookJson.items || [];
+  const inReading = flat.filter((it) => it && (it.status === '在读' || it.status === '在看' || it.status === '在听'));
+  assert.deepEqual(inReading.map((x) => x.title), [], 'JSON 里也不许残留被筛掉的状态');
+  // 3) Notion / Obsidian 走同一份筛选后的条目
+  const notionFiles = names.filter((n) => n.includes('notion/'));
+  assert.ok(notionFiles.length, '选了 Notion 就该有交付物');
+  const mdFiles = names.filter((n) => n.endsWith('.md') && n.includes('obsidian'));
+  const obsidianAlt = names.filter((n) => n.endsWith('.md') && !n.includes('notion') && !n.includes('reports'));
+  const anyMd = [...notionFiles, ...mdFiles, ...obsidianAlt];
+  for (const name of anyMd) {
+    const text = zipEntryText(parsed, name) || '';
+    assert.equal(/状态:\s*(在读|在看|在听)/.test(text), false, `${name} 里残留了被筛掉的收藏状态`);
+  }
+});
+
+await test('E2E.84 某一档 0 条数据：照常完成、清单如实写 0，不影响其它档（§五 边界）', () => {
+  assertDriven(sStDoEmpty, '音乐在听为空');
+  const { manifest } = backupZipArtifacts(sStDoEmpty);
+  const musicDo = manifest.tasks.find((t) => t.key === 'music-do');
+  assert.ok(musicDo, `清单里应仍有 music-do 任务：${JSON.stringify(manifest.tasks.map((t) => t.key))}`);
+  assert.equal(musicDo.status, 'done', `空列表是正常结果不是失败：${musicDo.status} / ${musicDo.error}`);
+  assert.equal(musicDo.items, 0, '条数要如实写 0');
+  assert.equal(musicDo.statusLabel, '在听', '清单得说得出这一行是哪个状态');
+  const book = manifest.tasks.filter((t) => t.media === 'book');
+  assert.ok(book.length && book.every((t) => t.status === 'done'), JSON.stringify(book));
+  assert.equal(manifest.totals.byMedia.music >= 1, true, '音乐其它档仍要有数据');
+});
+
+await test('E2E.85 某一档抓失败：其它档数据不丢，清单承认不完整（§一-5 失败隔离）', () => {
+  assertDriven(sStDoFail, '电影在看失败');
+  const { manifest, names } = backupZipArtifacts(sStDoFail);
+  const movieDo = manifest.tasks.find((t) => t.key === 'movie-do');
+  assert.ok(movieDo, '清单里要看得见这一档');
+  assert.notEqual(movieDo.status, 'done', `movie-do 抓不到却不能报完成：${movieDo.status}`);
+  assert.ok(movieDo.error, '失败原因必须留在清单里');
+  assert.equal(manifest.incomplete, true, '有一档失败时不能声称完整备份');
+  for (const key of ['book-wish', 'book-collect', 'movie-collect', 'music-wish']) {
+    const t = manifest.tasks.find((x) => x.key === key);
+    assert.ok(t && t.status === 'done' && t.items > 0, `其它档必须照常抓到东西：${key}=${t && t.status}/${t && t.items}`);
+  }
+  assert.ok(names.some((n) => n.includes('/movies/')), '电影其它档的文件仍要在包里');
+  const kept = sStDoFail.states.find((x) => x.key === BK_BACKUP_KEY);
+  assert.ok(kept, '一档失败绝不能清掉存档');
+  assert.ok(kept.state.backup.tasks.some((t) => t.key === 'movie-do' && t.status !== 'done'), '未完成的那一档要留待下次续跑');
+});
+
+await test('E2E.86 导出说明能自证：README 写出抓了哪些状态、交付时又筛了什么', () => {
+  assertDriven(sStExportFilter, '交付筛选留痕');
+  const { parsed } = backupZipArtifacts(sStExportFilter);
+  const readme = zipEntryText(parsed, 'README.txt') || '';
+  assert.match(readme, /收藏状态/);
+  assert.match(readme, /抓取时选择：/);
+  assert.match(readme, /交付时再筛：/);
+  assert.match(readme, /不会改动本地存档/, '要交代"导出不是删除"');
 });
 
 // ============================================================

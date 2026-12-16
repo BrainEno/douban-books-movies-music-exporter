@@ -506,6 +506,13 @@ export function createProfileStore(storage, config = {}) {
         continue;
       }
       const p = res.profile;
+      // 逐条归一化产生的问题（最常见的是 profileVersion 不符导致字段/格式被回退成"不限"）
+      // 以前被整份丢掉，界面只在别处提示一句"按默认处理"，
+      // 却仍然显示存档里的 27/35 字段 —— 用户看到的和自己拿到的对不上（REPORT.md §9 第 7 条）。
+      // 现在带上 profile id 一起冒泡，展示层既能解释现象，也能精确指出是哪一套方案被回退。
+      for (const issue of res.issues || []) {
+        state.issues.push(`${issue}:${p.id}`);
+      }
       if (p.id === DEFAULT_PROFILE_ID) continue; // 内置那份永远由代码给出，不信存储里的内容
       if (seen.has(p.id)) {
         state.issues.push(`duplicate-id:${p.id}`);
@@ -514,7 +521,13 @@ export function createProfileStore(storage, config = {}) {
       seen.add(p.id);
       state.profiles.push(p);
     }
-    if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) state.issues.push('schema-version');
+    if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) {
+      // 容器层的 schemaVersion 只是"存档外壳"的版本，profiles 里每条还各自带 profileVersion，
+      // 真正会丢字段/丢格式的回退发生在 normalizeProfile（那里报 'schema-version'）。
+      // 所以这里绝不能复用同一个标签，否则"旧内容按默认处理"就成了假话：
+      // 实测把外壳版本号篡改成 999 时，27 个字段的方案照样按 27 个字段导出。
+      state.issues.push('container-version');
+    }
     const activeId = typeof data.activeId === 'string' && seen.has(data.activeId) ? data.activeId : DEFAULT_PROFILE_ID;
     if (typeof data.activeId === 'string' && data.activeId !== activeId) state.issues.push('active-missing');
     state.activeId = activeId;

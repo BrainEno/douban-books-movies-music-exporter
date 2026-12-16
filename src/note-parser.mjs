@@ -28,6 +28,52 @@ export { normalizeText };
 // DOM 选择器辅助（与浏览器原生 querySelector/querySelectorAll 保持一致）
 // ============================================================
 
+/**
+ * 与正文**无关**的节点：真机豆瓣把「投诉 / 分享」这类按钮的初始化脚本直接写在正文容器
+ * （`#link-report`、`#note_full .note`）里面，于是 `.btn-report { color: #bbb }` 和
+ * `var roots = document.querySelectorAll(...)` 会被当成日记正文导出（用户实测报告 2026-12-16）。
+ * 这些标签本身就没有"给人读的文本"，一律不进入正文、也不进入 bodyHtml。
+ */
+export const NON_CONTENT_TAGS = ['script', 'style', 'noscript', 'template'];
+const NON_CONTENT_SELECTOR = NON_CONTENT_TAGS.join(', ');
+
+/** 元素内"给人看的"纯文本：跳过脚本/样式等非内容节点（等价于 textContent，除了那些噪声） */
+export function visibleText(node) {
+  if (!node) return '';
+  if (node.nodeType === NODE_TYPE_TEXT) return node.textContent || '';
+  if (node.nodeType !== NODE_TYPE_ELEMENT) return '';
+  const tag = node.tagName ? node.tagName.toLowerCase() : '';
+  if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return '';
+  let out = '';
+  const kids = node.childNodes || [];
+  for (let i = 0; i < kids.length; i += 1) out += visibleText(kids[i]);
+  return out;
+}
+
+/**
+ * 返回剥掉非内容节点后的**克隆**（不改原 DOM：正文容器还要继续被查询图片/链接）。
+ * 拿不到 cloneNode（非浏览器环境）时退回原文，宁可不剥也不能抛。
+ */
+export function withoutNonContentNodes(el) {
+  if (!el || typeof el.cloneNode !== 'function') return el;
+  let clone;
+  try {
+    clone = el.cloneNode(true);
+  } catch (_) {
+    return el;
+  }
+  try {
+    const bad = clone.querySelectorAll(NON_CONTENT_SELECTOR);
+    for (let i = 0; i < bad.length; i += 1) {
+      const node = bad[i];
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
+  } catch (_) {
+    /* 选择器不被支持就当没剥，正文里多几行脚本比解析崩掉好 */
+  }
+  return clone;
+}
+
 export function qs(selector, root = globalThis.document) {
   return root.querySelector(selector);
 }
@@ -72,6 +118,9 @@ export function elementToMarkdown(el) {
 
     const tag = node.tagName ? node.tagName.toLowerCase() : '';
 
+    // 正文容器里的脚本/样式**一个字都不该进导出**（真机报告的头号缺陷）
+    if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return;
+
     const isBlock =
       /^(p|h[1-6]|div|li|blockquote|pre|hr|section|article)$/.test(tag);
 
@@ -88,22 +137,22 @@ export function elementToMarkdown(el) {
 
     switch (tag) {
       case 'h1':
-        lines.push(`# ${node.textContent.trim()}\n`);
+        lines.push(`# ${visibleText(node).trim()}\n`);
         break;
       case 'h2':
-        lines.push(`## ${node.textContent.trim()}\n`);
+        lines.push(`## ${visibleText(node).trim()}\n`);
         break;
       case 'h3':
-        lines.push(`### ${node.textContent.trim()}\n`);
+        lines.push(`### ${visibleText(node).trim()}\n`);
         break;
       case 'h4':
-        lines.push(`#### ${node.textContent.trim()}\n`);
+        lines.push(`#### ${visibleText(node).trim()}\n`);
         break;
       case 'h5':
-        lines.push(`##### ${node.textContent.trim()}\n`);
+        lines.push(`##### ${visibleText(node).trim()}\n`);
         break;
       case 'h6':
-        lines.push(`###### ${node.textContent.trim()}\n`);
+        lines.push(`###### ${visibleText(node).trim()}\n`);
         break;
       case 'p':
         for (const child of node.childNodes) walk(child, depth + 1);
@@ -141,6 +190,8 @@ export function elementToMarkdown(el) {
             const collect = (n) => {
               if (n.nodeType === NODE_TYPE_TEXT) inner.push(n.textContent);
               else if (n.nodeType === NODE_TYPE_ELEMENT) {
+                const t = n.tagName ? n.tagName.toLowerCase() : '';
+                if (NON_CONTENT_TAGS.indexOf(t) >= 0) return; // 链接里的脚本也别抄进正文
                 for (const c of n.childNodes) collect(c);
               }
             };
@@ -617,8 +668,9 @@ export function parseNoteDetail(doc, item) {
 
   if (contentEl) {
     contentContainerFound = true;
-    bodyHtml = contentEl.innerHTML || '';
-    bodyMarkdown = elementToMarkdown(contentEl) || '';
+    // bodyHtml 也会被写进 JSON 备份：不剥就等于把豆瓣的页面脚本存档给用户
+    bodyHtml = withoutNonContentNodes(contentEl).innerHTML || '';
+    bodyMarkdown = elementToMarkdown(withoutNonContentNodes(contentEl)) || '';
 
     // 收集图片
     const imgEls = qsa('img', contentEl);

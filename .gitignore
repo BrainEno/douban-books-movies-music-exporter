@@ -7,3 +7,9 @@ script.js.bak
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# 真机证据（skills/douban-live-evidence）应写在仓库外（如 D:\douban-script-test-<日期>\）。
+# 万一被写进工作区，也绝不该进 git：里面含账号昵称、条目链接与几十 MB 的 DOM 原文。
+evidence/
+*.backup.zip
+*.diagnostic.zip

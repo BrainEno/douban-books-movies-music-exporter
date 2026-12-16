@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.3.0
+// @version      2.4.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -13,6 +13,14 @@
 // @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
+// 更新通道（REPORT.md §9 第 4 条）：没有 @updateURL 时，脚本猫/Tampermonkey 只会停在
+// 安装那一刻的版本 —— 用户永远收不到修复，README 里的新版本特性也就成了空话。
+// 这里指向仓库 main 分支的 raw 产物：URL 不随版本变化，脚本管理器拉回来后靠
+// @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
+// 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
+// 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
+// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -89,7 +97,26 @@ import {
   backupEntriesFromDownloads,
   backupTaskDefinitions,
   defaultBackupInclude,
+  backupIncludeFromStatuses,
+  backupTasksByMedia,
 } from './backup-plan.mjs';
+// 第 10 轮 §一-7：收藏状态的三档模型（内部枚举 ↔ 中文标签 ↔ 豆瓣路径）只有一个来源，
+// UI、抓取、导出筛选、去重报告都从这里取值，避免"在读"在三处写成三种词。
+import {
+  STATUS_CODES,
+  isStatusMedia,
+  statusesOf,
+  labelForCode,
+  codeForLabel,
+  normalizeCollectionStatus,
+  resolveStatusSelection,
+  itemMatchesStatusSelection,
+  describeStatusDistribution,
+  filterItemsByCollectionStatus,
+  describeStatusFilter,
+  statusTaskKey,
+  STATUS_MEDIA,
+} from './collection-status.mjs';
 import { createZip, utf8Bytes } from './zip-builder.mjs';
 // 第 7 轮：导出方案（Profile）。纯逻辑与界面各自成模块，装配层只做接线——
 // 这样"方案存了什么、怎么落到这一次导出"能被单元测试独立守住，而不是只能靠端到端。
@@ -101,6 +128,27 @@ import {
   PROFILE_SCHEMA_VERSION,
 } from './export-profile.mjs';
 import { createProfileUi } from './profile-ui.mjs';
+// 第二阶段（任务书 §一/§四/§五）：抓取状态语义、去重合并、Notion 分库交付各自成模块。
+// 放在入口层接线而不是塞进 export-pure，是因为这三件事的口径要能被独立单测钉住，
+// 而入口层只负责"把结果如实带到产物与 UI 上"。
+import {
+  markEnrichmentSkipped,
+  markEnrichmentRunning,
+  summarizeFetchStatuses,
+  fetchStatusNote,
+  formatFetchSummary,
+  isDetailFetched,
+  isDetailEnrichable,
+} from './fetch-status.mjs';
+import { dedupeItems, renderDedupeReport } from './dedupe.mjs';
+import {
+  redactSensitive,
+  stripPersonalBodies,
+  looksLikePersonalBodyPage,
+  buildDiagnosticDisclosure,
+  buildPrivacyStamp,
+} from './diagnostic-privacy.mjs';
+import { buildNotionBundle, assertNotionBundleIntegrity } from './notion-builder.mjs';
 
 // 入口只做装配：导出内容的构造全部在 export-builder / export-pure / xlsx-builder 里，
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
@@ -126,6 +174,9 @@ import {
   itemStateKey,
   withMediaTypeAliases,
   BROADCAST_FIELD_SCHEMA,
+  NOTE_FIELD_IDS,
+  BROADCAST_FIELD_IDS,
+  reconcileProfileFields,
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
@@ -145,6 +196,7 @@ import {
 import {
   pickListScope,
   describeListScope,
+  LIST_CONTAINER_SELECTORS,
 } from './list-scope.mjs';
 
 // 阶段 3+5：详情页补抓不再是"一条一条干等"，交给调度器（并发 + 限速闸门 + 取消 + 熔断）
@@ -361,6 +413,31 @@ import {
     function getCurrentStart() {
       const params = new URLSearchParams(location.search);
       return Number(params.get("start") || "0");
+    }
+    /**
+     * 广播流程的"这是第几页"游标。
+     *
+     * 为什么不能只用 start（REPORT.md §9 第 1、3 条的根因）：
+     *   真机上有些账号的广播分页链接不带 `start=`（豆瓣用过 p= / 纯相对链接 /
+     *   甚至 javascript: 触发），于是 getCurrentStart() 每一页都返回 0，导致
+     *     · `currentStart === 0 && state.items.length > 0` 每页都成立 → 「恢复导出」
+     *       对话框每翻一页弹一次（实测 15 页点了 15 次）；
+     *     · 每页的 page.summary.start 都是 0 → mergeBroadcastPage 按 start 去重，
+     *       pages 数组永远只有一项 → 状态栏「已翻 1 页」全程不动。
+     *   解法：翻页 URL 由我们自己追加一个显式页码游标 dbx_page，
+     *   读的时候按 start → p/page/pn/offset → dbx_page 的优先级取，最后一个都没有才算第一页。
+     */
+    function getBroadcastPageCursor() {
+      const params = new URLSearchParams(location.search);
+      const rawStart = params.get("start");
+      if (rawStart !== null && rawStart !== "") return Number(rawStart) || 0;
+      for (const key of ["p", "page", "pn", "offset"]) {
+        const value = params.get(key);
+        if (value !== null && /^\d+$/.test(value)) return Number(value);
+      }
+      const dbx = params.get("dbx_page");
+      if (dbx !== null && /^\d+$/.test(dbx)) return Number(dbx);
+      return 0;
     }
     function getMediaTypeFromHost() {
       if (location.hostname.startsWith("book.")) return "book";
@@ -629,8 +706,13 @@ import {
         </button>
       </div>
       <div id="douban-media-export-panel-body" style="margin-top:8px;"></div>
+      <div id="douban-media-export-panel-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(panel);
+      // 诊断包入口挂在**面板外壳**上，而不是某个会被 innerHTML 重画的正文区里：
+      // 换页面、切视图、抓取结束后重画控制面，这个出口都得一直在 —— 排错时最怕的就是
+      // "刚才那个按钮没了"。
+      mountDiagnosticRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -676,8 +758,12 @@ import {
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
+      <div id="douban-media-export-overlay-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(overlay);
+      // 单页导出跑完时用户看到的是这个浮层，不是左侧面板 —— 诊断入口两边都得有，
+      // 否则"抓完发现某列空了"的那一刻正好是唯一需要它的时刻。
+      mountDiagnosticRow(overlay);
       setupCollapsibleBox(overlay, {
         bodySelector: "#douban-media-export-overlay-body",
         toggleSelector: "#douban-media-export-overlay-toggle",
@@ -1192,8 +1278,26 @@ import {
     function statusTextForItem(selectedMedia, actualMedia, mode) {
       const media = MEDIA[actualMedia] || MEDIA[selectedMedia] || MEDIA.mixed;
       if (mode === "doulist") return "\u8C46\u5217";
+      // 第 10 轮 §一：以前 mode!=="collect" 一律写"想 X"，于是 /do 页（在读·在看·在听）
+      // 抓回来的条目状态是错的。现在按状态码查模型，查不到才退回媒体默认词。
+      const code = codeForLabel(actualMedia || selectedMedia, mode) || (MODE_ALIAS_TO_CODE[mode] || "");
+      const label = labelForCode(actualMedia || selectedMedia, code);
+      if (label) return label;
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    // 历史 mode 写法（done/finished/reading/watching/list…）→ 状态码
+    const MODE_ALIAS_TO_CODE = {
+      done: "collect",
+      finished: "collect",
+      marking: "do",
+      doing: "do",
+      reading: "do",
+      watching: "do",
+      listening: "do",
+      want: "wish",
+      mark: "wish",
+      toread: "wish",
+    };
     // 最近一次扫描的容器限定结果，供状态栏/日志如实报告"忽略了列表外 N 个链接"
     let lastListScope = null;
     function getListScopeNotice() {
@@ -1275,6 +1379,14 @@ import {
     }
     // P1-13：不再伪装 UA。GM_xmlhttpRequest 用真实浏览器指纹请求才最不容易被风控。
     function httpGetText(url) {
+      return httpGetTextRaw(url).then((html) => {
+        // 样本采集放在**唯一的取数出口**上：列表页、下一页、详情页、日记页都从这里过，
+        // 只挂在 fetchWithRetry 上会漏掉第一页与翻页（那些正是"改版"最先暴露的地方）。
+        recordPageSample(url, html);
+        return html;
+      });
+    }
+    function httpGetTextRaw(url) {
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -1391,6 +1503,245 @@ import {
         return fetchWithRetry(url, attempt + 1);
       }
     }
+    // ---------- 页面样本与诊断包（第 9 轮 §八） ----------
+    //
+    // 为什么脚本自己要做这件事：豆瓣一改版，"某一列抓不到"就只有一份真实页面能说明白。
+    // 让用户 F12 → Copy outerHTML 是不现实的（他们已经在自动化环境里被 chrome-extension
+    // 与"另存网页"折腾过一轮了），所以把样本采集放在抓取链路上，面板上一个按钮打包带走。
+    // 上限是硬要求：样本**绝不无界增长**，宁少不多。
+    const DIAGNOSTIC_SAMPLE_LIMIT = 12;
+    const DIAGNOSTIC_SAMPLE_BYTES = 300000;
+    const diagnosticSamples = [];
+    function classifySampleUrl(url) {
+      const u = String(url || '');
+      if (/\/subject\/\d+/.test(u)) {
+        if (/book\.douban/.test(u)) return 'book-detail';
+        if (/movie\.douban/.test(u)) return 'movie-detail';
+        if (/music\.douban/.test(u)) return 'music-detail';
+        return 'subject-detail';
+      }
+      if (/\/note\/\d+/.test(u)) return 'note-detail';
+      if (/\/status\/\d+/.test(u)) return 'broadcast-detail';
+      if (/\/statuses/.test(u)) return 'broadcast-list';
+      if (/\/notes/.test(u)) return 'note-list';
+      if (/\/collect|\/do|\/wish/.test(u)) return 'subject-list';
+      return 'other';
+    }
+    function recordPageSample(url, html) {
+      try {
+        const text = String(html || '');
+        if (!text) return;
+        const kind = classifySampleUrl(url);
+        // 同类样本只留最近几份，不同类之间互不挤占（否则详情页会把列表页全顶掉）
+        const sameKind = diagnosticSamples.filter((x) => x.kind === kind);
+        if (sameKind.length >= 4) {
+          const oldest = sameKind[0];
+          const i = diagnosticSamples.indexOf(oldest);
+          if (i >= 0) diagnosticSamples.splice(i, 1);
+        }
+        while (diagnosticSamples.length >= DIAGNOSTIC_SAMPLE_LIMIT) diagnosticSamples.shift();
+        const existing = diagnosticSamples.findIndex((x) => x.url === url);
+        if (existing >= 0) diagnosticSamples.splice(existing, 1);
+        diagnosticSamples.push({
+          url,
+          kind,
+          capturedAt: new Date().toISOString(),
+          bytes: text.length,
+          truncated: text.length > DIAGNOSTIC_SAMPLE_BYTES,
+          html: text.slice(0, DIAGNOSTIC_SAMPLE_BYTES),
+        });
+      } catch (_) {
+        // 采集失败绝不能影响抓取本身
+      }
+    }
+    function diagnosticSummary() {
+      const byKind = {};
+      for (const x of diagnosticSamples) byKind[x.kind] = (byKind[x.kind] || 0) + 1;
+      return {
+        version: SCRIPT_VERSION,
+        collectedAt: new Date().toISOString(),
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        pageUrl: typeof location !== 'undefined' ? location.href : '',
+        samples: diagnosticSamples.map((x) => ({ url: x.url, kind: x.kind, bytes: x.bytes, truncated: x.truncated, capturedAt: x.capturedAt })),
+        byKind,
+        archives: (() => {
+          try {
+            const info = collectArchiveEntries();
+            return { count: info.totals.count, items: info.totals.items, bytes: info.totals.bytes, corrupt: info.corrupt.length, storageUnavailable: Boolean(info.storageUnavailable) };
+          } catch (_) {
+            return { error: '读不出存档' };
+          }
+        })(),
+      };
+    }
+    function buildDiagnosticZip(options = {}) {
+      const includePersonalBodies = Boolean(options.includePersonalBodies);
+      const allRedactions = [];
+      // 每一段要进包的 HTML 都必须先过隐私层：凭据/手机号/邮箱/个人评分恒定脱敏，
+      // 日记与广播正文默认移除（§三-4「未经同意不得包含日记正文」）。
+      const prepare = (html) => {
+        let text = String(html === undefined || html === null ? '' : html);
+        if (!includePersonalBodies && looksLikePersonalBodyPage(text)) {
+          text = stripPersonalBodies(text).text;
+        }
+        const red = redactSensitive(text);
+        for (const r of red.redactions) {
+          const hit = allRedactions.find((x) => x.type === r.type);
+          if (hit) hit.count += r.count;
+          else allRedactions.push({ ...r });
+        }
+        return red.text;
+      };
+      const summary = diagnosticSummary();
+      summary.privacy = buildPrivacyStamp({
+        redactions: allRedactions,
+        includePersonalBodies,
+        samples: summary.samples,
+        limits: { count: DIAGNOSTIC_SAMPLE_LIMIT, bytes: DIAGNOSTIC_SAMPLE_BYTES },
+      });
+      const entries = [
+        {
+          name: 'README.txt',
+          data: buildDiagnosticDisclosure({
+            version: summary.version,
+            collectedAt: summary.collectedAt,
+            pageUrl: summary.pageUrl,
+            userAgent: summary.userAgent,
+            samples: summary.samples,
+            sampleLimit: DIAGNOSTIC_SAMPLE_LIMIT,
+            sampleByteLimit: DIAGNOSTIC_SAMPLE_BYTES,
+            includePersonalBodies,
+          }),
+          // 旧版把说明直接写在代码里（含"样本里含你自己的 Cookie 无关内容"这种误导性说法），
+          // 现在收敛到 src/diagnostic-privacy.mjs，让隐私口径能被单测指名验证。
+          /* eslint-disable */
+          /* legacy: [
+            '豆瓣导出工具 · 诊断包',
+            '',
+            `版本：${summary.version}`,
+            `生成时间：${summary.collectedAt}`,
+            `当前页面：${summary.pageUrl}`,
+            `浏览器：${summary.userAgent}`,
+            '',
+            '这个包是用来定位「某一列抓不到」的：',
+            '· this-page.html     —— 你点按钮时所在页面的原始 HTML',
+            '· samples/NN-*.html  —— 本轮抓取实际拿到的豆瓣页面（列表页 / 详情页各留几份）',
+            '· summary.json       —— 样本清单与本地断点存档概况',
+            '',
+            `本轮共留了 ${summary.samples.length} 份页面样本（上限 ${DIAGNOSTIC_SAMPLE_LIMIT} 份，单份上限 ${DIAGNOSTIC_SAMPLE_BYTES} 字符，超出会截断并在 summary.json 里标 truncated）。`,
+            '样本里含你自己的 Cookie 无关内容，但会带用户名与条目链接 —— 只发给要帮你排错的人。',
+          ].join('\n'),
+          */
+        },
+        { name: 'summary.json', data: JSON.stringify(summary, null, 2) },
+        {
+          name: 'this-page.html',
+          data: (() => {
+            try {
+              return prepare(String(document.documentElement?.outerHTML || '')).slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+            } catch (_) {
+              return '（读不到当前页面 DOM）';
+            }
+          })(),
+        },
+      ];
+      diagnosticSamples.forEach((x, i) => {
+        const slug = String(x.url).replace(/^https?:\/\//, '').replace(/[^\w.\/-]+/g, '_').slice(-90);
+        entries.push({ name: `samples/${String(i + 1).padStart(2, '0')}-${x.kind}-${slug}.html`, data: prepare(x.html) });
+      });
+      const seen = new Set();
+      const safe = entries.filter((e) => {
+        if (seen.has(e.name)) return false;
+        seen.add(e.name);
+        return true;
+      });
+      return { fileName: `douban-diagnostic-${SCRIPT_VERSION}.zip`, mimeType: 'application/zip', files: safe };
+    }
+    function mountDiagnosticRow(panel) {
+      const foot = panel.querySelector('[data-dbx-diag-foot]');
+      if (!foot || foot.dataset.mounted) return;
+      foot.dataset.mounted = '1';
+      const line = document.createElement('div');
+      line.style.cssText = 'display:flex;gap:6px;align-items:center;';
+      const hint = document.createElement('span');
+      hint.style.cssText = 'flex:1;';
+      hint.textContent = '\u67d0\u5217\u6293\u4e0d\u5230\uff1f\u5148\u628a\u771f\u5b9e\u9875\u9762\u6837\u672c\u53d1\u7ed9\u5e2e\u4f60\u6392\u9519\u7684\u4eba';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'douban-diagnostic-button';
+      btn.textContent = '\u5bfc\u51fa\u8bca\u65ad\u5305';
+      btn.style.cssText = 'border:1px solid #bcd;background:#f4f8ff;color:#2b6cb0;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;';
+      btn.addEventListener('click', () => downloadDiagnosticPackage());
+      line.appendChild(hint);
+      line.appendChild(btn);
+      foot.appendChild(line);
+    }
+
+    function setDiagnosticNote(text) {
+      try {
+        const host = document.querySelector('[data-dbx-diag-foot]');
+        if (!host) return;
+        let note = host.querySelector('[data-dbx-diag-note]');
+        if (!note) {
+          note = document.createElement('div');
+          note.setAttribute('data-dbx-diag-note', '1');
+          note.style.cssText = 'margin-top:6px;color:#2b6cb0;';
+          host.appendChild(note);
+        }
+        note.textContent = text;
+      } catch (_) {
+        // 反馈失败不影响下载本身
+      }
+    }
+    // 诊断包由用户当场点按钮触发（这条已经满足"不得自动上传/自动生成"），
+    // 但"日记正文要不要放进去"必须当场问一句：默认不含，勾选才含（§三-4）。
+    function downloadDiagnosticPackage() {
+      return new Promise((resolve) => {
+        const consent = document.createElement("label");
+        consent.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:8px 0 0 0;font-size:13px;";
+        consent.innerHTML = '<input type="checkbox" style="margin-top:3px;">';
+        const consentText = document.createElement("span");
+        consentText.textContent = "把日记 / 广播的正文原样放进诊断包（默认不放）。凭据、手机号、邮箱、个人评分与短评无论勾不勾都会被脱敏。";
+        consent.appendChild(consentText);
+        openDialog(document, {
+          title: "导出诊断包",
+          description: "诊断包只在你本地生成，不会上传。里面是当前页面与本轮抓取到的豆瓣页面样本，用于定位「某一列抓不到」。",
+          contentNodes: [consent],
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: "生成并下载", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              setDiagnosticNote("已取消：没有生成诊断包。");
+              resolve(false);
+              return;
+            }
+            resolve(deliverDiagnosticZip(consent.querySelector("input")?.checked));
+          },
+        });
+      });
+    }
+
+    function deliverDiagnosticZip(includePersonalBodies) {
+      try {
+        const pkg = buildDiagnosticZip({ includePersonalBodies });
+        const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), 'application/zip');
+        triggerDownload(url, pkg.fileName);
+        // 反馈写在诊断入口那一行，**不要覆盖状态区**：那里正显示着"导出完成 / 抓了多少条"，
+        // 用户点诊断包往往就在导出完之后，把结论冲掉等于毁掉刚拿到的信息。
+        setDiagnosticNote(
+          `已导出 ${pkg.fileName}（含 ${Math.max(0, pkg.files.length - 3)} 份页面样本，${includePersonalBodies ? "含日记/广播正文" : "未含日记与广播正文"}）`
+        );
+        return true;
+      } catch (error) {
+        console.warn('[豆瓣备份] 诊断包导出失败：', error);
+        alert(`诊断包导出失败：${error?.message || error}`);
+        return false;
+      }
+    }
+
     function cleanInfoLabel(label) {
       return normalizeText(label).replace(/[：:]\s*$/, "").replace(/\s+/g, "").trim();
     }
@@ -1688,8 +2039,18 @@ import {
         )?.textContent || qs(
           ".related_info .indent",
           doc
-        )?.textContent
-      ) || "";
+        )?.textContent ||
+          // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
+          // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
+          // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
+          qs(
+            '#link-report [property="v:summary"]',
+            doc
+          )?.textContent || qs(
+            '[property="v:summary"]',
+            doc
+          )?.textContent
+        ) || "";
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -1704,6 +2065,16 @@ import {
       let genre = "";
       let binding = "";
       let edition = "";
+      let pages = "";
+      let series = "";
+      let medium = "";
+      let discCount = "";
+      let originalTitle = "";
+      let language = "";
+      let director = "";
+      let writers = "";
+      let casts = "";
+      let imdb = "";
       if (media === "book") {
         author = extractBookAuthor(
           infoMap,
@@ -1753,6 +2124,30 @@ import {
             "Edition"
           ]
         );
+        // 第 9 轮：页数与丛书是 #info 里真实存在的标签（`<span class="pl">页数:</span>`
+        // / `丛书:`），以前根本没取，导出模型却列着「流派/类型」这种书页拿不到的字段。
+        pages = getInfoValue(
+          infoMap,
+          [
+            "\u9875\u6570",
+            "Pages"
+          ]
+        );
+        series = getInfoValue(
+          infoMap,
+          [
+            "\u4E66\u7CFB",
+            "\u4ECE\u4E66"
+          ]
+        );
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u539F\u4F5C\u540D",
+            "\u539F\u6587\u540D"
+          ]
+        );
+        // 豆瓣书页没有「类型/流派」字段。宁可留空，也不要拿丛书名或标签去冒充类型。
         genre = "";
       }
       if (media === "movie") {
@@ -1781,10 +2176,34 @@ import {
           /[()]/g,
           ""
         ) || "";
-        creators = getInfoValue(
+        // 第 9 轮：导演 / 编剧 / 主演 是三个不同的角色，旧实现只取了导演塞进「创作者」，
+        // 于是 Notion 里「主演」永远是空的、编剧列着导演名字。豆瓣电影页 #info 里
+        // 就是三个独立的 `<span class="pl">`，逐个取即可（多个链接由 extractInfoMap 拼成 "A / B"）。
+        director = getInfoValue(
           infoMap,
-          ["\u5BFC\u6F14"]
-        ) || item.intro || "";
+          ["\u5BFC\u6F14", "Director"]
+        );
+        writers = getInfoValue(
+          infoMap,
+          ["\u7F16\u5267", "Writer", "Writers"]
+        );
+        casts = getInfoValue(
+          infoMap,
+          ["\u4E3B\u6F14", "Actor", "Actors", "\u6F14\u5458"]
+        );
+        // creators 保留给旧格式（表格/JSON 的「创作者」列）——等于导演，不是三种人混一锅
+        creators = director || writers || casts || item.intro || "";
+        imdb = getInfoValue(
+          infoMap,
+          ["IMDb"]
+        );
+        language = getInfoValue(
+          infoMap,
+          [
+            "\u8BED\u8A00",
+            "Language"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -1795,10 +2214,7 @@ import {
         dateText = releaseDates.join(" / ") || yearText || "";
         year = (yearText.match(/\d{4}/) || [""])[0] || (dateText.match(/\d{4}/) || [""])[0];
         publisherOrStudio = countryOrRegion;
-        identifier = getInfoValue(
-          infoMap,
-          ["IMDb"]
-        );
+        identifier = imdb;
         genre = genres.join(" / ");
       }
       if (media === "music") {
@@ -1854,6 +2270,20 @@ import {
           infoMap,
           ["\u6D41\u6D3E"]
         );
+        medium = getInfoValue(
+          infoMap,
+          [
+            "\u4ECB\u8D28",
+            "Format"
+          ]
+        );
+        discCount = getInfoValue(
+          infoMap,
+          [
+            "\u5531\u7247\u6570",
+            "\u789F\u7247\u6570"
+          ]
+        );
       }
       return {
         ...item,
@@ -1879,8 +2309,21 @@ import {
         genre: normalizeText(genre),
         binding: normalizeText(binding),
         edition: normalizeText(edition),
+        pages: normalizeText(pages),
+        series: normalizeText(series),
+        medium: normalizeText(medium),
+        discCount: normalizeText(discCount),
+        director: normalizeText(director),
+        writers: normalizeText(writers),
+        casts: normalizeText(casts),
+        imdb: normalizeText(imdb),
+        originalTitle: normalizeText(originalTitle),
+        language: normalizeText(language),
         rawInfo: infoMap,
-        fetchStatus: "ok",
+        // 状态词表只有 pending/running/completed/failed/skipped；写 "ok" 会被
+        // normalizeFetchStatus 归到 pending，看起来就像"没抓过"。真正的 completed
+        // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
+        fetchStatus: "skipped",
         fetchError: "",
         encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
       };
@@ -2003,6 +2446,12 @@ import {
         items,
         worker: async (item) => {
           try {
+            // 发请求之前先写 running 并落盘一次。
+            // 差别很具体：旧代码在"请求发出但没返回"时条目仍是 pending，
+            // 用户中途关页面再回来，看不出这条是"没轮到"还是"抓到一半断了"；
+            // 现在 running 会被存档记住，续传时它仍是待补（不是 completed），
+            // 而账目里能区分"排队中"与"上一轮被中断"。
+            if (markEnrichmentRunning(item)) await flushCheckpoint(false);
             const out = await enrichItem(item);
             settled.push(out);
             await flushCheckpoint(false);
@@ -2159,13 +2608,33 @@ import {
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.NOTION) && pureDownloads.notion) {
-        downloads.notion = {
-          fileName: `${base}.notion.csv`,
-          url: createBlobUrl(
-            pureDownloads.notion.content,
-            "text/csv;charset=utf-8;"
-          ),
-        };
+        // 分库时用库名当文件名（豆瓣书籍.csv / 豆瓣日记.csv）：
+        // Notion 的 CSV 导入拿文件名当数据库名，用 douban-book-collect-….notion.csv
+        // 就得每次导入后手动改名——一个 3 秒的动作，做 5 次就很烦。
+        const bundle = pureDownloads.notion.bundle;
+        if (bundle) {
+          downloads.notion = {
+            fileName: bundle.fileName,
+            url: createBlobUrl(bundle.content, "application/zip"),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+            // zip 形态：正文走 .md 页面，CSV 只是属性表
+            bundle,
+            // 不再为 zip 里已经装着的那份 CSV 额外建一个 Blob URL：
+            // 多建等于白占内存，也会被 E2E 的"每个交付物恰好一个 URL"抓到（E2E.35）。
+            csvFileName: pureDownloads.notion.fileName,
+          };
+        } else {
+          downloads.notion = {
+            fileName: pureDownloads.notion.fileName || `${base}.notion.csv`,
+            url: createBlobUrl(
+              pureDownloads.notion.content,
+              "text/csv;charset=utf-8;"
+            ),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+          };
+        }
       }
 
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
@@ -2419,32 +2888,55 @@ import {
       if (!isProfileAutoRun()) return null;
       return profileRunPlan();
     }
-    /** 把这一次的勾选存成方案（对话框里的「存为方案」入口） */
-    function saveProfileFromRun(run) {
-      try {
-        profileUi().promptSaveAs(run, () => {});
-      } catch (error) {
-        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String((error && error.message) || error)}`);
-      }
-    }
     /**
      * "按方案直接导出"打开时算出这一轮的选择；任何一项凑不齐就返回 null，
      * 让调用方退回逐项确认——静默导出一张空表比多弹一个对话框严重得多。
      */
+    /** 日记 / 广播专属列的分组：这两组只在本次真有条目时才进表头，所以最容易被方案"漏掉" */
+    function conditionalFieldGroups() {
+      return [
+        { label: "\u65e5\u8bb0\u4e13\u5c5e\u5217", ids: NOTE_FIELD_IDS },
+        { label: "\u5e7f\u64ad\u4e13\u5c5e\u5217", ids: BROADCAST_FIELD_IDS },
+      ];
+    }
+    /** 补齐说明 → 一句人话（自动直导走 overlay 状态，字段对话框走 notice） */
+    function filledFieldsNote(reconcile) {
+      const filled = (reconcile && reconcile.filled) || [];
+      const partial = (reconcile && reconcile.partial) || [];
+      const omitted = (reconcile && reconcile.omitted) || [];
+      const parts = [];
+      if (filled.length) {
+        parts.push(
+          `\u65b9\u6848\u91cc\u6ca1\u63d0\u53ca${filled.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001")}\uff0c\u5df2\u6309\u672c\u6b21\u5185\u5bb9\u81ea\u52a8\u8865\u9f50`,
+        );
+      }
+      if (partial.length) {
+        // 轻量方案下唯一被破例带回来的东西：正文与时间。必须说明，不然像脚本自作主张
+        parts.push(
+          `\u65b9\u6848\u6ca1\u6709\u63d0\u53ca${partial.map((g) => g.label).join("\u3001")}\uff0c\u4f46\u6b63\u6587\u4e0e\u53d1\u5e03\u65f6\u95f4\u4e22\u4e86\u5c31\u7b49\u4e8e\u6ca1\u5907\u4efd\u5185\u5bb9\uff0c\u5df2\u4fdd\u7559\uff1b\u5176\u4f59\u4e13\u5c5e\u5217\u6309\u65b9\u6848\u7701\u7565`,
+        );
+      } else if (omitted.length) {
+        parts.push(`\u65b9\u6848\u672a\u5305\u542b${omitted.map((g) => `${g.label}\uff08${g.ids.length} \u5217\uff09`).join("\u3001")}\uff0c\u672c\u6b21\u5df2\u7701\u7565`);
+      }
+      return parts.join("\uff1b");
+    }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
       if (!plan) return null;
       const options = collectFieldOptions(selectedMedia);
       const allowed = new Set(options.map((o) => o.key));
-      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      // 不是简单取交集：方案可能是在别的媒体场景下建的，交集会把这一批的专属列裁光
+      const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+      const fields = reconcile.fields;
       for (const o of options) {
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      const note = filledFieldsNote(reconcile);
       return {
         fields,
         formats: plan.formats,
-        notes: plan.notes,
+        notes: note ? [...(plan.notes || []), note] : plan.notes,
         columnLabels: plan.columnLabels,
       };
     }
@@ -2488,11 +2980,16 @@ import {
           : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
         if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
           const allowed = new Set(allIds);
-          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          // REPORT.md §9 第 5 条：交集会把"建方案时还不存在的那组专属列"静默裁掉。
+          // 补齐之后必须说出来，否则用户看到的是"方案生效了、列却莫名其妙少了"。
+          const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+          const picked = reconcile.fields;
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+            const fillNote = filledFieldsNote(reconcile);
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`
+              + (fillNote ? `\uff08${fillNote}\uff09` : "");
           }
         }
         const group = createCheckboxList(document, {
@@ -2506,7 +3003,7 @@ import {
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
           description:
-            "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+            "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9700\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -2602,15 +3099,36 @@ import {
           // 用户可以一键补齐，而不是逐个点。
           showToolbar: true,
         });
+        // REPORT.md §9 第 2 条：原来这里是一个 data-dbx-action="save-profile" 按钮，
+        // 点它等于关闭本对话框，再在关闭回调里开第二个对话框 —— 真机上表现为
+        // "存完方案本次导出被取消"。改成对话框**内部**的内联折叠行：
+        // 保存动作不关窗，存完直接点「确认导出」，一趟走完。
+        let inlineSave = null;
+        try {
+          inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const base = activeProfile() || {};
+              return {
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...group.selectedValues()],
+                scope: (options && options.profileScope) || base.scope || null,
+                time: (options && options.profileTime) || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null,
+              };
+            },
+          });
+        } catch (error) {
+          console.warn(`[\u8C46\u74E3\u5907\u4EFD] inline-save-row-failed: ${String((error && error.message) || error)}`);
+          inlineSave = null;
+        }
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description:
             FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
-          contentNodes: [notice, group.container],
+          contentNodes: inlineSave ? [notice, group.container, inlineSave.container] : [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
-            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
-            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
           ],
           backdrop: "close",
@@ -2630,18 +3148,6 @@ import {
               return;
             }
             memory.save([...selected]);
-            if (action.value === "save-profile") {
-              const base = activeProfile() || {};
-              saveProfileFromRun({
-                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
-                fields: lastFieldSelection || base.fields || null,
-                formats: [...selected],
-                scope: (options && options.profileScope) || base.scope || null,
-                time: (options && options.profileTime) || base.time || null,
-                enrich: base.enrich !== false,
-                columnLabels: base.columnLabels || null,
-              });
-            }
             resolve(selected);
           },
         });
@@ -2702,6 +3208,47 @@ import {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
+      // §一-6 导出阶段的收藏状态筛选。只在"这份存档里确实存在两种以上状态"时才问：
+      // 单类别导出通常整个存档就是同一个状态，多问一句纯属消耗用户点击。
+      let exportItems = items;
+      const statusStamp = { fetch: null, export: null, stats: null, skipped: "" };
+      {
+        // 判据是"这份存档里有**两种以上可识别的**收藏状态"。豆列条目挂的「豆列」、
+        // 列表页没标状态的空值都不算——否则一个本来就只有一种状态的导出会被多问一句。
+        const distinct = new Set(
+          items
+            .filter((i) => isStatusMedia(i && (i.media || i.mediaType)))
+            .map((i) => normalizeCollectionStatus(i.media || i.mediaType, i.status))
+            .filter((n) => n.known)
+            .map((n) => `${n.media}|${n.code}`)
+        );
+        if (!auto && distinct.size > 1) {
+          const picked = await promptExportStatusFilter("导出：选择要交付的收藏状态", {
+            items,
+            description: "只影响本次导出的文件，不会重新抓取，也不会删改本地断点存档。",
+          });
+          if (!picked) {
+            setOverlayStatus("已取消导出。存档保持不变，下次可继续或换一种状态重新导出。");
+            return;
+          }
+          if (picked.skipped) {
+            statusStamp.skipped = picked.skipped;
+          } else {
+            const result = filterItemsByCollectionStatus(items, picked.statuses);
+            exportItems = result.items;
+            statusStamp.export = picked.statuses;
+            statusStamp.stats = { kept: result.keptCount, dropped: result.droppedCount, unknown: result.unknown, byMedia: result.byMedia, applied: result.applied };
+            if (!exportItems.length) {
+              setOverlayStatus("按所选收藏状态筛完没有条目可导出（存档未改动）。");
+              return;
+            }
+            if (result.unknown.length) {
+              console.log(`[豆瓣备份] ${result.unknown.length} 条收藏状态无法识别，已保留：${result.unknown.map((u) => `${u.media}:${u.raw || "(空)"}(${u.reason})`).join(", ")}`);
+            }
+            setOverlayStatus(describeStatusFilter(picked.statuses, result));
+          }
+        }
+      }
       const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
@@ -2715,7 +3262,7 @@ import {
       let downloads;
       try {
         downloads = createDownloads(
-          items,
+          exportItems,
           selectedMedia,
           mode,
           selectedFields,
@@ -2753,6 +3300,19 @@ import {
           if (!selectedFormats.has(fmt)) continue;
           const entry = downloads[fmt];
           if (!entry) continue;
+          if (fmt === EXPORT_FORMATS.NOTION && entry.bundle && entry.bundle.url) {
+            // 日记/广播：一个 zip（CSV + 正文页面 + 视图配置 + 导入指南）
+            triggerDownload(entry.bundle.url, entry.bundle.fileName);
+            delivered.push({
+              format: fmt,
+              fileName: entry.bundle.fileName,
+              url: entry.bundle.url,
+              note: `${entry.database || "Notion"} 分库 / ${entry.bundle.fileCount || 0} 个文件`,
+            });
+            releaseObjectUrl(entry.bundle.url, OBJECT_URL_RELEASE_GRACE_MS);
+            await sleep(600);
+            continue;
+          }
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
             if (entry.bundle && entry.bundle.url) {
               triggerDownload(entry.bundle.url, entry.bundle.fileName);
@@ -2867,17 +3427,24 @@ import {
       const spec = fromUrl || (state && state.broadcast && state.broadcast.filter) || { mode: TIME_FILTER_MODES.ALL };
       return spec;
     }
-    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec) {
+    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, cursor) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) return "";
       const url = new URL(nextHref, location.href);
+      if (!/[?&](start|p|page|pn|offset)=/.test(url.search || "")) {
+        // 下一分钟的自己得能认出"我在第几页"：把游标写进 URL，而不是靠内存
+        //（导航是整页刷新，内存里的计数会随文档一起没了）。
+        url.searchParams.set("dbx_page", String((Number(cursor) || 0) + 1));
+      }
       applyExportParams(url, { sourceId, media: selectedMedia, mode, format, runId: state.runId });
       // 不带过去的话，第二页的存档就会用默认范围 —— 用户看到的选择和实际抓的范围不一致
       applyTimeFilterParams(url, spec);
       return url.toString();
     }
     async function runBroadcastExportFlow(payload) {
-      const currentStart = getCurrentStart();
+      // 见 getBroadcastPageCursor()：这里绝不能退回 getCurrentStart()，
+      // 否则不带 start 的广播分页会把「恢复导出」变成每页一问。
+      const currentStart = getBroadcastPageCursor();
       const { sourceId, media: selectedMedia, mode, format } = payload;
       let state = loadState(sourceId, selectedMedia, mode);
       if (!state || !Array.isArray(state.items) || !Array.isArray(state.visitedStarts)) {
@@ -2953,7 +3520,7 @@ import {
         return;
       }
       const stopDecision = decideBroadcastStop(state, filter);
-      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec);
+      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, currentStart);
       setOverlayStatus(
         `${progress}\n本页 ${parsed.items.length} 条（范围内 ${page.inRange}，更早 ${page.before}，更晚 ${page.after}，无时间 ${page.undated}）`
           + (mergeStats.duplicates ? `，页内重复 ${mergeStats.duplicates} 条已合并` : "")
@@ -3073,6 +3640,20 @@ import {
         });
       });
     }
+    /** 三档全选的状态表（重打包时按存档里已有的东西原样交付，不额外缩小范围） */
+    function statusesOfAll() {
+      return { book: [...STATUS_CODES], movie: [...STATUS_CODES], music: [...STATUS_CODES] };
+    }
+    /** 任务勾选表 → 状态选择：让"方案/续跑/重打包"三条路径都拿得到同一份口径 */
+    function statusesFromInclude(include) {
+      const out = {};
+      for (const media of ["book", "movie", "music"]) {
+        out[media] = statusesOf(media)
+          .filter((st) => include && include[statusTaskKey(media, st.code)])
+          .map((st) => st.code);
+      }
+      return out;
+    }
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
@@ -3080,10 +3661,58 @@ import {
         // 但对话框照旧出现——用户当场想改就能改，改动不回写方案。
         const profile = activeProfile();
         const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
-        const group = createCheckboxList(document, {
-          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude()),
-        });
+        const initialKeys = scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude());
+        const initial = new Set(initialKeys);
+        // §一-1/§一-3：收藏状态按媒体分组呈现，每组给出自己的三档（书籍 想读/在读/读过、
+        // 电影 想看/在看/看过、音乐 想听/在听/听过），组内自带 全选/全不选/反选。
+        // 键仍然是任务键（book-do 等），所以 include 的形状与老存档、方案 scope 完全兼容。
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = subject
+            ? `${group.label} · 选择收藏状态（可只勾一个，也可任意组合）`
+            : group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initial.has(key)),
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:12px 0 0 0;font-size:12px;color:#666;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+        const MEDIA_CN = { book: "书籍", movie: "电影", music: "音乐" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `· ${MEDIA_CN[media]}：${codes.map((c) => labelForCode(media, c)).join("、")}` : `· ${MEDIA_CN[media]}：不抓`);
+          }
+          lines.push(`· 日记：${include.notes ? "抓" : "不抓"} / 广播：${include.broadcasts ? "抓" : "不抓"}`);
+          summary.textContent = `本次将抓取：\n${lines.join("\n")}`;
+          return { statuses, include };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        renderSummary();
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
         const enrichChecked = !profile || profile.enrich !== false;
@@ -3096,10 +3725,20 @@ import {
         note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。${
           scoped ? `\n\uff08\u5df2\u6309\u65b9\u6848\u300c${profile.name}\u300d\u9884\u7f6e ${scoped.size} \u4e2a\u7c7b\u522b\uff0c\u6539\u52a8\u53ea\u5f71\u54cd\u672c\u6b21\uff09` : ''
         }`;
+        const contentNodes = [note];
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(summary, enrich);
         openDialog(document, {
           title: "一键全量备份：选择范围",
-          description: "勾选要备份的类别。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
-          contentNodes: [note, group.container, enrich],
+          description: "勾选要备份的内容与豆瓣收藏状态。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
+          contentNodes,
+          // §一-4：一个都没勾就不许开始 —— 空选择不是"抓全部"的暗号，
+          // 悄悄抓全量会让用户以为备份做完了，实际多花了半小时请求。
+          validate: () => {
+            const { include } = readSelection();
+            const any = Object.values(include).some(Boolean);
+            return any ? "" : "请至少勾选一项内容或收藏状态再开始备份：全都没勾的话没有任何东西可抓。";
+          },
           actions: [
             { value: "cancel", label: "取消", kind: "secondary" },
             { value: "ok", label: "开始备份", kind: "primary" },
@@ -3110,9 +3749,10 @@ import {
               resolve(null);
               return;
             }
-            const picked = new Set(group.selectedValues());
+            const { statuses, include } = renderSummary();
             resolve({
-              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              include,
+              statuses,
               enrichDetails: Boolean(enrich.querySelector("input")?.checked),
             });
           },
@@ -3137,7 +3777,37 @@ import {
         return { items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
       const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      // 零条目有两种完全不同的原因（§一-5 要求"某档没数据"不能和"抓坏了"混成一个状态）：
+      //   A. 页面结构正常，用户这一档确实没东西 —— 例如从来不标「在听」的人；
+      //   B. 豆瓣改版 / 容器认不出来 —— 必须报结构问题，不能假装"你就是没数据"。
+      const empty = classifyEmptySubjectList(doc);
+      return {
+        items,
+        status: empty.confirmedEmpty ? PARSE_STATUS.EMPTY : PARSE_STATUS.STRUCTURE_MISMATCH,
+        reason: empty.confirmedEmpty ? "" : empty.reason,
+        emptyConfirmed: empty.confirmedEmpty,
+      };
+    }
+    /** 判定"这一页是真空列表"还是"结构不认识了" */
+    function classifyEmptySubjectList(doc) {
+      const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
+      try {
+        const container = LIST_CONTAINER_SELECTORS.some((sel) => {
+          try {
+            return Boolean(doc.querySelector(sel));
+          } catch (_) {
+            return false;
+          }
+        });
+        const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
+        const notice = EMPTY_NOTICE.test(text);
+        // 连条目链接都没有 + 一句空提示都没有 = 大概率不是"没数据"
+        if (container || notice) return { confirmedEmpty: true, reason: "" };
+        return { confirmedEmpty: false, reason: "页面里没有可识别的列表容器，也没有「还没有标记」之类的空提示：结构可能已改版" };
+      } catch (error) {
+        return { confirmedEmpty: false, reason: `空列表判定失败：${String(error?.message || error)}` };
+      }
     }
     function readStartFromUrl(url) {
       try {
@@ -3284,17 +3954,17 @@ import {
       // 存好方案，之后每次一键备份只有点一下、等一个 zip。
       const autoPlan = profileAutoPlan();
       const scope = repackOnly
-        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false }
+        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false }
         : autoPlan
-        ? {
-            include: Object.fromEntries(
+        ? (() => {
+            const include = Object.fromEntries(
               tasks.map((t) => [
                 t.key,
                 autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false,
               ]),
-            ),
-            enrichDetails: autoPlan.enrich !== false,
-          }
+            );
+            return { include, statuses: statusesFromInclude(include), enrichDetails: autoPlan.enrich !== false };
+          })()
         : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("已取消。既有存档保持不变，下次仍可继续。");
@@ -3376,6 +4046,14 @@ import {
             abortAll = "遇到登录/安全验证，已停止后续任务";
             break;
           }
+          if (parsed.status === PARSE_STATUS.STRUCTURE_MISMATCH && !parsed.items.length) {
+            // 认不出结构：这一档判 failed 并写清原因，绝不让用户以为"我就是没标这些东西"
+            task.error = parsed.reason || "页面结构无法识别";
+            recordBackupPage(task, { url, items: [], error: task.error });
+            settleBackupTask(task);
+            break;
+          }
+          if (!parsed.items.length && parsed.emptyConfirmed) task.emptyConfirmed = true;
           // mergeItemsIntoState 内部已做 withMediaTypeAliases + 去重键（itemStateKey），
           // 这里再 map 一次等于把同一件事做两遍；replaced 也算重复，不能算新增。
           const merged = mergeItemsIntoState(state, parsed.items);
@@ -3411,10 +4089,15 @@ import {
       }
 
       // 详情页补抓（可选）：复用同一个闸门与令牌，不新建并发系统
+      let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
+        // 待补清单的口径来自 fetch-status：只要不是 completed 就还要抓
+        //（旧代码写死 !== "completed" 但没排除"本轮决定不抓"的语义，两者在这里等价，
+        //  区别是现在 skipped 条目也会被这轮增量补上，正是任务书 §七-3 要的行为）
         const pendingSubjects = state.items.filter(
-          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
         );
+        enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
           setOverlayStatus(`列表抓取完成，开始补全 ${pendingSubjects.length} 个条目的详情页（每条 ≥2 秒）...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
@@ -3424,9 +4107,21 @@ import {
           if (blocked) abortAll = abortAll || `遇到风控：${blocked}`;
           if (cancelled) abortAll = abortAll || "用户停止";
         }
+      } else {
+        // 关键修复（真机误判的直接来源）：这一轮根本没发详情页请求，
+        // 却把 1,797 条留在 pending，Notion 里看起来就像"抓取全坏了"。
+        const changed = markEnrichmentSkipped(state.items, repackOnly ? "repack_only" : "enrich_off");
+        enrichment = {
+          enabled: false,
+          reason: repackOnly ? "只重新打包（沿用已有存档）" : "本轮未勾选「补全书影音详情页」",
+          marked: changed,
+        };
+        if (changed) {
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        }
       }
 
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -3439,6 +4134,97 @@ import {
       const media = resolveItemMediaType(item);
       return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
     }
+    // ---------- 导出阶段的收藏状态筛选（第 10 轮 §一-6） ----------
+    // 与抓取阶段的筛选是两件不同的事：抓取决定"发不发那个状态的请求"，
+    // 这里决定"已经躺在存档里的东西这次要交多少"。用户已经全量抓完，
+    // 只想再导一份"想读+读过"，不该为此重跑一小时请求。
+    // 红线：只产出**新数组**，state.items 一个字节都不改（存档是续抓的依据）。
+    function promptExportStatusFilter(title, options = {}) {
+      const items = options.items || [];
+      const medias = STATUS_MEDIA.filter((media) => items.some((item) => (item && (item.media || item.mediaType)) === media));
+      return new Promise((resolve) => {
+        if (!medias.length) {
+          // 本次数据里没有书影音条目（只有日记/广播）：状态筛选无从谈起，
+          // 明确告知而不是弹一个空对话框让用户对着三行假选项发呆
+          setOverlayStatus("本次条目里没有书影音记录，收藏状态筛选跳过（日记/广播不受影响）。");
+          resolve({ statuses: {}, stats: null, skipped: "no-status-media" });
+          return;
+        }
+        const distribution = describeStatusDistribution(items);
+        const groups = [];
+        for (const media of medias) {
+          const options2 = statusesOf(media).map((st) => {
+            const count = (distribution.distribution[media] || {})[st.code] || 0;
+            const unknown = (distribution.distribution[media] || {})["(无法识别)"] || 0;
+            return { key: st.code, label: `${st.label}（${count} 条）`, required: false, count };
+          });
+          const list = createCheckboxList(document, { options: options2, checked: options2.map((o) => o.key) });
+          list.container.setAttribute("data-dbx-export-media", media);
+          const head = document.createElement("div");
+          head.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          head.textContent = `${({ book: "书籍", movie: "电影", music: "音乐" })[media]} · 要导出哪些收藏状态？`;
+          groups.push({ media, list, head });
+        }
+        const unknownCount = distribution.unknown.length;
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;line-height:1.6;white-space:pre-line;";
+        note.textContent = `从已有存档里挑选本次要交付的条目，不会重新抓取，也不会删改本地存档。${
+          unknownCount ? `\n注意：有 ${unknownCount} 条的收藏状态无法识别，它们会被**保留**并写进导出说明（脚本不猜状态，也不静默丢数据）。` : ""
+        }`;
+        const readSelection = () => {
+          const statuses = {};
+          for (const group of groups) statuses[group.media] = group.list.selectedValues();
+          return statuses;
+        };
+        openDialog(document, {
+          title,
+          description: options.description || "",
+          contentNodes: [note, ...groups.flatMap((g) => [g.head, g.list.container])],
+          validate: () => {
+            const statuses = readSelection();
+            const empty = Object.entries(statuses).filter(([, codes]) => !codes || !codes.length).map(([media]) => media);
+            if (!empty.length) return "";
+            const cn = { book: "书籍", movie: "电影", music: "音乐" };
+            return `${empty.map((m) => cn[m]).join(" / ")}一个状态都没勾。要么勾至少一个，要么把该类从本次交付里整类取消（改回上一步的类别勾选）。`;
+          },
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: options.okLabel || "按所选状态导出", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            resolve({ statuses: readSelection(), skipped: "" });
+          },
+        });
+      });
+    }
+
+    /** 把筛选应用到"分组后的交付副本"上；返回新 Map，原 map 与其中的条目对象都不动 */
+    function applyStatusFilterToGroups(grouped, statuses) {
+      const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
+      const out = new Map();
+      for (const [group, list] of grouped) {
+        const result = filterItemsByCollectionStatus(list, statuses || {});
+        out.set(group, result.items);
+        stats.kept += result.keptCount;
+        stats.dropped += result.droppedCount;
+        stats.applied = stats.applied || result.applied;
+        for (const u of result.unknown) if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) stats.unknown.push(u);
+        for (const [media, bucket] of Object.entries(result.byMedia)) {
+          const target = (stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} });
+          target.total += bucket.total;
+          target.kept += bucket.kept;
+          target.dropped += bucket.dropped;
+          for (const [slot, n] of Object.entries(bucket.byStatus)) target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
+        }
+      }
+      return { grouped: out, stats };
+    }
+
     const BACKUP_DIR_NAMES = {
       book: "books",
       movie: "movies",
@@ -3452,7 +4238,7 @@ import {
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`没有抓到任何条目${abortAll ? `（${abortAll}）` : ""}。可以稍后重试；若页面提示需要登录，请先在浏览器里登录豆瓣，再点一次「一键全量备份」从断点继续。`);
@@ -3486,11 +4272,67 @@ import {
         const baseName = `douban-backup-${new Date().toISOString().slice(0, 10)}`;
         const entries = [];
         const taken = new Set();
-        const grouped = new Map();
+        let grouped = new Map(); // 后面按收藏状态筛交付副本时会整体替换（state.items 始终不动）
         for (const item of items) {
           const group = backupGroupOf(item) || "misc";
           if (!grouped.has(group)) grouped.set(group, []);
           grouped.get(group).push(item);
+        }
+        // 去重（任务书 §四）：每个类别内部按 Subject ID 合并同一条目的多来源记录。
+        // 合并只发生在**交付副本**上，state 不动 —— 存档是续抓的依据，
+        // 在这里改它会连带影响下次运行的断点判定。
+        const dedupeReports = {};
+        for (const [group, list] of grouped) {
+          const { items: deduped, report } = dedupeItems(list);
+          grouped.set(group, deduped);
+          dedupeReports[group] = report;
+        }
+        // §一-6 导出阶段的收藏状态筛选。放在去重**之后**：
+        // 先合同 ID 记录再看状态，否则"想读的一条 + 读过的一条"会被当成两条分别判定，
+        // 用户勾了读过却拿不到那条其实读过的书。
+        // 「按方案直接导出」（auto）时不弹这个框：懒人路径零配置 = 交出全部已抓到的。
+        const fetchStatuses = (state.backup && state.backup.scope && state.backup.scope.statuses) || null;
+        let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
+        if (!auto) {
+          const picked = await promptExportStatusFilter("导出备份：选择要交付的收藏状态", {
+            items: [...grouped.values()].flat(),
+            description: "只影响这一次交付的文件，不会重新抓取，也不会改动本地断点存档。",
+          });
+          if (!picked) {
+            setOverlayStatus("已取消导出。存档保持不变，下次仍可继续或换一种状态重新导出。");
+            return;
+          }
+          if (picked.skipped) {
+            statusFilter.skipped = picked.skipped;
+          } else {
+            const filtered = applyStatusFilterToGroups(grouped, picked.statuses);
+            grouped = filtered.grouped;
+            statusFilter.export = picked.statuses;
+            statusFilter.stats = filtered.stats;
+            if (filtered.stats.unknown.length) {
+              warnings.push(`${filtered.stats.unknown.length} 条的收藏状态无法识别，已保留并写进清单 statusFilter.unknown（脚本不猜状态、不静默删）`);
+            }
+            if (!filtered.stats.kept) {
+              warnings.push("按所选收藏状态筛完没有剩余条目：请确认勾的状态与存档里的实际状态分布");
+            }
+          }
+        }
+        const dedupeCombined = {
+          mergedCount: 0,
+          sameTitleGroups: 0,
+          conflicts: 0,
+          statusViolations: 0,
+        };
+        const dedupeDoc = [];
+        for (const [group, report] of Object.entries(dedupeReports)) {
+          if (!report) continue;
+          dedupeCombined.mergedCount += report.mergedCount;
+          dedupeCombined.sameTitleGroups += report.sameTitleGroups.length;
+          dedupeCombined.conflicts += report.conflicts.length;
+          dedupeCombined.statusViolations += report.statusViolations.length;
+          if (report.mergedCount || report.conflicts.length || report.sameTitleGroups.length || report.statusViolations.length) {
+            dedupeDoc.push(renderDedupeReport(report, { scope: group }));
+          }
         }
         const manifestTotals = {};
         for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
@@ -3528,8 +4370,39 @@ import {
         if (!entries.length) {
           throw new Error("所选格式没有生成任何文件");
         }
-        const manifest = buildBackupManifest({
+        // 去重报告必须落在包里（§四-4「对无法判定的重复条目输出可审计的处理报告」），
+        // 而不是只在控制台滚一行。
+        entries.push({
+          name: `${baseName}/reports/dedupe-report.md`,
+          data: dedupeDoc.length
+            ? dedupeDoc.join("\n\n---\n\n")
+            : "# 去重与冲突处理报告\n\n各类别均未发现同 ID 重复、同名冲突或跨媒体状态污染。\n",
+          kind: "report",
+        });
+        // Notion 分库交付（任务书 §五/§七）：视图配置 + 导入指南 + 正文页面文件。
+        if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
+          const notionBundle = buildNotionBundle(Object.fromEntries(grouped), {
+            version: SCRIPT_VERSION,
+            selectedFields: selectedFields && selectedFields.size ? selectedFields : null,
+          });
+          assertNotionBundleIntegrity(notionBundle);
+          for (const file of notionBundle.files) {
+            // CSV 本身由上面的分类别产物给出（同一套列口径），这里只补它做不到的部分
+            if (file.fileName.endsWith(".csv")) continue;
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: file.fileName.endsWith(".json") ? "config" : "report" });
+          }
+          for (const file of notionBundle.files.filter((f) => f.fileName.endsWith(".md") && !f.fileName.startsWith("NOTION"))) {
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: "markdown" });
+          }
+        }        const manifest = buildBackupManifest({
           profile: profileStamp(),
+          statusFilter,
           tasks,
           items,
           version: SCRIPT_VERSION,
@@ -3539,7 +4412,9 @@ import {
           filterLabel: filter && filter.active ? filter.label : "全部时间",
           storageLevel: state.persistLevel || "full",
           errors: warnings,
-          countsByDir: manifestTotals
+          countsByDir: manifestTotals,
+          enrichment: enrichment || null,
+          dedupe: dedupeCombined,
         });
         const readme = buildBackupReadme(manifest);
         const listed = [
@@ -3562,7 +4437,9 @@ import {
         setOverlayStatus(
           `一键备份完成${incomplete ? "（部分完成）" : ""}。\n` +
           `条目：${items.length}（${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("、")}）\n` +
+          `${formatFetchSummary(summarizeFetchStatuses(items))}\n` +
           `压缩包：${fileName}\n内含 ${packed.files.length} 个文件，另有 MANIFEST.json / README.txt\n` +
+          (fetchStatusNote(manifest.fetchStatus) ? `说明：${fetchStatusNote(manifest.fetchStatus)}\n` : "") +
           (warnings.length ? `注意事项：\n${warnings.map((w) => `· ${w}`).join("\n")}\n` : "") +
           (incomplete ? "若有类别没跑完，再点一次「一键全量备份」会从断点继续。\n" : "") +
           (storageNotice ? `${storageNotice}\n` : "")

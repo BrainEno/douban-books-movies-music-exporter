@@ -275,6 +275,68 @@ await test('C.6 存储内容坏了：管理面板用内置默认渲染，并给�
   assert.match(dialogs(doc)[0].textContent, /按内置默认执行/);
 });
 
+// REPORT.md §9 第 7 条：真机上"提示说按默认处理、摘要仍显示 27/35 字段"，
+// 展示层与真正生效的口径必须一致 —— 回退了要说清，没回退不许乱说。
+await test('C.8 单条方案 profileVersion 过期：摘要直说"已回退为默认口径"', () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="panel-body"></div></body></html>', { url: 'https://www.douban.com/people/test/' });
+  const doc = dom.window.document;
+  const storage = createStorageDouble();
+  const key = 'douban_media_export_pref:profiles';
+  storage.setItem(
+    key,
+    JSON.stringify({
+      schemaVersion: 1,
+      activeId: 'old',
+      profiles: [
+        { id: 'old', name: '老方案', profileVersion: 999, fields: ['title'], formats: ['xlsx'], enrich: true },
+      ],
+    }),
+  );
+  const ui = createProfileUi({
+    document: doc,
+    store: createProfileStore(storage, { key }),
+    fieldOptions: () => FIELD_OPTIONS,
+    formatOptions: () => FORMAT_OPTIONS,
+    taskKeys: () => TASK_KEYS,
+    isAutoRun: () => false,
+    setAutoRun: () => {},
+  });
+  ui.renderBar(doc.getElementById('panel-body'));
+  const summary = doc.getElementById(PROFILE_UI_IDS.summary).textContent;
+  assert.match(summary, /本方案已回退为默认口径/, summary);
+  assert.match(summary, /全部字段 · 全部格式/, summary);
+  assert.doesNotMatch(summary, /1\/4 字段/, '回退后不许再显示存档里的字段数');
+});
+
+await test('C.9 只是存档外壳版本不同：内容照旧生效，摘要不许假报警', () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="panel-body"></div></body></html>', { url: 'https://www.douban.com/people/test/' });
+  const doc = dom.window.document;
+  const storage = createStorageDouble();
+  const key = 'douban_media_export_pref:profiles';
+  storage.setItem(
+    key,
+    JSON.stringify({
+      schemaVersion: 999,
+      activeId: 'keep',
+      profiles: [{ id: 'keep', name: '正常方案', profileVersion: 1, fields: ['title'], formats: ['xlsx'] }],
+    }),
+  );
+  const ui = createProfileUi({
+    document: doc,
+    store: createProfileStore(storage, { key }),
+    fieldOptions: () => FIELD_OPTIONS,
+    formatOptions: () => FORMAT_OPTIONS,
+    taskKeys: () => TASK_KEYS,
+    isAutoRun: () => false,
+    setAutoRun: () => {},
+  });
+  ui.renderBar(doc.getElementById('panel-body'));
+  const summary = doc.getElementById(PROFILE_UI_IDS.summary).textContent;
+  assert.doesNotMatch(summary, /已回退/, summary);
+  assert.match(summary, /1\/4 字段/, '字段数应如实反映仍然生效的口径');
+  assert.match(summary, /存档版本与当前脚本不同/, summary);
+});
+
 console.log('\n--- D. 存为方案 / 改列名 ---');
 
 await test('D.1 「存为方案」把这一次的勾选落盘，并选不覆盖默认', () => {

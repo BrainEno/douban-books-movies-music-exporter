@@ -14,6 +14,7 @@ import { buildXlsx } from './src/xlsx-builder.mjs';
 import { validateXlsxZip, dataUrlToBytes } from './src/xlsx-builder.mjs';
 import { buildSpreadsheetRows, buildNotionRows } from './src/export-pure.mjs';
 import { parseZip, zipEntryText } from './src/zip-builder.mjs';
+import { OBSIDIAN_ROOT_FOLDER } from './src/obsidian-builder.mjs';
 
 // Mock Blob 和 URL.createObjectURL（仅供测试使用，不影响业务逻辑）
 globalThis.Blob = class Blob {
@@ -354,10 +355,23 @@ await test('I.5 只选择 Obsidian 格式导出不发生异常', () => {
   );
 
   assertOk(downloads.obsidian, 'obsidian 应存在');
-  assertEqual(downloads.obsidian.files.length, 3, '应生成 3 个文件（1 个合并 + 2 篇日记）');
+  // 旧契约是"书影音合并成 1 个 douban-other-*.obsidian.md"；现在一条一个文件 + 每类型一个 .base，
+  // 所以 testItems（1 条书影音 + 2 篇日记）产出 4 个文件。
+  // testItems = 2 本书 + 2 篇日记 → 2 篇条目笔记 + 1 个 .base + 2 篇日记 = 5
+  assertEqual(downloads.obsidian.files.length, 5, '应生成 5 个文件（2 条书影音笔记 + 1 个 .base + 2 篇日记）');
+  assertOk(
+    downloads.obsidian.files.some((f) => f.fileName.endsWith('.base')),
+    'Obsidian 产物里必须有 .base 表格视图（用户装了 Bases 也要零配置就能看到表格）'
+  );
+  assertOk(
+    !downloads.obsidian.files.some((f) => f.fileName.startsWith('douban-other')),
+    '不应再出现合并式 douban-other-*.obsidian.md'
+  );
 
   // 验证：多篇同名日记不应覆盖
-  const noteFiles = downloads.obsidian.files.filter((f) => f.fileName.endsWith('.md') && !f.fileName.startsWith('douban-other'));
+  const noteFiles = downloads.obsidian.files.filter(
+    (f) => f.fileName.endsWith('.md') && !f.fileName.startsWith(`${OBSIDIAN_ROOT_FOLDER}/`)
+  );
   const fileNames = noteFiles.map((f) => f.fileName);
   const uniqueNames = new Set(fileNames);
   assertEqual(fileNames.length, uniqueNames.size, '同名日记文件名应唯一（通过 ID 后缀区分）');
@@ -547,7 +561,9 @@ await test('I.12 混合书影音和日记数据导出', () => {
   assertOk(csvContent.includes('春天的日记'), '混合数据 CSV 应包含日记');
 
   const obsidianFiles = downloads.obsidian.files;
-  const noteFiles = obsidianFiles.filter((f) => f.fileName.endsWith('.md') && !f.fileName.startsWith('douban-other'));
+  const noteFiles = obsidianFiles.filter(
+    (f) => f.fileName.endsWith('.md') && !f.fileName.startsWith(`${OBSIDIAN_ROOT_FOLDER}/`)
+  );
   assertEqual(noteFiles.length, 2, '应生成 2 篇日记文件');
 });
 
@@ -621,16 +637,39 @@ await test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退�
   assert.equal(out.obsidian.files.length, 1);
 });
 
-await test('I.7 日记导出的 CSV/Notion 表头含正文列，书影音导出不含', () => {
+await test('I.7 日记导出的 CSV 表头含正文列；Notion 走分库中文列', () => {
   const noteOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet', 'notion']));
   const noteCsv = noteOut.spreadsheet.content;
-  assert.match(noteCsv, /正文 \/ Body/, '日记 CSV 表头应含正文列');
+  assert.match(noteCsv, /正文 \/ Body/, '通用 CSV 仍是双语表头（Book Management System 依赖它，不能动）');
   assert.match(noteCsv, /箱子/, 'CSV 里应有正文内容');
-  assert.match(noteOut.notion.content, /标签 \/ Tags/);
+  // Notion 侧改了口径（任务书 §五-5「列名不该是 标题 / Name 这种中英混排」）：
+  // 日记库现在只出自己的列，且文件名就是库名，导入即可当数据库用。
+  assert.equal(noteOut.notion.perDatabase, true, '单一媒体的 Notion 导出必须分库');
+  assert.match(noteOut.notion.fileName, /^豆瓣日记\.csv$/);
+  assert.match(noteOut.notion.content, /"标签"/);
+  // 只看表头行：正文/链接里出现 " / " 是正常的，混进列名才是要拦的东西
+  const noteHeaderLine = noteOut.notion.content.replace(/^\uFEFF/, '').split('\r\n')[0];
+  assert.ok(!noteHeaderLine.includes(' / '), `Notion 列名不该再是双语表头：${noteHeaderLine}`);
+  // §二-D 的黑名单：日记库不得出现媒体字段
+  for (const banned of ['ISBN', '出版社', '定价', '豆瓣评分', '我的评分', '国家/地区', '媒体类型']) {
+    assert.ok(!noteHeaderLine.includes(`"${banned}"`), `日记库表头不该有媒体列 ${banned}：${noteHeaderLine}`);
+  }
+  // 正文不进 CSV 属性：长日记会被 Notion 静默截断（§三-4）
+  assert.ok(!noteOut.notion.columns.includes('正文'), '正文必须走页面文件，不是属性列');
 
   const bookOut = createDownloads([BOOK_X], 'book', 'collect', defaultFields(), new Set(['spreadsheet', 'notion']));
   assert.ok(!/正文 \/ Body/.test(bookOut.spreadsheet.content), '书影音 CSV 不应出现空的正文列');
-  assert.ok(!/标签 \/ Tags/.test(bookOut.notion.content), '书影音 Notion 不应出现空的标签列');
+  assert.equal(bookOut.notion.perDatabase, true);
+  assert.match(bookOut.notion.fileName, /^豆瓣书籍\.csv$/);
+  assert.ok(!bookOut.notion.columns.includes('标签'), '书籍库不该有日记专属列');
+  assert.ok(!bookOut.notion.columns.includes('唱片厂牌'), '书籍库不该有音乐专属列');
+});
+
+await test('I.7b 混装批次不分库（假分成某一类会导出一排空列）', () => {
+  const mixed = createDownloads([BOOK_X, NOTE_A], 'all', 'full', defaultFields(), new Set(['notion']));
+  assert.equal(mixed.notion.perDatabase, false, '跨媒体批次必须退回通用表');
+  assert.equal(mixed.notion.mixedBatch, true);
+  assert.match(mixed.notion.fileName, /notion\.csv$/);
 });
 
 await test('I.8 用户取消勾选"正文"后，正文列就真的不出现（勾选集必须参与过滤）', () => {

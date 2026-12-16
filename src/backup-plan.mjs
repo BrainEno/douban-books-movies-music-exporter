@@ -17,30 +17,68 @@
 // ============================================================
 
 import { TIME_FILTER_MODES } from './time-filter.mjs';
+import {
+  summarizeFetchStatuses,
+  summarizeDetailStatuses,
+  fetchStatusNote,
+  formatFetchSummary,
+} from './fetch-status.mjs';
+import { statusesOf, statusTaskKey, resolveStatusSelection, labelForCode } from './collection-status.mjs';
+
+/** 媒体 → 列表页站点 / 中文名（状态三档由 collection-status 提供） */
+const MEDIA_HOST = Object.freeze({ book: 'book.douban.com', movie: 'movie.douban.com', music: 'music.douban.com' });
+/** 任务表用的媒体名（下面存档一节另有 MEDIA_LABEL，那份含 mixed/backup 等存档专用桶） */
+const TASK_MEDIA_LABEL = Object.freeze({ book: '书籍', movie: '电影', music: '音乐', note: '日记', broadcast: '广播' });
 
 /** 备份任务键：同时用作断点存档里的分片键，改名等于让老存档作废 */
 export const BACKUP_TASKS = Object.freeze({
-  BOOK_COLLECT: 'book-collect',
   BOOK_WISH: 'book-wish',
-  MOVIE_COLLECT: 'movie-collect',
+  BOOK_DO: 'book-do',
+  BOOK_COLLECT: 'book-collect',
   MOVIE_WISH: 'movie-wish',
-  MUSIC_COLLECT: 'music-collect',
+  MOVIE_DO: 'movie-do',
+  MOVIE_COLLECT: 'movie-collect',
   MUSIC_WISH: 'music-wish',
+  MUSIC_DO: 'music-do',
+  MUSIC_COLLECT: 'music-collect',
   NOTES: 'notes',
   BROADCASTS: 'broadcasts',
 });
 
-/** 任务表（顺序即执行顺序：先小列表后大列表，用户能早点看到东西在动） */
-const TASK_DEFS = Object.freeze([
-  { key: BACKUP_TASKS.BOOK_COLLECT, media: 'book', mode: 'collect', host: 'book.douban.com', path: 'collect', label: '书籍 · 读过', kind: 'subject' },
-  { key: BACKUP_TASKS.BOOK_WISH, media: 'book', mode: 'wish', host: 'book.douban.com', path: 'wish', label: '书籍 · 想读', kind: 'subject' },
-  { key: BACKUP_TASKS.MOVIE_COLLECT, media: 'movie', mode: 'collect', host: 'movie.douban.com', path: 'collect', label: '电影 · 看过', kind: 'subject' },
-  { key: BACKUP_TASKS.MOVIE_WISH, media: 'movie', mode: 'wish', host: 'movie.douban.com', path: 'wish', label: '电影 · 想看', kind: 'subject' },
-  { key: BACKUP_TASKS.MUSIC_COLLECT, media: 'music', mode: 'collect', host: 'music.douban.com', path: 'collect', label: '音乐 · 听过', kind: 'subject' },
-  { key: BACKUP_TASKS.MUSIC_WISH, media: 'music', mode: 'wish', host: 'music.douban.com', path: 'wish', label: '音乐 · 想听', kind: 'subject' },
-  { key: BACKUP_TASKS.NOTES, media: 'note', mode: 'note', host: 'www.douban.com', path: 'notes', label: '日记', kind: 'note' },
-  { key: BACKUP_TASKS.BROADCASTS, media: 'broadcast', mode: 'broadcast', host: 'www.douban.com', path: 'statuses', label: '广播', kind: 'broadcast' },
-]);
+/**
+ * 任务表（顺序即执行顺序：先小列表后大列表，用户能早点看到东西在动）。
+ *
+ * 第 10 轮 §一：书影音各有三个收藏状态，`wish / do / collect`
+ * 直接对应豆瓣列表页路径 `/people/<user>/<path>`（第三方抓取工具与豆瓣页面自身同构，
+ * 见 docs/REPORT-ROUND10.md「URL 依据」一节；音乐站点的 /do 仍需真机复验）。
+ * 状态词与内部枚举只在 src/collection-status.mjs 定义一次，这里取用。
+ */
+const TASK_DEFS = Object.freeze(
+  [
+    { media: 'book', kind: 'subject' },
+    { media: 'movie', kind: 'subject' },
+    { media: 'music', kind: 'subject' },
+  ]
+    .flatMap(({ media, kind }) =>
+      statusesOf(media).map((s) =>
+        Object.freeze({
+          key: statusTaskKey(media, s.code),
+          media,
+          mode: s.code,
+          statusCode: s.code,
+          statusLabel: s.label,
+          host: MEDIA_HOST[media],
+          path: s.path,
+          label: `${TASK_MEDIA_LABEL[media]} · ${s.label}`,
+          kind,
+        }),
+      ),
+    )
+    .concat([
+      Object.freeze({ key: BACKUP_TASKS.NOTES, media: 'note', mode: 'note', host: 'www.douban.com', path: 'notes', label: '日记', kind: 'note' }),
+      Object.freeze({ key: BACKUP_TASKS.BROADCASTS, media: 'broadcast', mode: 'broadcast', host: 'www.douban.com', path: 'statuses', label: '广播', kind: 'broadcast' }),
+    ]),
+);
 
 /** 翻页硬上限：豆瓣的"下一页"链接在末页偶尔会指回自己，没有这道闸就是死循环 */
 export const BACKUP_MAX_PAGES_PER_TASK = 120;
@@ -70,6 +108,8 @@ export function buildBackupTasks(options = {}) {
     added: 0,
     duplicates: 0,
     failedPages: 0,
+    // 「这一档本来就是空的」由解析层确认（页面结构正常但零条目），与"抓失败"是两回事
+    emptyConfirmed: false,
     error: '',
     stoppedBy: '',
     startedAt: null,
@@ -192,6 +232,12 @@ export function backupTaskOutcome(task) {
   if (items === 0 && failedPages >= pages) return failedPages ? 'failed' : 'partial';
   if (failedPages > 0) return 'partial';
   if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return 'partial';
+  // 抓到了页面、每页都没报错、却一条条目都没有：**这是"这个状态本来就是空的"**，不是失败。
+  // 第 10 轮 §一 把收藏状态做成三档以后这种组合很常见（很多人根本没有"在听"的专辑），
+  // 判成 failed 会让用户去重跑一个本来就没东西的状态，也会让清单谎称"备份不完整"。
+  // 只有解析层确认过"页面结构正常、确实没有条目"（emptyConfirmed）才走这一支；
+  // 认不出列表容器时 parseBackupPageItems 会给 STRUCTURE_MISMATCH + 原因，落回 failed。
+  if (items === 0 && failedPages === 0 && task.emptyConfirmed) return 'done';
   if (task.status === 'running' || task.status === 'pending') return items > 0 ? 'done' : 'failed';
   if (SETTLED_STATUSES.has(task.status)) return task.status;
   return items > 0 ? 'done' : 'failed';
@@ -246,6 +292,19 @@ export function buildBackupManifest(input = {}) {
     byMedia[media] = (byMedia[media] || 0) + 1;
   }
   const failedItems = items.filter((i) => i && i.fetchStatus === 'failed').length;
+  // 抓取账目（任务书 §九-10）：光有一个 fetchFailed 数字不够 ——
+  // 用户必须能一眼看出"元数据为空是因为这轮就没抓详情页"，而不是以为失败了 1,797 条。
+  // 这本账只算书/影/音（见 fetch-status 的 summarizeDetailStatuses 注释）；
+  // 日记与广播的行数在 totals.byMedia 里照常计，不混进"详情页补抓"的账
+  const fetchAccounting = summarizeDetailStatuses(items);
+  const fetchSubjects = items.filter((i) => i && i.media !== 'note' && i.media !== 'broadcast' && i.mediaType !== 'note' && i.mediaType !== 'broadcast');
+  const fetchByMediaType = {};
+  for (const media of ['book', 'movie', 'music']) {
+    const list = fetchSubjects.filter((i) => (i.media || i.mediaType) === media);
+    if (!list.length) continue;
+    const acc = summarizeFetchStatuses(list);
+    fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
+  }
   const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === 'broadcast' || i.media === 'note')).length;
   return {
     kind: 'douban-personal-export',
@@ -269,6 +328,26 @@ export function buildBackupManifest(input = {}) {
       fetchFailed: failedItems,
       undated: undatedItems,
     },
+    // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
+    fetchStatus: {
+      counts: fetchAccounting.counts,
+      scope: 'subject-detail',
+      excludedRows: (input.items || []).length - fetchAccounting.total,
+      total: fetchAccounting.total,
+      attempted: fetchAccounting.attempted,
+      successRate: fetchAccounting.successRate,
+      summaryLine: formatFetchSummary(fetchAccounting),
+      note: fetchStatusNote(fetchAccounting),
+      byMedia: fetchByMediaType,
+      topFailureReasons: fetchAccounting.topReasons.map(([reason, count]) => ({ reason, count })),
+    },
+    // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
+    // 而不是半年后靠猜（任务书 §七-3）。
+    enrichment: input.enrichment || null,
+    dedupe: input.dedupe || null,
+    // 收藏状态的两道筛选（第 10 轮 §一）：抓取时选了哪些状态、交付时又筛了哪些。
+    // 没有这一段，半年后打开 zip 无法分辨"书籍 CSV 里没有在读"是**当时没勾**还是**抓漏了**。
+    statusFilter: normalizeStatusFilterStamp(input.statusFilter),
     tasks: tasks.map((t) => ({
       key: t.key,
       label: t.label,
@@ -277,6 +356,10 @@ export function buildBackupManifest(input = {}) {
       // 只靠 key 字符串（book-collect）需要读代码才能对上，media+mode 是自解释的
       media: t.media || '',
       mode: t.mode || '',
+      // 收藏状态（第 10 轮 §一-5）：清单必须说得出"这一行是哪一个状态"，
+      // 否则三档任务并排摆着，半年后没人能分辨 movie-do 与 movie-collect 的差别
+      statusCode: t.statusCode || (t.kind === 'subject' ? t.mode : ''),
+      statusLabel: t.statusLabel || (t.kind === 'subject' ? labelForCode(t.media, t.statusCode || t.mode) : ''),
       status: t.status,
       pages: Number(t.pages) || 0,
       items: Number(t.items) || 0,
@@ -284,13 +367,18 @@ export function buildBackupManifest(input = {}) {
       duplicates: Number(t.duplicates) || 0,
       failedPages: Number(t.failedPages) || 0,
       stoppedBy: t.stoppedBy || '',
+      emptyConfirmed: Boolean(t.emptyConfirmed),
       error: t.error || '',
       url: t.url || '',
       startedAt: t.startedAt || null,
       finishedAt: t.finishedAt || null,
     })),
     // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-    incomplete: tasks.some((t) => t.status === 'failed' || t.status === 'partial' || t.status === 'skipped') || failedItems > 0,
+    // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
+    // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
+    // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
+    // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
+    incomplete: tasks.some((t) => t.status === 'failed' || t.status === 'partial' || t.status === 'skipped') || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
     warnings: input.errors || [],
     files: [],
   };
@@ -424,7 +512,63 @@ export function buildBackupReadme(manifest) {
   lines.push('');
   lines.push('抓取情况');
   for (const t of manifest.tasks || []) {
-    lines.push(`  ${t.label}：${t.status}（${t.items} 条 / ${t.pages} 页）${t.error ? ` — ${t.error}` : ''}${t.stoppedBy ? ` — 停止原因：${t.stoppedBy}` : ''}`);
+    // skipped = 这次没勾；done + 0 条 = 这一档你本来就没标东西。
+    // 两种都要跟"抓坏了"分开写清楚，否则用户会去重跑一个空状态。
+    const tail =
+      t.status === 'skipped'
+        ? ' — 本次未勾选，没有抓取'
+        : t.emptyConfirmed || (t.status === 'done' && !t.items)
+          ? ' — 该收藏状态下没有条目（不是抓取失败）'
+          : '';
+    lines.push(`  ${t.label}：${t.status}（${t.items} 条 / ${t.pages} 页）${t.error ? ` — ${t.error}` : ''}${t.stoppedBy ? ` — 停止原因：${t.stoppedBy}` : ''}${tail}`);
+  }
+  const acct = manifest.fetchStatus;
+  if (acct) {
+    lines.push('详情页补抓');
+    lines.push(`  ${acct.summaryLine}`);
+    for (const [media, c] of Object.entries(acct.byMedia || {})) {
+      lines.push(`  ${media}: 已补 ${c.completed} / 失败 ${c.failed} / 仅列表页 ${c.skipped} / 待补 ${c.pending + c.running}（共 ${c.total}）`);
+    }
+    if (acct.note) lines.push(`  说明：${acct.note}`);
+    if ((acct.topFailureReasons || []).length) {
+      lines.push('  失败原因：');
+      for (const r of acct.topFailureReasons) lines.push(`    · ${r.count} × ${r.reason}`);
+    }
+    lines.push('');
+  }
+  if (manifest.enrichment && manifest.enrichment.enabled === false) {
+    lines.push(`注意：本轮按选择**没有请求详情页**（原因：${manifest.enrichment.reason || '未勾选补抓'}）。`);
+    lines.push('     所以「作者 / 出版社 / ISBN / 国家 / 评分 / 封面 / 摘要」等元数据为空是预期行为，不是抓取失败。');
+    lines.push('     要补齐：再点一次「一键全量备份」并勾选「补全书影音详情页」，已补过的条目不会重抓。');
+    lines.push('');
+  }
+  if (manifest.dedupe) {
+    const d = manifest.dedupe;
+    lines.push('去重与冲突');
+    lines.push(`  同 ID 合并 ${d.mergedCount} 次；同名不同 ID 保留 ${d.sameTitleGroups} 组；待人工裁定 ${d.conflicts} 项（详见 reports/dedupe-report.md）`);
+    lines.push('');
+  }
+  const sf = manifest.statusFilter;
+  if (sf && (sf.fetch || sf.export)) {
+    lines.push('收藏状态');
+    const fmt = (map) =>
+      map
+        ? Object.entries(map)
+            .filter(([, v]) => v && v.labels)
+            .map(([media, v]) => `${media}(${v.labels.join('+') || '未选'})`)
+            .join(' ')
+        : '';
+    if (sf.fetch) lines.push(`  抓取时选择：${fmt(sf.fetch) || '（无记录）'}`);
+    if (sf.export && Object.keys(sf.export).length) {
+      lines.push(`  交付时再筛：${fmt(sf.export)}（保留 ${sf.stats ? sf.stats.kept : '?'} 条 / 未交付 ${sf.stats ? sf.stats.dropped : '?'} 条）`);
+      lines.push('  说明：交付筛选不会改动本地存档，也没重新抓取；被筛掉的条目仍在浏览器存档里，可换一种状态再导。');
+    } else {
+      lines.push('  交付时未再按状态筛：包内就是本次抓到的全部条目。');
+    }
+    if (sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
+      lines.push(`  ⚠ ${sf.stats.unknown.length} 条的收藏状态无法识别（已保留，详见 MANIFEST.json 的 statusFilter.stats.unknown）`);
+    }
+    lines.push('');
   }
   lines.push('');
   if (manifest.incomplete) {
@@ -439,10 +583,98 @@ export function buildBackupReadme(manifest) {
   return `${lines.join('\n')}\n`;
 }
 
-/** 默认勾选：书影音六项 + 日记 + 广播（全部） */
+/**
+ * 清单里的状态筛选戳：把 {book:['wish']} 这类内部枚举同时翻成人话，
+ * 让 MANIFEST.json 既能被程序断言，也能被人直接读懂。
+ */
+export function normalizeStatusFilterStamp(stamp) {
+  if (!stamp) return null;
+  const translate = (map) => {
+    if (!map || typeof map !== 'object') return null;
+    const out = {};
+    for (const [media, value] of Object.entries(map)) {
+      const picked = resolveStatusSelection(media, value);
+      out[media] = { codes: picked.codes, labels: picked.labels, unknown: picked.unknown };
+    }
+    return out;
+  };
+  const stats = stamp.stats
+    ? {
+        kept: Number(stamp.stats.kept) || 0,
+        dropped: Number(stamp.stats.dropped) || 0,
+        applied: Boolean(stamp.stats.applied),
+        unknown: (stamp.stats.unknown || []).map((u) => ({ media: u.media, raw: u.raw, reason: u.reason || '', subjectId: u.subjectId || '' })),
+        byMedia: stamp.stats.byMedia || {},
+      }
+    : null;
+  return {
+    version: 1,
+    fetch: translate(stamp.fetch),
+    export: translate(stamp.export),
+    exportSkipped: stamp.skipped || '',
+    stats,
+    note:
+      stamp.export && Object.keys(stamp.export).length
+        ? '交付副本按 export 筛过；本地断点存档与 fetch 记录不受影响（导出不是删除）。'
+        : '交付未按收藏状态再筛：包内就是本次抓到的全部条目。',
+  };
+}
+
+/** 默认勾选：书影音 3×3 + 日记 + 广播（全部） */
 export function defaultBackupInclude() {
   const out = {};
   for (const def of TASK_DEFS) out[def.key] = true;
+  return out;
+}
+
+/**
+ * 收藏状态选择 → 任务勾选表（第 10 轮 §一-3）。
+ *
+ * 这是"抓取前就按状态过滤"的唯一入口：选中的状态才生成任务，
+ * 没选中的状态**根本不发请求**（而不是全抓回来再筛）。
+ *
+ * @param {Record<string, string[]|Record<string,boolean>|'all'>} statusesByMedia
+ *   例：`{book:['wish','collect'], movie:'all'}`；某媒体未出现在表里 = 该媒体不抓（由调用方决定）
+ * @param {{note?:boolean, broadcast?:boolean, medias?:string[]}} options
+ *   medias 决定哪些媒体参与（没参与的媒体即使有状态选择也不生成任务）
+ * @returns {{include:Record<string,boolean>, unknown:Array<object>, empty:Array<string>}}
+ *   unknown：认不出的状态词（必须回报给用户，绝不静默丢）
+ *   empty：勾了这个媒体但一个状态都没选（调用方要拦下"开始备份"）
+ */
+export function backupIncludeFromStatuses(statusesByMedia = {}, options = {}) {
+  const include = {};
+  const unknown = [];
+  const empty = [];
+  const medias = Array.isArray(options.medias) && options.medias.length ? options.medias.map((m) => String(m).toLowerCase()) : null;
+  for (const def of TASK_DEFS) {
+    if (def.kind !== 'subject') {
+      const on = def.kind === 'note' ? options.note !== false : options.broadcast !== false;
+      include[def.key] = Boolean(on);
+      continue;
+    }
+    if (medias && !medias.includes(def.media)) {
+      include[def.key] = false;
+      continue;
+    }
+    const picked = resolveStatusSelection(def.media, statusesByMedia[def.media]);
+    // 同一媒体三个状态任务都会撞上同一个陌生词，回报一次就够（清单里重复三遍是噪音）
+    for (const code of picked.unknown) {
+      if (!unknown.some((u) => u.media === def.media && u.raw === code)) unknown.push({ media: def.media, raw: code });
+    }
+    include[def.key] = picked.codes.includes(def.statusCode);
+    if (!picked.codes.length && !empty.includes(def.media)) empty.push(def.media);
+  }
+  return { include, unknown, empty };
+}
+
+/** 任务表按媒体分组（UI 用：每类媒体显示它自己的三个状态） */
+export function backupTasksByMedia() {
+  const out = [];
+  for (const media of ['book', 'movie', 'music']) {
+    out.push({ media, label: TASK_MEDIA_LABEL[media], tasks: TASK_DEFS.filter((d) => d.media === media).map((d) => ({ ...d })) });
+  }
+  out.push({ media: 'note', label: TASK_MEDIA_LABEL.note, tasks: TASK_DEFS.filter((d) => d.kind === 'note').map((d) => ({ ...d })) });
+  out.push({ media: 'broadcast', label: TASK_MEDIA_LABEL.broadcast, tasks: TASK_DEFS.filter((d) => d.kind === 'broadcast').map((d) => ({ ...d })) });
   return out;
 }
 
@@ -525,17 +757,25 @@ const MEDIA_LABEL = {
   unknown: '未知',
 };
 const MODE_LABEL = {
-  collect: '已标记',
-  wish: '想标',
+  collect: '已完成',
+  do: '进行中',
+  wish: '意向',
   note: '日记',
   broadcast: '广播',
   doulist: '豆列',
   full: '全量',
 };
 
-/** 给用户看的类别名（认不出的原样显示，绝不显示成"未知"骗人） */
+/**
+ * 给用户看的类别名（认不出的原样显示，绝不显示成"未知"骗人）。
+ *
+ * 书影音的存档键带收藏状态（mode=wish/do/collect），这里直接翻译成豆瓣的中文状态词
+ * （想读/在读/读过…），比"已标记/想标"更贴近用户在豆瓣页面上看到的字。
+ */
 export function archiveTypeLabel(media, mode) {
   const m = MEDIA_LABEL[media] || media;
+  const label = labelForCode(media, mode);
+  if (label) return `${m} · ${label}`;
   const d = MODE_LABEL[mode];
   return d ? `${m} · ${d}` : String(m);
 }

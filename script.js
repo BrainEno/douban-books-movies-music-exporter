@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.3.0
+// @version      2.4.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -13,6 +13,14 @@
 // @tag          obsidian
 // @homepageURL  https://github.com/BrainEno/douban-books-movies-music-exporter
 // @supportURL   https://github.com/BrainEno/douban-books-movies-music-exporter/issues
+// 更新通道（REPORT.md §9 第 4 条）：没有 @updateURL 时，脚本猫/Tampermonkey 只会停在
+// 安装那一刻的版本 —— 用户永远收不到修复，README 里的新版本特性也就成了空话。
+// 这里指向仓库 main 分支的 raw 产物：URL 不随版本变化，脚本管理器拉回来后靠
+// @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
+// 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
+// 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
+// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -167,6 +175,22 @@ var doubanExporter = (() => {
     { id: "summary", label: "\u6458\u8981 / Summary", spreadsheetKey: "summary", notionKey: "Summary" },
     { id: "cover", label: "\u5C01\u9762\u94FE\u63A5 / Cover URL", spreadsheetKey: "cover", notionKey: "Cover URL" },
     { id: "link", label: "\u6761\u76EE\u94FE\u63A5 / Douban URL", spreadsheetKey: "link", notionKey: "Douban URL" },
+    // 第 9 轮 §二：详情页真正能拿到、但原来根本没进模型的字段。
+    // 电影拆成 导演 / 编剧 / 主演 三个角色（旧实现只有笼统「创作者」，
+    // 于是"编剧"列着导演的名字、"主演"永远空）；书页有 装帧/页数/丛书；
+    // 音乐页有 介质/唱片数；IMDb 单列，不再和 ISBN/条形码挤在「identifier」里。
+    { id: "originalTitle", appliesTo: ["book"], label: "\u539F\u4F5C\u540D / Original Title", spreadsheetKey: "originalTitle", notionKey: "Original Title" },
+    { id: "language", appliesTo: ["movie"], label: "\u8BED\u8A00 / Language", spreadsheetKey: "language", notionKey: "Language" },
+    { id: "director", appliesTo: ["movie"], label: "\u5BFC\u6F14 / Director", spreadsheetKey: "director", notionKey: "Director" },
+    { id: "writers", appliesTo: ["movie"], label: "\u7F16\u5267 / Writer", spreadsheetKey: "writers", notionKey: "Writer" },
+    { id: "casts", appliesTo: ["movie"], label: "\u4E3B\u6F14 / Cast", spreadsheetKey: "casts", notionKey: "Cast" },
+    { id: "imdb", appliesTo: ["movie"], label: "IMDb \u7F16\u53F7 / IMDb ID", spreadsheetKey: "imdb", notionKey: "IMDb ID" },
+    { id: "binding", appliesTo: ["book"], label: "\u88C5\u5E27 / Binding", spreadsheetKey: "binding", notionKey: "Binding" },
+    { id: "pages", appliesTo: ["book"], label: "\u9875\u6570 / Pages", spreadsheetKey: "pages", notionKey: "Pages" },
+    { id: "series", appliesTo: ["book"], label: "\u4E1B\u4E66 / Series", spreadsheetKey: "series", notionKey: "Series" },
+    { id: "edition", appliesTo: ["book"], label: "\u7248\u6B21 / Edition", spreadsheetKey: "edition", notionKey: "Edition" },
+    { id: "medium", appliesTo: ["music"], label: "\u4ECB\u8D28 / Format", spreadsheetKey: "medium", notionKey: "Format" },
+    { id: "discCount", appliesTo: ["music"], label: "\u5531\u7247\u6570 / Discs", spreadsheetKey: "discCount", notionKey: "Discs" },
     { id: "subjectId", label: "\u6761\u76EEID / Subject ID", spreadsheetKey: "subjectId", notionKey: "Subject ID" },
     { id: "rawInfo", label: "\u539F\u59CB\u4FE1\u606F / Raw Info", spreadsheetKey: "rawInfo", notionKey: "Raw Info" },
     { id: "encodingStatus", label: "\u7F16\u7801\u72B6\u6001 / Encoding Status", spreadsheetKey: "encodingStatus", notionKey: "Encoding Status" },
@@ -202,8 +226,10 @@ var doubanExporter = (() => {
   function effectiveSchema(options) {
     const includeNote = Boolean(options && options.includeNoteFields);
     const includeBroadcast = Boolean(options && options.includeBroadcastFields);
-    if (!includeNote && !includeBroadcast) return FIELD_SCHEMA;
-    const merged = FIELD_SCHEMA.concat(
+    const medias = options && options.medias ? new Set(options.medias) : null;
+    const scoped = medias ? FIELD_SCHEMA.filter((f) => !f.appliesTo || f.appliesTo.some((m) => medias.has(m))) : FIELD_SCHEMA;
+    if (!includeNote && !includeBroadcast) return scoped;
+    const merged = scoped.concat(
       includeNote ? NOTE_FIELD_SCHEMA : [],
       includeBroadcast ? BROADCAST_FIELD_SCHEMA : []
     );
@@ -265,6 +291,53 @@ var doubanExporter = (() => {
       })),
       options && options.columnLabels
     );
+  }
+  var EXHAUSTIVE_PLAN_RATIO = 0.6;
+  var CONTENT_ESSENTIAL_FIELD_IDS = ["bodyMarkdown", "publishedAt"];
+  function reconcileProfileFields(profileFields, allowedIds, groups = [], options = {}) {
+    const allowed = new Set(allowedIds || []);
+    const declared = new Set([...profileFields || []].filter((id) => allowed.has(id)));
+    if (!declared.size) return { fields: /* @__PURE__ */ new Set(), filled: [], partial: [], omitted: [], exhaustive: false };
+    const result = new Set(declared);
+    const covered = /* @__PURE__ */ new Set();
+    const filled = [];
+    const omitted = [];
+    let filledPartial;
+    const baseline = new Set(options.baselineIds || FIELD_SCHEMA.map((f) => f.id));
+    const baselineKnown = [...baseline].filter((id) => allowed.has(id) || declared.has(id));
+    const hit = [...declared].filter((id) => baseline.has(id)).length;
+    const exhaustive = baseline.size > 0 && declared.size > 0 && hit / Math.max(1, baselineKnown.length || baseline.size) >= (options.ratio || EXHAUSTIVE_PLAN_RATIO);
+    const idSets = groups.map((g) => new Set(g && g.ids || []));
+    groups.forEach((group, index) => {
+      const ids = [...group && group.ids ? group.ids : []].filter((id) => allowed.has(id));
+      if (!ids.length) return;
+      const shared = /* @__PURE__ */ new Set();
+      idSets.forEach((other, j) => {
+        if (j === index) return;
+        for (const id of other) shared.add(id);
+      });
+      const exclusive = ids.filter((id) => !shared.has(id));
+      const probe = exclusive.length ? exclusive : ids;
+      if (probe.some((id) => declared.has(id))) return;
+      if (!exhaustive) {
+        const fresh = ids.filter((id) => !covered.has(id));
+        const essential = fresh.filter((id) => CONTENT_ESSENTIAL_FIELD_IDS.includes(id));
+        const rest = fresh.filter((id) => !essential.includes(id));
+        for (const id of essential) {
+          result.add(id);
+          covered.add(id);
+        }
+        if (essential.length) (filledPartial ||= []).push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids: essential });
+        if (rest.length) omitted.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids: rest });
+        return;
+      }
+      for (const id of ids) {
+        result.add(id);
+        covered.add(id);
+      }
+      filled.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids });
+    });
+    return { fields: result, filled, partial: filledPartial || [], omitted, exhaustive };
   }
   function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
@@ -345,13 +418,13 @@ var doubanExporter = (() => {
     return `${resolveItemMediaType(item)}:${item && item.subjectId ? item.subjectId : item && item.link ? item.link : ""}`;
   }
   var FETCH_STATUS_RANK = { pending: 0, failed: 1, completed: 2 };
-  function fetchStatusRank(item) {
+  function itemFetchRank(item) {
     const status = String(item && item.fetchStatus || "").toLowerCase();
     return status in FETCH_STATUS_RANK ? FETCH_STATUS_RANK[status] : -1;
   }
   function shouldReplaceStateItem(oldItem, newItem) {
-    const rankOld = fetchStatusRank(oldItem);
-    const rankNew = fetchStatusRank(newItem);
+    const rankOld = itemFetchRank(oldItem);
+    const rankNew = itemFetchRank(newItem);
     if (rankNew !== rankOld) return rankNew > rankOld;
     const hasDetailOld = String(oldItem && (oldItem.title || oldItem.link) || "") !== "";
     const hasDetailNew = String(newItem && (newItem.title || newItem.link) || "") !== "";
@@ -454,6 +527,37 @@ var doubanExporter = (() => {
   // src/note-parser.mjs
   var NODE_TYPE_ELEMENT = 1;
   var NODE_TYPE_TEXT = 3;
+  var NON_CONTENT_TAGS = ["script", "style", "noscript", "template"];
+  var NON_CONTENT_SELECTOR = NON_CONTENT_TAGS.join(", ");
+  function visibleText(node) {
+    if (!node) return "";
+    if (node.nodeType === NODE_TYPE_TEXT) return node.textContent || "";
+    if (node.nodeType !== NODE_TYPE_ELEMENT) return "";
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return "";
+    let out = "";
+    const kids = node.childNodes || [];
+    for (let i = 0; i < kids.length; i += 1) out += visibleText(kids[i]);
+    return out;
+  }
+  function withoutNonContentNodes(el) {
+    if (!el || typeof el.cloneNode !== "function") return el;
+    let clone;
+    try {
+      clone = el.cloneNode(true);
+    } catch (_) {
+      return el;
+    }
+    try {
+      const bad = clone.querySelectorAll(NON_CONTENT_SELECTOR);
+      for (let i = 0; i < bad.length; i += 1) {
+        const node = bad[i];
+        if (node.parentNode) node.parentNode.removeChild(node);
+      }
+    } catch (_) {
+    }
+    return clone;
+  }
   function qs(selector, root = globalThis.document) {
     return root.querySelector(selector);
   }
@@ -483,6 +587,7 @@ var doubanExporter = (() => {
       }
       if (node.nodeType !== NODE_TYPE_ELEMENT) return;
       const tag = node.tagName ? node.tagName.toLowerCase() : "";
+      if (NON_CONTENT_TAGS.indexOf(tag) >= 0) return;
       const isBlock = /^(p|h[1-6]|div|li|blockquote|pre|hr|section|article)$/.test(tag);
       if (paraTags.has(tag) && lines.length > 0) {
         const last = lines[lines.length - 1];
@@ -495,27 +600,27 @@ var doubanExporter = (() => {
       }
       switch (tag) {
         case "h1":
-          lines.push(`# ${node.textContent.trim()}
+          lines.push(`# ${visibleText(node).trim()}
 `);
           break;
         case "h2":
-          lines.push(`## ${node.textContent.trim()}
+          lines.push(`## ${visibleText(node).trim()}
 `);
           break;
         case "h3":
-          lines.push(`### ${node.textContent.trim()}
+          lines.push(`### ${visibleText(node).trim()}
 `);
           break;
         case "h4":
-          lines.push(`#### ${node.textContent.trim()}
+          lines.push(`#### ${visibleText(node).trim()}
 `);
           break;
         case "h5":
-          lines.push(`##### ${node.textContent.trim()}
+          lines.push(`##### ${visibleText(node).trim()}
 `);
           break;
         case "h6":
-          lines.push(`###### ${node.textContent.trim()}
+          lines.push(`###### ${visibleText(node).trim()}
 `);
           break;
         case "p":
@@ -554,6 +659,8 @@ var doubanExporter = (() => {
               const collect = (n) => {
                 if (n.nodeType === NODE_TYPE_TEXT) inner.push(n.textContent);
                 else if (n.nodeType === NODE_TYPE_ELEMENT) {
+                  const t = n.tagName ? n.tagName.toLowerCase() : "";
+                  if (NON_CONTENT_TAGS.indexOf(t) >= 0) return;
                   for (const c of n.childNodes) collect(c);
                 }
               };
@@ -900,8 +1007,8 @@ var doubanExporter = (() => {
     const embeddedLinks = [];
     if (contentEl) {
       contentContainerFound = true;
-      bodyHtml = contentEl.innerHTML || "";
-      bodyMarkdown = elementToMarkdown(contentEl) || "";
+      bodyHtml = withoutNonContentNodes(contentEl).innerHTML || "";
+      bodyMarkdown = elementToMarkdown(withoutNonContentNodes(contentEl)) || "";
       const imgEls = qsa("img", contentEl);
       for (const img of imgEls) {
         const src = img.getAttribute("src") || img.getAttribute("data-src") || img.getAttribute("data-original") || "";
@@ -1230,7 +1337,7 @@ var doubanExporter = (() => {
     if (!s) return "";
     return s.replace(/\/(small|square|thumb|icon|medium)\//, "/large/");
   }
-  var META_NODE_SELECTORS = [".activity", ".reshared_by", ".created_at", ".lnk-time", "time", ".actions", ".operate", ".share-status", ".lite-comment"];
+  var META_NODE_SELECTORS = [".activity", ".reshared_by", ".created_at", ".lnk-time", "time", ".actions", ".operate", ".share-status", ".lite-comment", "script", "style", "noscript", "template"];
   function stripMetaNodes(el) {
     if (!el || typeof el.cloneNode !== "function") return el ? String(el.textContent || "") : "";
     const clone = el.cloneNode(true);
@@ -1922,27 +2029,341 @@ var doubanExporter = (() => {
     });
   }
 
+  // src/fetch-status.mjs
+  var FETCH_STATUSES = Object.freeze(["pending", "running", "completed", "failed", "skipped"]);
+  var FETCH_STATUS_MEANING = Object.freeze({
+    pending: "\u5DF2\u767B\u8BB0\uFF0C\u5C1A\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF08\u6392\u961F\u4E2D\u6216\u672C\u8F6E\u672A\u5F00\u59CB\uFF09",
+    running: "\u8BE6\u60C5\u9875\u8BF7\u6C42\u5DF2\u53D1\u51FA\u4F46\u672C\u8F6E\u672A\u7ED3\u675F\uFF08\u5237\u65B0/\u5173\u95ED\u540E\u89C6\u4E3A\u672A\u5B8C\u6210\uFF0C\u7EED\u6293\u4F1A\u91CD\u6765\uFF09",
+    completed: "\u8BE6\u60C5\u9875\u5DF2\u6293\u53D6\u4E14\u89E3\u6790\u6210\u529F\uFF0C\u5143\u6570\u636E\u53EF\u4FE1",
+    failed: "\u8BE6\u60C5\u9875\u6293\u53D6\u6216\u89E3\u6790\u5931\u8D25\uFF0C\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF1B\u7EDD\u4E0D\u7528\u7A7A\u503C\u5192\u5145\u6210\u529F",
+    skipped: "\u672C\u8F6E\u6309\u7528\u6237\u9009\u62E9\u53EA\u5907\u4EFD\u5217\u8868\u9875\uFF0C\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF1B\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\uFF0C\u4E0D\u662F\u6545\u969C"
+  });
+  var FETCH_STATUS_LABELS = Object.freeze({
+    pending: "\u5F85\u8865\u6293\u8BE6\u60C5",
+    running: "\u8865\u6293\u4E2D",
+    completed: "\u5DF2\u8865\u8BE6\u60C5",
+    failed: "\u8865\u6293\u5931\u8D25",
+    skipped: "\u4EC5\u5217\u8868\u9875\uFF08\u672A\u8865\u8BE6\u60C5\uFF09"
+  });
+  var FETCH_STATUS_RANK2 = Object.freeze({
+    unknown: -1,
+    running: 0,
+    pending: 0,
+    skipped: 1,
+    failed: 2,
+    completed: 3
+  });
+  function normalizeFetchStatus(value) {
+    const v = String(value || "").trim().toLowerCase();
+    return FETCH_STATUSES.includes(v) ? v : "pending";
+  }
+  function fetchStatusLabel(value) {
+    return FETCH_STATUS_LABELS[normalizeFetchStatus(value)];
+  }
+  function fetchStatusRank(value) {
+    const v = normalizeFetchStatus(value);
+    return FETCH_STATUS_RANK2[v] ?? -1;
+  }
+  function isDetailFetched(item) {
+    return normalizeFetchStatus(item && item.fetchStatus) === "completed";
+  }
+  function isDetailEnrichable(item) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    return media !== "note" && media !== "broadcast";
+  }
+  function markEnrichmentSkipped(items, reason = "enrich_off") {
+    let changed = 0;
+    for (const item of items || []) {
+      if (!item || !isDetailEnrichable(item)) continue;
+      const status = normalizeFetchStatus(item.fetchStatus);
+      if (status === "completed" || status === "failed") continue;
+      item.fetchStatus = "skipped";
+      item.fetchSkipReason = reason;
+      changed += 1;
+    }
+    return changed;
+  }
+  function markEnrichmentRunning(item) {
+    if (!item || !isDetailEnrichable(item)) return false;
+    if (isDetailFetched(item)) return false;
+    item.fetchStatus = "running";
+    return true;
+  }
+  function summarizeDetailStatuses(items) {
+    return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
+  }
+  function summarizeFetchStatuses(items) {
+    const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
+    const reasons = /* @__PURE__ */ new Map();
+    let total = 0;
+    for (const item of items || []) {
+      if (!item) continue;
+      total += 1;
+      const raw = String(item.fetchStatus || "").trim().toLowerCase();
+      const key = FETCH_STATUSES.includes(raw) ? raw : "unknown";
+      counts[key] += 1;
+      if (key === "failed") {
+        const reason = String(item.fetchError || "\u672A\u8BB0\u5F55\u539F\u56E0").replace(/\s+/g, " ").slice(0, 120);
+        reasons.set(reason, (reasons.get(reason) || 0) + 1);
+      }
+    }
+    const attempted = counts.completed + counts.failed + counts.running;
+    return {
+      counts,
+      total,
+      attempted,
+      // 成功率只对"真的发过请求"的条目算；把没抓的算进分母等于自证失败
+      successRate: attempted ? counts.completed / attempted : null,
+      listOnly: counts.skipped,
+      topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
+      balanced: counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total
+    };
+  }
+  function fetchStatusNote(summary) {
+    if (!summary) return "";
+    const parts = [];
+    if (summary.listOnly) {
+      parts.push(
+        `${summary.listOnly} \u4E2A\u6761\u76EE\u7684\u5143\u6570\u636E\u4E3A\u7A7A\uFF0C\u662F\u56E0\u4E3A\u672C\u8F6E\u53EA\u5907\u4EFD\u4E86\u5217\u8868\u9875\uFF08\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF09\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002\u518D\u8DD1\u4E00\u6B21\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\u5373\u53EF\u589E\u91CF\u8865\u9F50\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002`
+      );
+    }
+    if (summary.counts.failed) {
+      parts.push(
+        `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
+      );
+    }
+    if (summary.counts.pending || summary.counts.running) {
+      parts.push(
+        `${summary.counts.pending + summary.counts.running} \u4E2A\u6761\u76EE\u8FD8\u6CA1\u6293\u5B8C\uFF08\u6392\u961F\u4E2D\u6216\u88AB\u4E2D\u65AD\uFF09\uFF0C\u4E0B\u6B21\u8FD0\u884C\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
+      );
+    }
+    return parts.join(" ");
+  }
+  function formatFetchSummary(summary) {
+    if (!summary) return "";
+    const c = summary.counts;
+    const rate = summary.successRate === null ? "\u2014" : `${Math.round(summary.successRate * 100)}%`;
+    return `\u5DF2\u8865\u8BE6\u60C5 ${c.completed} / \u8865\u6293\u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865\u6293 ${c.pending + c.running}\uFF08\u53D1\u8FC7\u8BF7\u6C42\u7684\u6761\u76EE\u6210\u529F\u7387 ${rate}\uFF0C\u5171 ${summary.total} \u6761\uFF09`;
+  }
+
+  // src/collection-status.mjs
+  var STATUS_CODES = Object.freeze(["wish", "do", "collect"]);
+  var STATUS_MEDIA = Object.freeze(["book", "movie", "music"]);
+  var MEDIA_STATUSES = Object.freeze({
+    book: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u8BFB", path: "wish", legacy: ["mark", "want", "to-read", "\u60F3\u8AAD"] }),
+      Object.freeze({ code: "do", label: "\u5728\u8BFB", path: "do", legacy: ["reading", "\u5728\u8BFB\u4E2D", "\u6B63\u5728\u8BFB"] }),
+      Object.freeze({ code: "collect", label: "\u8BFB\u8FC7", path: "collect", legacy: ["finished", "\u8BFB\u8FC7\u4E86", "\u5DF2\u8BFB"] })
+    ]),
+    movie: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u770B", path: "wish", legacy: ["mark", "want", "\u60F3\u770B\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u770B", path: "do", legacy: ["watching", "\u6B63\u5728\u770B", "\u5728\u770B\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u770B\u8FC7", path: "collect", legacy: ["finished", "\u770B\u8FC7\u4E86", "\u5DF2\u770B"] })
+    ]),
+    music: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u542C", path: "wish", legacy: ["mark", "want", "\u60F3\u542C\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u542C", path: "do", legacy: ["listening", "\u6B63\u5728\u542C", "\u5728\u542C\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u542C\u8FC7", path: "collect", legacy: ["finished", "\u542C\u8FC7\u4E86", "\u5DF2\u542C"] })
+    ])
+  });
+  var SPECIAL_STATUS_LABELS = Object.freeze({ \u8C46\u5217: "doulist" });
+  function isStatusMedia(media) {
+    return Object.prototype.hasOwnProperty.call(MEDIA_STATUSES, String(media || "").toLowerCase());
+  }
+  function statusesOf(media) {
+    return MEDIA_STATUSES[String(media || "").toLowerCase()] || [];
+  }
+  function statusCodesOf(media) {
+    return statusesOf(media).map((s) => s.code);
+  }
+  function statusLabelsOf(media) {
+    return statusesOf(media).map((s) => s.label);
+  }
+  function labelForCode(media, code) {
+    const hit = statusesOf(media).find((s) => s.code === code);
+    return hit ? hit.label : "";
+  }
+  function codeForLabel(media, raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    const list = statusesOf(media);
+    const exact = list.find((s) => s.label === value);
+    if (exact) return exact.code;
+    const alias = list.find((s) => (s.legacy || []).includes(value) || s.code === value);
+    if (alias) return alias.code;
+    const folded = value.toLowerCase();
+    const byCode = list.find((s) => s.code === folded);
+    return byCode ? byCode.code : "";
+  }
+  function normalizeCollectionStatus(media, raw) {
+    const m = String(media || "").toLowerCase();
+    const value = String(raw === void 0 || raw === null ? "" : raw).trim();
+    const base = { media: m, code: "", label: "", known: false, raw: value, reason: "" };
+    if (!isStatusMedia(m)) {
+      return { ...base, reason: SPECIAL_STATUS_LABELS[value] ? "not-media-media-status" : "media-without-status" };
+    }
+    if (!value) return { ...base, reason: "empty-status" };
+    if (SPECIAL_STATUS_LABELS[value]) return { ...base, reason: "doulist-status" };
+    const code = codeForLabel(m, value);
+    if (code) {
+      return { ...base, code, label: labelForCode(m, code), known: true, reason: "" };
+    }
+    const other = STATUS_MEDIA.filter((x) => x !== m).find((x) => codeForLabel(x, value));
+    return { ...base, reason: other ? `status-belongs-to-${other}` : "unrecognized-status" };
+  }
+  function statusTaskKey(media, code) {
+    return `${media}-${code}`;
+  }
+  function resolveStatusSelection(media, selection) {
+    const m = String(media || "").toLowerCase();
+    const all = statusCodesOf(m);
+    const unknown = [];
+    let codes = [];
+    if (selection === "all" || selection === null || selection === void 0 || selection === "") {
+      codes = [...all];
+    } else if (Array.isArray(selection)) {
+      for (const v of selection) {
+        const code = codeForLabel(m, v);
+        if (code) codes.push(code);
+        else if (String(v).trim()) unknown.push(String(v));
+      }
+    } else if (typeof selection === "object") {
+      for (const [k, on] of Object.entries(selection)) {
+        if (!on) continue;
+        const code = codeForLabel(m, k);
+        if (code) codes.push(code);
+        else unknown.push(String(k));
+      }
+    } else {
+      const code = codeForLabel(m, selection);
+      if (code) codes.push(code);
+      else unknown.push(String(selection));
+    }
+    const ordered = all.filter((c) => codes.includes(c));
+    return { codes: [...new Set(ordered)], labels: ordered.map((c) => labelForCode(m, c)), unknown };
+  }
+  function itemMatchesStatusSelection(item, selectionByMedia) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    if (!isStatusMedia(media)) return { keep: true, note: "" };
+    const selection = selectionByMedia && selectionByMedia[media];
+    if (!selection || !selection.codes || !selection.codes.length) return { keep: true, note: "" };
+    const norm = normalizeCollectionStatus(media, item.status);
+    if (!norm.known) {
+      return { keep: true, note: norm.reason ? `${media}:${norm.raw || "(\u7A7A)"}:${norm.reason}` : "" };
+    }
+    return { keep: selection.codes.includes(norm.code), note: "" };
+  }
+  function describeStatusDistribution(items) {
+    const out = {};
+    const unknown = [];
+    for (const item of items || []) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      if (!isStatusMedia(media)) continue;
+      const norm = normalizeCollectionStatus(media, item.status);
+      const bucket = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known) unknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      out[media] = out[media] || {};
+      out[media][bucket] = (out[media][bucket] || 0) + 1;
+    }
+    return { distribution: out, unknown };
+  }
+  function filterItemsByCollectionStatus(items, statusesByMedia) {
+    const list = Array.isArray(items) ? items : [];
+    const selection = {};
+    const unknown = [];
+    let applied = false;
+    for (const media of STATUS_MEDIA) {
+      if (!statusesByMedia || !(media in statusesByMedia)) continue;
+      const picked = resolveStatusSelection(media, statusesByMedia[media]);
+      selection[media] = picked;
+      for (const raw of picked.unknown) unknown.push({ media, raw });
+      if (picked.codes.length) applied = true;
+    }
+    const byMedia = {};
+    const kept = [];
+    const itemStatusUnknown = [];
+    for (const item of list) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      const bucket = byMedia[media] = byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+      bucket.total += 1;
+      const norm = normalizeCollectionStatus(media, item && item.status);
+      const slot = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known && norm.raw) {
+        itemStatusUnknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      }
+      bucket.byStatus[slot] = (bucket.byStatus[slot] || 0) + 1;
+      if (!isStatusMedia(media)) {
+        kept.push(item);
+        bucket.kept += 1;
+        continue;
+      }
+      const verdict = itemMatchesStatusSelection(item, selection);
+      if (verdict.keep) {
+        kept.push(item);
+        bucket.kept += 1;
+      } else {
+        bucket.dropped += 1;
+      }
+    }
+    const droppedCount = list.length - kept.length;
+    for (const u of itemStatusUnknown) {
+      if (!unknown.some((x) => x.media === u.media && x.raw === u.raw)) unknown.push(u);
+    }
+    return { items: kept, keptCount: kept.length, droppedCount, unknown, itemStatusUnknown, byMedia, applied };
+  }
+  function describeStatusFilter(selection, stats) {
+    const parts = [];
+    for (const media of STATUS_MEDIA) {
+      const picked = selection && selection[media];
+      if (picked && picked.codes && picked.codes.length) parts.push(`${media}:${picked.labels.join("+")}`);
+      else if (picked && !picked.codes.length) parts.push(`${media}:\u672A\u9009(\u4E0D\u7B5B)`);
+    }
+    if (!parts.length) return "\u672A\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u5168\u90E8\u5BFC\u51FA\uFF09";
+    const dropped = stats && stats.droppedCount ? `\uFF0C\u7B5B\u6389 ${stats.droppedCount} \u6761` : "";
+    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${stats ? stats.keptCount : "?"} \u6761${dropped}`;
+  }
+
   // src/backup-plan.mjs
+  var MEDIA_HOST = Object.freeze({ book: "book.douban.com", movie: "movie.douban.com", music: "music.douban.com" });
+  var TASK_MEDIA_LABEL = Object.freeze({ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50", note: "\u65E5\u8BB0", broadcast: "\u5E7F\u64AD" });
   var BACKUP_TASKS = Object.freeze({
-    BOOK_COLLECT: "book-collect",
     BOOK_WISH: "book-wish",
-    MOVIE_COLLECT: "movie-collect",
+    BOOK_DO: "book-do",
+    BOOK_COLLECT: "book-collect",
     MOVIE_WISH: "movie-wish",
-    MUSIC_COLLECT: "music-collect",
+    MOVIE_DO: "movie-do",
+    MOVIE_COLLECT: "movie-collect",
     MUSIC_WISH: "music-wish",
+    MUSIC_DO: "music-do",
+    MUSIC_COLLECT: "music-collect",
     NOTES: "notes",
     BROADCASTS: "broadcasts"
   });
-  var TASK_DEFS = Object.freeze([
-    { key: BACKUP_TASKS.BOOK_COLLECT, media: "book", mode: "collect", host: "book.douban.com", path: "collect", label: "\u4E66\u7C4D \xB7 \u8BFB\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.BOOK_WISH, media: "book", mode: "wish", host: "book.douban.com", path: "wish", label: "\u4E66\u7C4D \xB7 \u60F3\u8BFB", kind: "subject" },
-    { key: BACKUP_TASKS.MOVIE_COLLECT, media: "movie", mode: "collect", host: "movie.douban.com", path: "collect", label: "\u7535\u5F71 \xB7 \u770B\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.MOVIE_WISH, media: "movie", mode: "wish", host: "movie.douban.com", path: "wish", label: "\u7535\u5F71 \xB7 \u60F3\u770B", kind: "subject" },
-    { key: BACKUP_TASKS.MUSIC_COLLECT, media: "music", mode: "collect", host: "music.douban.com", path: "collect", label: "\u97F3\u4E50 \xB7 \u542C\u8FC7", kind: "subject" },
-    { key: BACKUP_TASKS.MUSIC_WISH, media: "music", mode: "wish", host: "music.douban.com", path: "wish", label: "\u97F3\u4E50 \xB7 \u60F3\u542C", kind: "subject" },
-    { key: BACKUP_TASKS.NOTES, media: "note", mode: "note", host: "www.douban.com", path: "notes", label: "\u65E5\u8BB0", kind: "note" },
-    { key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" }
-  ]);
+  var TASK_DEFS = Object.freeze(
+    [
+      { media: "book", kind: "subject" },
+      { media: "movie", kind: "subject" },
+      { media: "music", kind: "subject" }
+    ].flatMap(
+      ({ media, kind }) => statusesOf(media).map(
+        (s) => Object.freeze({
+          key: statusTaskKey(media, s.code),
+          media,
+          mode: s.code,
+          statusCode: s.code,
+          statusLabel: s.label,
+          host: MEDIA_HOST[media],
+          path: s.path,
+          label: `${TASK_MEDIA_LABEL[media]} \xB7 ${s.label}`,
+          kind
+        })
+      )
+    ).concat([
+      Object.freeze({ key: BACKUP_TASKS.NOTES, media: "note", mode: "note", host: "www.douban.com", path: "notes", label: "\u65E5\u8BB0", kind: "note" }),
+      Object.freeze({ key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" })
+    ])
+  );
   var BACKUP_MAX_PAGES_PER_TASK = 120;
   var BACKUP_MAX_ITEMS_PER_TASK = 3600;
   function buildBackupTasks(options = {}) {
@@ -1960,6 +2381,8 @@ var doubanExporter = (() => {
       added: 0,
       duplicates: 0,
       failedPages: 0,
+      // 「这一档本来就是空的」由解析层确认（页面结构正常但零条目），与"抓失败"是两回事
+      emptyConfirmed: false,
       error: "",
       stoppedBy: "",
       startedAt: null,
@@ -2043,6 +2466,7 @@ var doubanExporter = (() => {
     if (items === 0 && failedPages >= pages) return failedPages ? "failed" : "partial";
     if (failedPages > 0) return "partial";
     if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return "partial";
+    if (items === 0 && failedPages === 0 && task.emptyConfirmed) return "done";
     if (task.status === "running" || task.status === "pending") return items > 0 ? "done" : "failed";
     if (SETTLED_STATUSES.has(task.status)) return task.status;
     return items > 0 ? "done" : "failed";
@@ -2078,6 +2502,15 @@ var doubanExporter = (() => {
       byMedia[media] = (byMedia[media] || 0) + 1;
     }
     const failedItems = items.filter((i) => i && i.fetchStatus === "failed").length;
+    const fetchAccounting = summarizeDetailStatuses(items);
+    const fetchSubjects = items.filter((i) => i && i.media !== "note" && i.media !== "broadcast" && i.mediaType !== "note" && i.mediaType !== "broadcast");
+    const fetchByMediaType = {};
+    for (const media of ["book", "movie", "music"]) {
+      const list = fetchSubjects.filter((i) => (i.media || i.mediaType) === media);
+      if (!list.length) continue;
+      const acc = summarizeFetchStatuses(list);
+      fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
+    }
     const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === "broadcast" || i.media === "note")).length;
     return {
       kind: "douban-personal-export",
@@ -2101,6 +2534,26 @@ var doubanExporter = (() => {
         fetchFailed: failedItems,
         undated: undatedItems
       },
+      // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
+      fetchStatus: {
+        counts: fetchAccounting.counts,
+        scope: "subject-detail",
+        excludedRows: (input.items || []).length - fetchAccounting.total,
+        total: fetchAccounting.total,
+        attempted: fetchAccounting.attempted,
+        successRate: fetchAccounting.successRate,
+        summaryLine: formatFetchSummary(fetchAccounting),
+        note: fetchStatusNote(fetchAccounting),
+        byMedia: fetchByMediaType,
+        topFailureReasons: fetchAccounting.topReasons.map(([reason, count]) => ({ reason, count }))
+      },
+      // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
+      // 而不是半年后靠猜（任务书 §七-3）。
+      enrichment: input.enrichment || null,
+      dedupe: input.dedupe || null,
+      // 收藏状态的两道筛选（第 10 轮 §一）：抓取时选了哪些状态、交付时又筛了哪些。
+      // 没有这一段，半年后打开 zip 无法分辨"书籍 CSV 里没有在读"是**当时没勾**还是**抓漏了**。
+      statusFilter: normalizeStatusFilterStamp(input.statusFilter),
       tasks: tasks.map((t) => ({
         key: t.key,
         label: t.label,
@@ -2109,6 +2562,10 @@ var doubanExporter = (() => {
         // 只靠 key 字符串（book-collect）需要读代码才能对上，media+mode 是自解释的
         media: t.media || "",
         mode: t.mode || "",
+        // 收藏状态（第 10 轮 §一-5）：清单必须说得出"这一行是哪一个状态"，
+        // 否则三档任务并排摆着，半年后没人能分辨 movie-do 与 movie-collect 的差别
+        statusCode: t.statusCode || (t.kind === "subject" ? t.mode : ""),
+        statusLabel: t.statusLabel || (t.kind === "subject" ? labelForCode(t.media, t.statusCode || t.mode) : ""),
         status: t.status,
         pages: Number(t.pages) || 0,
         items: Number(t.items) || 0,
@@ -2116,13 +2573,18 @@ var doubanExporter = (() => {
         duplicates: Number(t.duplicates) || 0,
         failedPages: Number(t.failedPages) || 0,
         stoppedBy: t.stoppedBy || "",
+        emptyConfirmed: Boolean(t.emptyConfirmed),
         error: t.error || "",
         url: t.url || "",
         startedAt: t.startedAt || null,
         finishedAt: t.finishedAt || null
       })),
       // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0,
+      // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
+      // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
+      // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
+      // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
+      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
       warnings: input.errors || [],
       files: []
     };
@@ -2213,7 +2675,50 @@ var doubanExporter = (() => {
     lines.push("");
     lines.push("\u6293\u53D6\u60C5\u51B5");
     for (const t of manifest.tasks || []) {
-      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}`);
+      const tail = t.status === "skipped" ? " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF0C\u6CA1\u6709\u6293\u53D6" : t.emptyConfirmed || t.status === "done" && !t.items ? " \u2014 \u8BE5\u6536\u85CF\u72B6\u6001\u4E0B\u6CA1\u6709\u6761\u76EE\uFF08\u4E0D\u662F\u6293\u53D6\u5931\u8D25\uFF09" : "";
+      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}${tail}`);
+    }
+    const acct = manifest.fetchStatus;
+    if (acct) {
+      lines.push("\u8BE6\u60C5\u9875\u8865\u6293");
+      lines.push(`  ${acct.summaryLine}`);
+      for (const [media, c] of Object.entries(acct.byMedia || {})) {
+        lines.push(`  ${media}: \u5DF2\u8865 ${c.completed} / \u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865 ${c.pending + c.running}\uFF08\u5171 ${c.total}\uFF09`);
+      }
+      if (acct.note) lines.push(`  \u8BF4\u660E\uFF1A${acct.note}`);
+      if ((acct.topFailureReasons || []).length) {
+        lines.push("  \u5931\u8D25\u539F\u56E0\uFF1A");
+        for (const r of acct.topFailureReasons) lines.push(`    \xB7 ${r.count} \xD7 ${r.reason}`);
+      }
+      lines.push("");
+    }
+    if (manifest.enrichment && manifest.enrichment.enabled === false) {
+      lines.push(`\u6CE8\u610F\uFF1A\u672C\u8F6E\u6309\u9009\u62E9**\u6CA1\u6709\u8BF7\u6C42\u8BE6\u60C5\u9875**\uFF08\u539F\u56E0\uFF1A${manifest.enrichment.reason || "\u672A\u52FE\u9009\u8865\u6293"}\uFF09\u3002`);
+      lines.push("     \u6240\u4EE5\u300C\u4F5C\u8005 / \u51FA\u7248\u793E / ISBN / \u56FD\u5BB6 / \u8BC4\u5206 / \u5C01\u9762 / \u6458\u8981\u300D\u7B49\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\u884C\u4E3A\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002");
+      lines.push("     \u8981\u8865\u9F50\uFF1A\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002");
+      lines.push("");
+    }
+    if (manifest.dedupe) {
+      const d = manifest.dedupe;
+      lines.push("\u53BB\u91CD\u4E0E\u51B2\u7A81");
+      lines.push(`  \u540C ID \u5408\u5E76 ${d.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${d.sameTitleGroups} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${d.conflicts} \u9879\uFF08\u8BE6\u89C1 reports/dedupe-report.md\uFF09`);
+      lines.push("");
+    }
+    const sf = manifest.statusFilter;
+    if (sf && (sf.fetch || sf.export)) {
+      lines.push("\u6536\u85CF\u72B6\u6001");
+      const fmt = (map) => map ? Object.entries(map).filter(([, v]) => v && v.labels).map(([media, v]) => `${media}(${v.labels.join("+") || "\u672A\u9009"})`).join(" ") : "";
+      if (sf.fetch) lines.push(`  \u6293\u53D6\u65F6\u9009\u62E9\uFF1A${fmt(sf.fetch) || "\uFF08\u65E0\u8BB0\u5F55\uFF09"}`);
+      if (sf.export && Object.keys(sf.export).length) {
+        lines.push(`  \u4EA4\u4ED8\u65F6\u518D\u7B5B\uFF1A${fmt(sf.export)}\uFF08\u4FDD\u7559 ${sf.stats ? sf.stats.kept : "?"} \u6761 / \u672A\u4EA4\u4ED8 ${sf.stats ? sf.stats.dropped : "?"} \u6761\uFF09`);
+        lines.push("  \u8BF4\u660E\uFF1A\u4EA4\u4ED8\u7B5B\u9009\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u5B58\u6863\uFF0C\u4E5F\u6CA1\u91CD\u65B0\u6293\u53D6\uFF1B\u88AB\u7B5B\u6389\u7684\u6761\u76EE\u4ECD\u5728\u6D4F\u89C8\u5668\u5B58\u6863\u91CC\uFF0C\u53EF\u6362\u4E00\u79CD\u72B6\u6001\u518D\u5BFC\u3002");
+      } else {
+        lines.push("  \u4EA4\u4ED8\u65F6\u672A\u518D\u6309\u72B6\u6001\u7B5B\uFF1A\u5305\u5185\u5C31\u662F\u672C\u6B21\u6293\u5230\u7684\u5168\u90E8\u6761\u76EE\u3002");
+      }
+      if (sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
+        lines.push(`  \u26A0 ${sf.stats.unknown.length} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF08\u5DF2\u4FDD\u7559\uFF0C\u8BE6\u89C1 MANIFEST.json \u7684 statusFilter.stats.unknown\uFF09`);
+      }
+      lines.push("");
     }
     lines.push("");
     if (manifest.incomplete) {
@@ -2228,9 +2733,45 @@ var doubanExporter = (() => {
     return `${lines.join("\n")}
 `;
   }
+  function normalizeStatusFilterStamp(stamp) {
+    if (!stamp) return null;
+    const translate = (map) => {
+      if (!map || typeof map !== "object") return null;
+      const out = {};
+      for (const [media, value] of Object.entries(map)) {
+        const picked = resolveStatusSelection(media, value);
+        out[media] = { codes: picked.codes, labels: picked.labels, unknown: picked.unknown };
+      }
+      return out;
+    };
+    const stats = stamp.stats ? {
+      kept: Number(stamp.stats.kept) || 0,
+      dropped: Number(stamp.stats.dropped) || 0,
+      applied: Boolean(stamp.stats.applied),
+      unknown: (stamp.stats.unknown || []).map((u) => ({ media: u.media, raw: u.raw, reason: u.reason || "", subjectId: u.subjectId || "" })),
+      byMedia: stamp.stats.byMedia || {}
+    } : null;
+    return {
+      version: 1,
+      fetch: translate(stamp.fetch),
+      export: translate(stamp.export),
+      exportSkipped: stamp.skipped || "",
+      stats,
+      note: stamp.export && Object.keys(stamp.export).length ? "\u4EA4\u4ED8\u526F\u672C\u6309 export \u7B5B\u8FC7\uFF1B\u672C\u5730\u65AD\u70B9\u5B58\u6863\u4E0E fetch \u8BB0\u5F55\u4E0D\u53D7\u5F71\u54CD\uFF08\u5BFC\u51FA\u4E0D\u662F\u5220\u9664\uFF09\u3002" : "\u4EA4\u4ED8\u672A\u6309\u6536\u85CF\u72B6\u6001\u518D\u7B5B\uFF1A\u5305\u5185\u5C31\u662F\u672C\u6B21\u6293\u5230\u7684\u5168\u90E8\u6761\u76EE\u3002"
+    };
+  }
   function defaultBackupInclude() {
     const out = {};
     for (const def of TASK_DEFS) out[def.key] = true;
+    return out;
+  }
+  function backupTasksByMedia() {
+    const out = [];
+    for (const media of ["book", "movie", "music"]) {
+      out.push({ media, label: TASK_MEDIA_LABEL[media], tasks: TASK_DEFS.filter((d) => d.media === media).map((d) => ({ ...d })) });
+    }
+    out.push({ media: "note", label: TASK_MEDIA_LABEL.note, tasks: TASK_DEFS.filter((d) => d.kind === "note").map((d) => ({ ...d })) });
+    out.push({ media: "broadcast", label: TASK_MEDIA_LABEL.broadcast, tasks: TASK_DEFS.filter((d) => d.kind === "broadcast").map((d) => ({ ...d })) });
     return out;
   }
   function backupTaskDefinitions() {
@@ -2281,8 +2822,9 @@ var doubanExporter = (() => {
     unknown: "\u672A\u77E5"
   };
   var MODE_LABEL = {
-    collect: "\u5DF2\u6807\u8BB0",
-    wish: "\u60F3\u6807",
+    collect: "\u5DF2\u5B8C\u6210",
+    do: "\u8FDB\u884C\u4E2D",
+    wish: "\u610F\u5411",
     note: "\u65E5\u8BB0",
     broadcast: "\u5E7F\u64AD",
     doulist: "\u8C46\u5217",
@@ -2290,6 +2832,8 @@ var doubanExporter = (() => {
   };
   function archiveTypeLabel(media, mode) {
     const m = MEDIA_LABEL[media] || media;
+    const label = labelForCode(media, mode);
+    if (label) return `${m} \xB7 ${label}`;
     const d = MODE_LABEL[mode];
     return d ? `${m} \xB7 ${d}` : String(m);
   }
@@ -2986,6 +3530,9 @@ var doubanExporter = (() => {
           continue;
         }
         const p = res.profile;
+        for (const issue of res.issues || []) {
+          state.issues.push(`${issue}:${p.id}`);
+        }
         if (p.id === DEFAULT_PROFILE_ID) continue;
         if (seen.has(p.id)) {
           state.issues.push(`duplicate-id:${p.id}`);
@@ -2994,7 +3541,9 @@ var doubanExporter = (() => {
         seen.add(p.id);
         state.profiles.push(p);
       }
-      if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) state.issues.push("schema-version");
+      if (Number(data.schemaVersion) !== PROFILE_SCHEMA_VERSION) {
+        state.issues.push("container-version");
+      }
       const activeId = typeof data.activeId === "string" && seen.has(data.activeId) ? data.activeId : DEFAULT_PROFILE_ID;
       if (typeof data.activeId === "string" && data.activeId !== activeId) state.issues.push("active-missing");
       state.activeId = activeId;
@@ -3261,7 +3810,13 @@ var doubanExporter = (() => {
       escapable = true,
       onClose = null,
       initialFocusFirst = true,
-      mountPoint = null
+      mountPoint = null,
+      /**
+       * 提交前校验（第 10 轮 §一-4）：返回非空字符串 = 不许关闭对话框，把这段话显示给用户。
+       * 为什么放在组件里而不是调用方：调用方只能"关掉再重开一个"，那会闪一下并丢勾选状态，
+       * 用户会以为程序崩了。拦截发生在 primary 按钮的捕获阶段，因此按钮自己的关闭逻辑不会执行。
+       */
+      validate = null
     } = config;
     const uid = nextUid("dbx-dialog");
     const titleId = `${uid}-title`;
@@ -3296,6 +3851,28 @@ var doubanExporter = (() => {
       if (node && typeof node === "object" && node.nodeType) body.appendChild(node);
     }
     panel.appendChild(body);
+    const errorEl = doc.createElement("p");
+    errorEl.setAttribute("data-dbx-dialog-error", "1");
+    errorEl.setAttribute("role", "alert");
+    errorEl.setAttribute("aria-live", "polite");
+    errorEl.style.cssText = "display:none;margin:10px 0 0 0;padding:8px 10px;font-size:12px;line-height:1.5;border-radius:6px;background:#fff4e6;color:#b35c00;border:1px solid #ffd8a8;white-space:pre-line;";
+    panel.appendChild(errorEl);
+    function showError(message) {
+      const text = String(message || "");
+      if (text) {
+        errorEl.textContent = text;
+        errorEl.style.display = "block";
+        if (typeof errorEl.scrollIntoView === "function") {
+          try {
+            errorEl.scrollIntoView({ block: "nearest" });
+          } catch (_) {
+          }
+        }
+      } else {
+        errorEl.textContent = "";
+        errorEl.style.display = "none";
+      }
+    }
     const footer = doc.createElement("div");
     footer.setAttribute("data-dbx-dialog-actions", "1");
     footer.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:16px;";
@@ -3308,6 +3885,27 @@ var doubanExporter = (() => {
       if (action.value !== void 0) btn.setAttribute("data-dbx-action", String(action.value));
       if (action.title) btn.title = action.title;
       if ((action.kind || "secondary") === "primary") btn.setAttribute("data-dbx-primary", "1");
+      if (typeof validate === "function" && (action.kind || "secondary") === "primary") {
+        btn.addEventListener(
+          "click",
+          (event) => {
+            let message = "";
+            try {
+              message = validate(action) || "";
+            } catch (error) {
+              message = String(error && error.message || error);
+            }
+            if (message) {
+              event.preventDefault();
+              event.stopPropagation();
+              showError(message);
+            } else {
+              showError("");
+            }
+          },
+          true
+        );
+      }
       btn.addEventListener("click", () => {
         close(CLOSE_REASON.ACTION, action);
       });
@@ -3391,6 +3989,8 @@ var doubanExporter = (() => {
       titleId,
       body,
       footer,
+      errorEl,
+      showError,
       titleEl,
       descEl,
       buttons,
@@ -3657,7 +4257,10 @@ var doubanExporter = (() => {
     malformed: "\u504F\u597D\u91CC\u7684\u65B9\u6848\u6570\u636E\u8BFB\u4E0D\u51FA\u6765\uFF08\u53EF\u80FD\u88AB\u522B\u7684\u6269\u5C55\u6539\u8FC7\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
     "read-error": "\u6D4F\u89C8\u5668\u5B58\u50A8\u8BFB\u4E0D\u4E86\uFF08\u9690\u79C1\u6A21\u5F0F\u6216\u88AB\u7981\u7528\uFF09\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
     "no-storage": "\u6D4F\u89C8\u5668\u5B58\u50A8\u4E0D\u53EF\u7528\uFF0C\u672C\u6B21\u6309\u5185\u7F6E\u9ED8\u8BA4\u6267\u884C\u3002",
-    "schema-version": "\u65B9\u6848\u6570\u636E\u7ED3\u6784\u5DF2\u5347\u7EA7\uFF0C\u65E7\u5185\u5BB9\u6309\u9ED8\u8BA4\u5904\u7406\u3002",
+    // 单条方案自己的 profileVersion 过期：字段/格式/范围/时间真的被回退成"不限"了
+    "schema-version": "\u6709\u65B9\u6848\u7684\u5B58\u6863\u7248\u672C\u8FC7\u65E7\uFF0C\u5176\u5B57\u6BB5/\u683C\u5F0F\u5DF2\u6309\u9ED8\u8BA4\u53E3\u5F84\u56DE\u9000\u3002",
+    // 只是存档外壳（容器）的版本号不同：内容仍然按存档原样生效，别说"按默认处理"那种假话
+    "container-version": "\u65B9\u6848\u5B58\u6863\u7248\u672C\u4E0E\u5F53\u524D\u811A\u672C\u4E0D\u540C\uFF0C\u5DF2\u6309\u5B58\u6863\u91CC\u80FD\u8BC6\u522B\u7684\u5185\u5BB9\u7EE7\u7EED\u3002",
     "active-missing": "\u4E0A\u6B21\u9009\u4E2D\u7684\u65B9\u6848\u5DF2\u4E0D\u5B58\u5728\uFF0C\u5DF2\u5207\u56DE\u9ED8\u8BA4\u65B9\u6848\u3002",
     "write-error": "\u65B9\u6848\u6CA1\u80FD\u4FDD\u5B58\uFF08\u6D4F\u89C8\u5668\u5B58\u50A8\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002"
   };
@@ -3743,8 +4346,11 @@ var doubanExporter = (() => {
       const context = ctx();
       const detail = describeProfile(profile, context);
       const head = profile && profile.id === DEFAULT_PROFILE_ID ? `\u5185\u7F6E\u9ED8\u8BA4 \xB7 ${detail}` : detail;
-      const issues = issueText(store.read().issues);
-      return issues.length ? `${head}\uFF5C${issues[0]}` : head;
+      const rawIssues = store.read().issues || [];
+      const fellBack = profile ? rawIssues.some((i) => String(i).split(":")[0] === "schema-version" && String(i).split(":")[1] === String(profile.id)) : false;
+      const issues = issueText(rawIssues);
+      const tail = issues.length ? `\uFF5C${issues[0]}` : "";
+      return `${head}${fellBack ? "\uFF5C\u672C\u65B9\u6848\u5DF2\u56DE\u9000\u4E3A\u9ED8\u8BA4\u53E3\u5F84" : ""}${tail}`;
     }
     function renderBar(container) {
       const context = ctx();
@@ -3816,6 +4422,71 @@ var doubanExporter = (() => {
       container.appendChild(wrap);
       return { refresh, wrap };
     }
+    function saveRun(run2, name) {
+      if (!run2 || typeof run2 !== "object") return { ok: false, reason: "no-run" };
+      try {
+        const res = store.save({ ...run2, name: String(name || "").trim() || "\u672A\u547D\u540D\u65B9\u6848" }, {
+          allowedFieldIds: fieldIds(),
+          allowedFormats: formatKeys(),
+          allowedTasks: taskKeys()
+        });
+        if (!res || res.ok === false) return res || { ok: false, reason: "unknown" };
+        changed();
+        return res;
+      } catch (error) {
+        return { ok: false, reason: "throw", message: String(error && error.message || error) };
+      }
+    }
+    function saveRunMessage(res) {
+      if (res && res.ok !== false) return `\u5DF2\u4FDD\u5B58\u65B9\u6848\u300C${res.name}\u300D`;
+      if (res && res.reason === "quota-count") return `\u65B9\u6848\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08${res.max}\uFF09`;
+      return "\u65B9\u6848\u4FDD\u5B58\u5931\u8D25\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002";
+    }
+    function createInlineSaveRow(options = {}) {
+      const container = doc.createElement("details");
+      container.setAttribute("data-dbx-inline-save-box", "1");
+      container.style.cssText = "margin-top:10px;font-size:12px;color:#666;";
+      const summary = doc.createElement("summary");
+      summary.textContent = "\u628A\u8FD9\u6B21\u7684\u52FE\u9009\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848\u2026";
+      summary.style.cssText = "cursor:pointer;color:#1d7f4f;font-size:12px;outline:none;";
+      const body = doc.createElement("div");
+      body.style.cssText = "margin-top:8px;display:flex;flex-direction:column;gap:6px;";
+      const hint = doc.createElement("div");
+      hint.textContent = "\u65B9\u6848\u4F1A\u8BB0\u4F4F\uFF1A\u5B57\u6BB5\u3001\u683C\u5F0F\u3001\u7C7B\u522B\u3001\u65F6\u95F4\u8303\u56F4\u3001\u662F\u5426\u8865\u6293\u8BE6\u60C5\u9875\u3001\u5217\u540D\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002";
+      hint.style.cssText = "color:#888;line-height:1.5;";
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.maxLength = 40;
+      input.placeholder = "\u65B9\u6848\u540D\uFF0C\u4F8B\u5982\uFF1A\u8F7B\u91CF\u5F52\u6863\uFF08\u53EA\u8981\u6807\u9898+\u8BC4\u5206\uFF0C\u51FA CSV\uFF09";
+      input.style.cssText = "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;";
+      const actions = doc.createElement("div");
+      actions.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;";
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "\u4FDD\u5B58\u4E3A\u65B9\u6848";
+      saveBtn.setAttribute("data-dbx-inline-save", "1");
+      saveBtn.style.cssText = "padding:5px 12px;border:1px solid #1d7f4f;border-radius:4px;background:#f2f9f5;color:#1d7f4f;font-size:12px;cursor:pointer;";
+      const status = doc.createElement("span");
+      status.setAttribute("data-dbx-inline-save-status", "1");
+      status.style.cssText = "font-size:12px;color:#888;";
+      saveBtn.addEventListener("click", () => {
+        const res = saveRun(typeof options.getRun === "function" ? options.getRun() : null, input.value);
+        status.textContent = saveRunMessage(res);
+        status.style.color = res && res.ok === false ? "#c0392b" : "#1d7f4f";
+        if (res && res.ok !== false) {
+          input.value = "";
+          if (options.onSaved) options.onSaved(res);
+        }
+      });
+      actions.appendChild(saveBtn);
+      actions.appendChild(status);
+      body.appendChild(hint);
+      body.appendChild(input);
+      body.appendChild(actions);
+      container.appendChild(summary);
+      container.appendChild(body);
+      return { container, status, input, saveBtn };
+    }
     function promptSaveAs(run2, onDone) {
       const input = doc.createElement("input");
       input.type = "text";
@@ -3827,7 +4498,7 @@ var doubanExporter = (() => {
       hint.textContent = "\u65B9\u6848\u4F1A\u8BB0\u4F4F\uFF1A\u5B57\u6BB5\u3001\u683C\u5F0F\u3001\u7C7B\u522B\u3001\u65F6\u95F4\u8303\u56F4\u3001\u662F\u5426\u8865\u6293\u8BE6\u60C5\u9875\u3001\u5217\u540D\u3002\u9ED8\u8BA4\u65B9\u6848\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002";
       openDialog(doc, {
         title: "\u628A\u8FD9\u6B21\u7684\u52FE\u9009\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848",
-        description: "\u53D6\u6D88\u9632\u4EC0\u4E48\u90FD\u4E0D\u6539\u3002",
+        description: "\u53D6\u6D88\u5219\u4EC0\u4E48\u90FD\u4E0D\u6539\u3002",
         contentNodes: [hint, input],
         backdrop: "none",
         actions: [
@@ -3839,18 +4510,13 @@ var doubanExporter = (() => {
             if (onDone) onDone(null);
             return;
           }
-          const res = store.save({ ...run2, name: input.value || "\u672A\u547D\u540D\u65B9\u6848" }, {
-            allowedFieldIds: fieldIds(),
-            allowedFormats: formatKeys(),
-            allowedTasks: taskKeys()
-          });
+          const res = saveRun(run2, input.value);
           if (!res || res.ok === false) {
-            notice(res && res.reason === "quota-count" ? `\u65B9\u6848\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08${res.max}\uFF09` : "\u65B9\u6848\u4FDD\u5B58\u5931\u8D25\uFF0C\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002");
+            notice(saveRunMessage(res));
             if (onDone) onDone(null);
             return;
           }
-          notice(`\u5DF2\u4FDD\u5B58\u65B9\u6848\u300C${res.name}\u300D`);
-          changed();
+          notice(saveRunMessage(res));
           if (onDone) onDone(res);
         }
       });
@@ -4074,11 +4740,1218 @@ var doubanExporter = (() => {
       openManager,
       openLabels,
       promptSaveAs,
+      saveRun,
+      saveRunMessage,
+      createInlineSaveRow,
       activePlan,
       summaryText,
       /** 导出层用：把方案变成 {fields, formats, tasks, time, enrich, columnLabels, notes} */
       planForRun: () => activePlan().plan
     };
+  }
+
+  // src/dedupe.mjs
+  function buildStatusRank() {
+    const out = {};
+    for (const media of ["book", "movie", "music"]) {
+      const table = {};
+      statusesOf(media).forEach((s, i) => {
+        table[s.label] = i + 1;
+      });
+      out[media] = Object.freeze(table);
+    }
+    return Object.freeze(out);
+  }
+  var STATUS_RANK = buildStatusRank();
+  function isStatusValidForMedia(media, status) {
+    const table = STATUS_RANK[String(media || "").toLowerCase()];
+    const value = String(status || "").trim();
+    if (!value) return true;
+    if (!table) return true;
+    return statusRank(media, value) > 0;
+  }
+  function statusRank(media, status) {
+    const m = String(media || "").toLowerCase();
+    const table = STATUS_RANK[m];
+    const value = String(status || "").trim();
+    if (!table) return -1;
+    if (Object.prototype.hasOwnProperty.call(table, value)) return table[value];
+    const norm = normalizeCollectionStatus(m, value);
+    if (!norm.known) return -1;
+    return Object.prototype.hasOwnProperty.call(table, norm.label) ? table[norm.label] : -1;
+  }
+  function subjectIdFromLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    const m = raw.match(/\/(?:subject|movie|music|book)\/(\d{5,})(?=[/?#]|$)/);
+    return m ? m[1] : "";
+  }
+  function normalizeSubjectLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    return raw.split("#")[0].split("?")[0].replace(/\/+$/, "");
+  }
+  function dedupeKey(item) {
+    if (!item) return "";
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const id = String(item.subjectId || subjectIdFromLink(item.link) || "").trim();
+    if (id) return `${media}#id:${id}`;
+    const link = normalizeSubjectLink(item.link);
+    if (link) return `${media}#url:${link}`;
+    return "";
+  }
+  function normalizeTitle(title) {
+    return String(title || "").trim().toLowerCase().replace(/[《》【】\[\]()（）"'’‘“”，,。．·、!！?？:：;;\s\-—_~]/g, "");
+  }
+  var USER_DATA_FIELDS = Object.freeze(["myRating", "comment", "markedAt", "tags", "labels", "privateNote", "status", "statusHistory"]);
+  var IDENTITY_FIELDS = Object.freeze([
+    "subjectId",
+    "title",
+    "originalTitle",
+    "link",
+    "isbn",
+    "identifier",
+    "publisherOrStudio",
+    "binding",
+    "edition",
+    "year",
+    "dateText",
+    "medium",
+    "discCount",
+    "media"
+  ]);
+  var DESCRIPTIVE_FIELDS = Object.freeze([
+    "creators",
+    "author",
+    "director",
+    "writers",
+    "casts",
+    "artist",
+    "album",
+    "label",
+    "countryOrRegion",
+    "doubanRating",
+    "ratingCount",
+    "price",
+    "pages",
+    "series",
+    "subtitle",
+    "genre",
+    "summary",
+    "intro",
+    "cover",
+    "language",
+    "imdb",
+    "awards",
+    "trackList",
+    "rawInfo",
+    "fetchError"
+  ]);
+  var VERSION_FIELDS = Object.freeze({
+    book: Object.freeze(["subjectId", "isbn", "publisherOrStudio", "year", "dateText", "edition", "binding", "author", "creators", "originalTitle"]),
+    movie: Object.freeze(["subjectId", "originalTitle", "title", "director", "year", "dateText", "countryOrRegion"]),
+    music: Object.freeze(["subjectId", "artist", "creators", "album", "title", "year", "dateText", "label", "publisherOrStudio", "medium", "discCount"])
+  });
+  function versionKey(item) {
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const fields = VERSION_FIELDS[media] || [];
+    const parts = [];
+    for (const field of fields) {
+      const raw = item && item[field];
+      const value = Array.isArray(raw) ? raw.join("|") : String(raw === void 0 || raw === null ? "" : raw).trim();
+      if (value) parts.push(`${field}=${value.slice(0, 80)}`);
+    }
+    return parts.join(";");
+  }
+  function versionConflict(a, b) {
+    const media = String(resolveItemMediaType(a) || resolveItemMediaType(b) || "").toLowerCase();
+    const out = [];
+    for (const field of VERSION_FIELDS[media] || []) {
+      if (field === "subjectId") continue;
+      const x = String(a && a[field] || "").trim();
+      const y = String(b && b[field] || "").trim();
+      if (x && y && x !== y && !isVersionFieldCompatible(field, x, y)) out.push({ field, values: [x.slice(0, 80), y.slice(0, 80)] });
+    }
+    return out;
+  }
+  function isVersionFieldCompatible(field, a, b) {
+    if (field === "year" || field === "dateText") {
+      const ya = String(a).match(/\d{4}/);
+      const yb = String(b).match(/\d{4}/);
+      return !!(ya && yb && ya[0] === yb[0]);
+    }
+    return false;
+  }
+  function isEmpty(value) {
+    return value === void 0 || value === null || String(value).trim() === "";
+  }
+  function canMergeById(a, b) {
+    const idA = String(a && a.subjectId || "").trim();
+    const idB = String(b && b.subjectId || "").trim();
+    if (idA && idB) return idA === idB ? { ok: true } : { ok: false, reason: "different-subject-id", values: [idA, idB] };
+    const linkA = normalizeSubjectLink(a && a.link || "");
+    const linkB = normalizeSubjectLink(b && b.link || "");
+    if (linkA && linkB) return linkA === linkB ? { ok: true } : { ok: false, reason: "different-link", values: [linkA, linkB] };
+    if (!idA && !linkA) return { ok: false, reason: "missing-key-left" };
+    if (!idB && !linkB) return { ok: false, reason: "missing-key-right" };
+    return { ok: true };
+  }
+  function stampOf(item) {
+    return Date.parse(String(item && (item.updatedAt || item.timestamp || item.markedAt) || "")) || 0;
+  }
+  function metadataTrust(existing, incoming) {
+    const rankA = fetchStatusRank(existing && existing.fetchStatus);
+    const rankB = fetchStatusRank(incoming && incoming.fetchStatus);
+    if (rankA !== rankB) return rankB > rankA ? 1 : -1;
+    const tA = stampOf(existing);
+    const tB = stampOf(incoming);
+    if (tA !== tB) return tB > tA ? 1 : -1;
+    return 0;
+  }
+  function mergeSameIdItem(existing, incoming) {
+    const guard = canMergeById(existing, incoming);
+    if (!guard.ok) {
+      return {
+        item: existing,
+        rejected: true,
+        conflicts: [
+          {
+            kind: "merge-rejected",
+            media: String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase(),
+            subjectId: existing.subjectId || incoming.subjectId || "",
+            title: existing.title || incoming.title || "",
+            values: [existing.subjectId || existing.link || "(\u65E0ID)", incoming.subjectId || incoming.link || "(\u65E0ID)"],
+            decision: "kept-separate",
+            rule: guard.reason
+          }
+        ]
+      };
+    }
+    const media = String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase();
+    const conflicts = [];
+    const keepRank = fetchStatusRank(existing.fetchStatus);
+    const inRank = fetchStatusRank(incoming.fetchStatus);
+    const winner = inRank > keepRank ? incoming : existing;
+    const loser = winner === incoming ? existing : incoming;
+    const trust = metadataTrust(existing, incoming);
+    const merged = { ...loser, ...pruneEmpty(winner) };
+    merged.media = media || merged.media;
+    for (const violation of versionConflict(existing, incoming)) {
+      conflicts.push({
+        kind: "version",
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: violation.values,
+        decision: String(existing[violation.field] ?? incoming[violation.field] ?? ""),
+        rule: "identity-keep-existing-needs-review",
+        field: violation.field
+      });
+    }
+    merged.fetchStatus = normalizeFetchStatus(winner.fetchStatus);
+    if (merged.fetchStatus === "completed") {
+      merged.fetchError = "";
+    } else {
+      merged.fetchError = winner.fetchError || loser.fetchError || merged.fetchError || "";
+    }
+    merged.fetchAttempts = Math.max(Number(existing.fetchAttempts) || 0, Number(incoming.fetchAttempts) || 0);
+    const rankA = statusRank(media, existing.status);
+    const rankB = statusRank(media, incoming.status);
+    const normA = normalizeCollectionStatus(media, existing.status);
+    const normB = normalizeCollectionStatus(media, incoming.status);
+    if (!normA.known && String(existing.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: existing.subjectId || "", title: existing.title || "", values: [existing.status, ""], decision: existing.status, rule: "keep-as-is-unrecognized" });
+    }
+    if (!normB.known && String(incoming.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: incoming.subjectId || "", title: incoming.title || "", values: ["", incoming.status], decision: incoming.status, rule: "keep-as-is-unrecognized" });
+    }
+    if (rankA >= 0 && rankB >= 0 && existing.status !== incoming.status) {
+      merged.status = rankB > rankA ? incoming.status : existing.status;
+      conflicts.push({
+        kind: "status",
+        media,
+        subjectId: existing.subjectId || incoming.subjectId || "",
+        title: existing.title || incoming.title || "",
+        values: [existing.status, incoming.status],
+        decision: merged.status,
+        rule: "terminal-status-wins"
+      });
+    } else if (rankB > rankA && !isEmpty(incoming.status)) {
+      merged.status = incoming.status;
+    } else if (isEmpty(merged.status)) {
+      merged.status = existing.status || incoming.status || "";
+    }
+    let history = [];
+    for (const h of [...asArray(existing.statusHistory), ...asArray(incoming.statusHistory)]) {
+      if (h && h.status && !history.some((x) => x.status === h.status)) history.push(h);
+    }
+    history = history.sort((x, y) => (stampFromString(x.seenAt) || 0) - (stampFromString(y.seenAt) || 0));
+    for (const st of [existing.status, incoming.status]) {
+      if (String(st || "").trim() && !history.some((h) => h.status === st)) history.push({ status: st, seenAt: existing.markedAt || incoming.markedAt || "" });
+    }
+    if (history.length) merged.statusHistory = history;
+    for (const field of USER_DATA_FIELDS) {
+      if (field === "status" || field === "statusHistory") continue;
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (sameValue(a, b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (field === "markedAt") {
+        const ta = Date.parse(String(a)) || Infinity;
+        const tb = Date.parse(String(b)) || Infinity;
+        merged[field] = tb < ta ? b : a;
+        conflicts.push({
+          kind: "markedAt",
+          media,
+          subjectId: merged.subjectId || "",
+          title: merged.title || "",
+          values: [a, b],
+          decision: merged[field],
+          rule: "earliest-mark-wins"
+        });
+        continue;
+      }
+      merged[field] = a;
+      conflicts.push({
+        kind: field,
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: [a, b],
+        decision: a,
+        rule: "user-data-keep-existing-needs-review"
+      });
+    }
+    for (const field of IDENTITY_FIELDS) {
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        conflicts.push({ kind: "identity", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: ["", b], decision: b, rule: "fill-empty" });
+        continue;
+      }
+      if (!isEmpty(a)) merged[field] = a;
+      if (isEmpty(merged[field])) merged[field] = winner[field] ?? "";
+    }
+    for (const field of DESCRIPTIVE_FIELDS) {
+      if (field === "fetchError") continue;
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (sameValue(a, b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (trust > 0) {
+        merged[field] = b;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: b, rule: "fresher-more-credible-wins" });
+      } else if (trust < 0) {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "fresher-more-credible-wins" });
+      } else {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "equal-credibility-keep-existing-needs-review" });
+      }
+    }
+    if (isEmpty(merged.cover)) merged.cover = existing.cover || incoming.cover || "";
+    if (isEmpty(merged.link)) merged.link = existing.link || incoming.link || "";
+    if (merged.link) merged.link = String(merged.link).split("#")[0];
+    if (isEmpty(merged.title)) merged.title = existing.title || incoming.title || "";
+    const sources = [
+      ...asArray(existing.dedupeMergedFrom),
+      ...asArray(incoming.dedupeMergedFrom),
+      existing.source,
+      incoming.source
+    ].filter(Boolean);
+    merged.dedupeMergedFrom = [...new Set(sources)];
+    return { item: merged, conflicts, rejected: false };
+  }
+  function stampFromString(value) {
+    return Date.parse(String(value || "")) || 0;
+  }
+  function sameValue(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return asArray(a).map(String).join("|") === asArray(b).map(String).join("|");
+    }
+    if (a && typeof a === "object") return JSON.stringify(a) === JSON.stringify(b);
+    return String(a).trim() === String(b).trim();
+  }
+  function asArray(v) {
+    return Array.isArray(v) ? v : v ? [v] : [];
+  }
+  function pruneEmpty(obj) {
+    const out = {};
+    for (const [k, v] of Object.entries(obj || {})) if (!isEmpty(v)) out[k] = v;
+    return out;
+  }
+  function dedupeItems(items) {
+    const byKey = /* @__PURE__ */ new Map();
+    const anon = [];
+    const conflicts = [];
+    const mergeTally = /* @__PURE__ */ new Map();
+    let mergedCount = 0;
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const item = { ...raw };
+      if (!item.subjectId && item.link) {
+        const id = subjectIdFromLink(item.link);
+        if (id) item.subjectId = id;
+      }
+      const key = dedupeKey(item);
+      if (!key) {
+        anon.push(item);
+        continue;
+      }
+      if (!byKey.has(key)) {
+        byKey.set(key, item);
+        continue;
+      }
+      const prev = byKey.get(key);
+      const { item: merged, conflicts: c } = mergeSameIdItem(prev, item);
+      byKey.set(key, merged);
+      conflicts.push(...c);
+      mergedCount += 1;
+      const tally = mergeTally.get(key) || { count: 1, media: "", title: "", subjectId: "", statuses: [], sources: [] };
+      tally.count += 1;
+      tally.media = merged.media || tally.media;
+      tally.title = merged.title || tally.title;
+      tally.subjectId = merged.subjectId || tally.subjectId;
+      tally.statuses.push(prev.status, item.status);
+      tally.sources.push(...merged.dedupeMergedFrom || []);
+      tally.versionKey = versionKey(merged);
+      mergeTally.set(key, tally);
+    }
+    const kept = [...byKey.values(), ...anon];
+    const titleGroups = /* @__PURE__ */ new Map();
+    for (const item of kept) {
+      const t = normalizeTitle(item.title);
+      if (!t) continue;
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      const gk = `${media}|${t}`;
+      if (!titleGroups.has(gk)) titleGroups.set(gk, []);
+      titleGroups.get(gk).push(item);
+    }
+    const sameTitleGroups = [...titleGroups.values()].filter((g) => g.length > 1).map((g) => ({
+      media: String(resolveItemMediaType(g[0]) || "").toLowerCase(),
+      title: g[0].title,
+      subjectIds: g.map((x) => x.subjectId || "(\u65E0ID)"),
+      links: g.map((x) => x.link || ""),
+      statuses: g.map((x) => x.status || ""),
+      fetchStatuses: g.map((x) => normalizeFetchStatus(x.fetchStatus)),
+      markedAt: g.map((x) => x.markedAt || ""),
+      action: "kept-separate",
+      reason: "Subject ID \u4E0D\u540C\uFF1A\u53EF\u80FD\u662F\u4E0D\u540C\u7248\u672C/\u8BD1\u540D\uFF0C\u811A\u672C\u4E0D\u6309\u6807\u9898\u731C\u6D4B\u5408\u5E76"
+    }));
+    const statusViolations = [];
+    for (const item of kept) {
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      if (!isStatusValidForMedia(media, item.status)) {
+        statusViolations.push({
+          media,
+          subjectId: item.subjectId || "",
+          title: item.title || "",
+          status: item.status,
+          // 报告只列标准状态词（别名不算"允许值"，否则清单看不懂）
+          allowed: statusLabelsOf(media)
+        });
+      }
+    }
+    const mergedGroups = [...mergeTally.entries()].map(([key, t]) => ({
+      key,
+      subjectId: t.subjectId,
+      title: t.title,
+      media: t.media,
+      mergedTimes: t.count - 1,
+      sources: [...new Set(t.sources.filter(Boolean))],
+      seenStatuses: [...new Set(t.statuses.filter(Boolean))],
+      status: t.statuses[t.statuses.length - 1] || "",
+      fetchStatus: normalizeFetchStatus(byKey.get(key) && byKey.get(key).fetchStatus)
+    }));
+    return {
+      items: kept,
+      report: {
+        inputCount: (items || []).length,
+        outputCount: kept.length,
+        mergedCount,
+        mergedGroups,
+        conflicts,
+        sameTitleGroups,
+        statusViolations,
+        unkeyedKept: anon.length
+      }
+    };
+  }
+  function renderDedupeReport(report, options = {}) {
+    const lines = [];
+    lines.push(`# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A \xB7 ${options.scope || "\u672C\u6B21\u5BFC\u51FA"}`);
+    lines.push("");
+    lines.push("- \u552F\u4E00\u952E\uFF1A`\u5A92\u4F53\u7C7B\u578B + Subject ID`\uFF08\u65E0 ID \u65F6\u9000\u5230\u89C4\u8303\u5316\u7684\u8C46\u74E3\u94FE\u63A5\uFF09\uFF1B**\u6807\u9898\u6C38\u4E0D\u53C2\u4E0E\u5408\u5E76**\u3002");
+    lines.push('- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F / \u6807\u7B7E\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF0C\u4E5F\u4E0D\u4F1A\u88AB"\u66F4\u65B0\u7684\u4E00\u6B21\u6293\u53D6"\u6539\u5199\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002');
+    lines.push("- \u8EAB\u4EFD/\u7248\u672C\u5B57\u6BB5\uFF08ISBN / \u51FA\u7248\u793E / \u88C5\u5E27 / \u7248\u6B21 / \u539F\u4F5C\u540D / \u5E74\u4EFD / \u4ECB\u8D28 / \u5531\u7247\u6570\uFF09\u53EA\u586B\u7A7A\u3001\u4E0D\u8986\u76D6\uFF1A\u540C\u4E00\u6761\u76EE\u4E24\u4FA7\u6253\u67B6\uFF0C\u901A\u5E38\u662F\u89E3\u6790\u4E32\u4E86\u6761\u76EE\uFF0C\u5B81\u53EF\u7559\u65E7\u503C\u4E5F\u8981\u62A5\u8B66\u3002");
+    lines.push("- \u63CF\u8FF0\u6027\u5143\u6570\u636E\uFF08\u7B80\u4ECB / \u8C46\u74E3\u8BC4\u5206 / \u5C01\u9762 / \u5BFC\u6F14\u4E3B\u6F14 / \u7C7B\u578B\u2026\uFF09\u5141\u8BB8\u88AB**\u66F4\u53EF\u4FE1\u7684\u4E00\u6B21\u6293\u53D6**\u4FEE\u6B63\uFF1A\u6293\u53D6\u72B6\u6001\u66F4\u9AD8\u3001\u6216\u540C\u7EA7\u4F46\u65F6\u95F4\u66F4\u65B0\u7684\u4E00\u65B9\u80DC\u51FA\uFF0C\u6BCF\u6B21\u8986\u76D6\u90FD\u8BB0\u8FDB\u4E0B\u8868\u3002");
+    lines.push("");
+    lines.push(
+      `\u8F93\u5165 ${report.inputCount} \u6761 \u2192 \u8F93\u51FA ${report.outputCount} \u6761\uFF1B\u540C ID \u5408\u5E76 ${report.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${report.sameTitleGroups.length} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${report.conflicts.length} \u9879\uFF1B\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3 ${report.statusViolations.length} \u6761\uFF1B\u65E0 ID \u65E0\u94FE\u63A5\uFF08\u539F\u6837\u4FDD\u7559\uFF09${report.unkeyedKept} \u6761\u3002`
+    );
+    lines.push("");
+    if (report.mergedGroups.length) {
+      lines.push("## \u5DF2\u5408\u5E76\u7684\u540C ID \u6761\u76EE");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 | \u7248\u672C\u6307\u7EB9 |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+      for (const g of report.mergedGroups) {
+        lines.push(
+          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} | ${cell(g.versionKey)} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.conflicts.length) {
+      lines.push("## \u5F85\u4EBA\u5DE5\u88C1\u5B9A\uFF08\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u540C\uFF09");
+      lines.push("");
+      lines.push("| \u5B57\u6BB5 | \u5A92\u4F53 | \u6807\u9898 | \u51B2\u7A81\u503C | \u672C\u6B21\u91C7\u7528 | \u89C4\u5219 |");
+      lines.push("| --- | --- | --- | --- | --- | --- |");
+      for (const c of report.conflicts) {
+        lines.push(
+          `| ${c.kind} | ${c.media} | ${cell(c.title)} | ${cell((c.values || []).join(" \u2194 "))} | ${cell(String(c.decision ?? ""))} | ${c.rule} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.sameTitleGroups.length) {
+      lines.push("## \u540C\u540D\u4F46 Subject ID \u4E0D\u540C\uFF08**\u6309\u8BBE\u8BA1\u4FDD\u7559\u591A\u6761**\uFF09");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406\uFF08\u4E3A\u4EC0\u4E48\u7559\u591A\u6761\uFF09 |");
+      lines.push("| --- | --- | --- | --- | --- |");
+      for (const g of report.sameTitleGroups) {
+        lines.push(
+          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action}\uFF1A${cell(g.reason)} |`
+        );
+      }
+      lines.push("");
+      lines.push("\u8C46\u74E3\u4E0A\u540C\u540D\u6761\u76EE\u5F80\u5F80\u662F\u4E0D\u540C\u7248\u672C\uFF08\u7CBE\u88C5/\u5E73\u88C5/\u4E0D\u540C\u5E74\u4EE3\u8868\u8FF0/\u4E0D\u540C\u8BD1\u540D\uFF09\u3002\u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u731C\uFF0C\u786E\u8BA4\u662F\u540C\u4E00\u90E8\u4F5C\u54C1\u8BF7\u5728 Notion \u91CC\u624B\u52A8\u5408\u5E76\uFF0C\u6216\u544A\u8BC9\u6211\u6309\u4F60\u7684\u89C4\u5219\u52A0\u4E00\u6761\u767D\u540D\u5355\u3002");
+      lines.push("");
+    }
+    if (report.statusViolations.length) {
+      lines.push("## \u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\uFF08\u72B6\u6001\u8BCD\u4E0D\u5C5E\u4E8E\u8BE5\u5A92\u4F53\uFF0C\u5DF2\u539F\u6837\u4FDD\u7559\u5E76\u5217\u51FA\uFF09");
+      lines.push("");
+      for (const v of report.statusViolations) {
+        lines.push(`- ${v.media}\xB7${cell(v.title)}\uFF08${v.subjectId}\uFF09\u72B6\u6001\u300C${v.status}\u300D\u4E0D\u5728 ${v.allowed.join("/")} \u4E4B\u5185`);
+      }
+      lines.push("");
+    }
+    if (!report.mergedGroups.length && !report.conflicts.length && !report.sameTitleGroups.length && !report.statusViolations.length) {
+      lines.push("\u672C\u6B21\u672A\u53D1\u73B0\u91CD\u590D\u3001\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002");
+    }
+    return lines.join("\n");
+  }
+  function cell(text) {
+    return String(text === void 0 || text === null ? "" : text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+  }
+
+  // src/diagnostic-privacy.mjs
+  var PERSONAL_BODY_MARKERS = [
+    'id="link-report"',
+    'class="note"',
+    'property="og:description"',
+    'class="user-react"',
+    'id="content-note"',
+    'class="status-content"'
+  ];
+  function redactSensitive(html, options = {}) {
+    const now = options.now || /* @__PURE__ */ new Date();
+    let text = String(html === void 0 || html === null ? "" : html);
+    const redactions = [];
+    const bump = (type, count) => {
+      if (count > 0) redactions.push({ type, count });
+    };
+    const replaceAll = (re, build, type) => {
+      let count = 0;
+      text = text.replace(re, (match, ...rest) => {
+        count += 1;
+        return build(match, rest);
+      });
+      bump(type, count);
+    };
+    replaceAll(
+      /\bdbcl2\s*=\s*"?[^"<>\r\n]{4,}"?/gi,
+      () => "dbcl2=[\u5DF2\u79FB\u9664]",
+      "cookie"
+    );
+    replaceAll(/\bbid\s*=\s*"?[A-Za-z0-9+/=_-]{8,}"?/gi, () => "bid=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(/\bck\s*=\s*"?[A-Za-z0-9+/=_-]{6,}"?/gi, () => "ck=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(/\bll\s*=\s*"?%22\d{4,6}%22"?/gi, () => "ll=[\u5DF2\u79FB\u9664]", "cookie");
+    replaceAll(
+      /\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-xsrf-token|csrf[-_]?token)\s*[:=]\s*[^\r\n<]{4,}/gi,
+      (match, name) => `${String(name)}=[\u5DF2\u79FB\u9664]`,
+      "credential"
+    );
+    replaceAll(/\bbearer\s+[A-Za-z0-9._-]{16,}/gi, () => "Bearer [\u5DF2\u79FB\u9664]", "credential");
+    replaceAll(/1[3-9]\d{9}/g, () => "[\u5DF2\u8131\u654F:\u624B\u673A\u53F7]", "phone");
+    replaceAll(/[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}/g, () => "[\u5DF2\u8131\u654F:\u90AE\u7BB1]", "email");
+    replaceAll(
+      /<span[^>]*class="allstar\d\d"[^>]*title="[^"]*我[^"]*"[^>]*>[\s\S]{0,80}?<\/span>/gi,
+      () => '<span class="allstar">[\u5DF2\u8131\u654F:\u6211\u7684\u661F\u7EA7]</span>',
+      "my-rating-stars"
+    );
+    replaceAll(/(?:我的评分|我打过|我的标记)\s*[:：]?\s*[0-9.]{1,4}/g, () => "\u6211\u7684\u8BC4\u5206:[\u5DF2\u8131\u654F]", "my-rating");
+    replaceAll(/<div[^>]*class="short_comment"[^>]*>[\s\S]{0,600}?<\/div>/gi, () => '<div class="short_comment">[\u5DF2\u8131\u654F:\u6211\u7684\u77ED\u8BC4]</div>', "my-comment");
+    replaceAll(
+      /douban_media_export_state:[^\s"',;)<>]+/g,
+      (match) => `[\u5DF2\u8131\u654F:\u5B58\u6863\u952E ${hashKey(match.slice("douban_media_export_state:".length))}]`,
+      "state-key"
+    );
+    return { text, redactions, collectedAt: now.toISOString() };
+  }
+  function hashKey(value) {
+    const text = String(value || "");
+    let h = 5381;
+    for (let i = 0; i < text.length; i += 1) h = (h << 5) + h + text.charCodeAt(i) >>> 0;
+    return h.toString(36);
+  }
+  function looksLikePersonalBodyPage(html) {
+    const text = String(html || "");
+    return PERSONAL_BODY_MARKERS.some((marker) => text.includes(marker));
+  }
+  function stripPersonalBodies(html) {
+    let text = String(html || "");
+    const before = text.length;
+    text = text.replace(/<div[^>]+id="link-report"[\s\S]*?<\/div>\s*(?=<)/gi, '<div id="link-report">[\u65E5\u8BB0\u6B63\u6587\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]</div>').replace(/<div[^>]+class="status-content"[\s\S]*?<\/div>/gi, '<div class="status-content">[\u5E7F\u64AD\u6B63\u6587\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]</div>').replace(/<meta[^>]+property="og:description"[^>]*>/gi, '<meta property="og:description" content="[\u6B63\u6587\u6458\u8981\u5DF2\u6309\u9690\u79C1\u8BBE\u7F6E\u79FB\u9664]"/>');
+    return { text, removed: text.length !== before };
+  }
+  function buildDiagnosticDisclosure(input = {}) {
+    const samples = input.samples || [];
+    const lines = [];
+    lines.push("\u8C46\u74E3\u5BFC\u51FA\u5DE5\u5177 \xB7 \u8BCA\u65AD\u5305");
+    lines.push("");
+    lines.push(`\u7248\u672C\uFF1A${input.version || ""}`);
+    lines.push(`\u751F\u6210\u65F6\u95F4\uFF1A${input.collectedAt || ""}`);
+    lines.push(`\u5F53\u524D\u9875\u9762\uFF1A${input.pageUrl || ""}`);
+    lines.push(`\u6D4F\u89C8\u5668\uFF1A${input.userAgent || ""}`);
+    lines.push("");
+    lines.push("\u8FD9\u4E2A\u5305\u662F\u7528\u6765\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u7684\u3002");
+    lines.push("");
+    lines.push("\u5305\u5185\u5185\u5BB9\uFF1A");
+    lines.push("\xB7 README.txt         \u2014\u2014 \u672C\u8BF4\u660E");
+    lines.push("\xB7 summary.json       \u2014\u2014 \u6837\u672C\u6E05\u5355\u3001\u672C\u5730\u5B58\u6863\u6982\u51B5\uFF08\u53EA\u6709\u6761\u6570\u4E0E\u4F53\u79EF\uFF0C\u4E0D\u542B\u6761\u76EE\u5185\u5BB9\uFF09");
+    lines.push("\xB7 this-page.html     \u2014\u2014 \u70B9\u6309\u94AE\u65F6\u6240\u5728\u9875\u9762\u7684 HTML\uFF08\u5DF2\u6309\u4E0B\u8FF0\u89C4\u5219\u8131\u654F\uFF09");
+    lines.push("\xB7 samples/NN-*.html  \u2014\u2014 \u672C\u8F6E\u6293\u53D6\u62FF\u5230\u7684\u5217\u8868\u9875/\u8BE6\u60C5\u9875 HTML\uFF08\u5DF2\u8131\u654F\uFF09");
+    lines.push("");
+    lines.push("\u9690\u79C1\u5904\u7406\uFF08\u6BCF\u6B21\u751F\u6210\u90FD\u505A\u4E86\uFF0C\u4E0D\u9700\u8981\u4F60\u786E\u8BA4\uFF09\uFF1A");
+    lines.push("\xB7 \u4E0D\u542B Cookie\u3001dbcl2\u3001bid\u3001ck\u3001Authorization \u7B49\u4EFB\u4F55\u767B\u5F55\u51ED\u636E \u2014\u2014 \u811A\u672C\u672C\u8EAB\u4E5F\u4E0D\u628A\u8FD9\u4E9B\u5199\u8FDB\u5305\uFF1B");
+    lines.push(`\xB7 \u9875\u9762 HTML \u91CC\u7684\u624B\u673A\u53F7/\u90AE\u7BB1\u5DF2\u66FF\u6362\u4E3A\u5360\u4F4D\u7B26\uFF1B\u4E2A\u4EBA\u8BC4\u5206\u4E0E\u77ED\u8BC4\u6807\u8BB0\u4E3A [\u5DF2\u8131\u654F:\u2026]\uFF1B`);
+    lines.push("\xB7 \u5B58\u6863\u952E\uFF08\u542B\u8C46\u74E3\u7528\u6237\u540D\uFF09\u66FF\u6362\u4E3A\u77ED\u6307\u7EB9\u3002");
+    lines.push("");
+    if (input.includePersonalBodies) {
+      lines.push("\u26A0 \u4F60\u52FE\u9009\u4E86\u300C\u5305\u542B\u65E5\u8BB0/\u5E7F\u64AD\u6B63\u6587\u300D\uFF1A\u6837\u672C\u91CC\u7684\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u6B63\u6587**\u539F\u6837\u4FDD\u7559**\u3002");
+      lines.push("  \u8FD9\u4E9B\u662F\u4F60\u7684\u4E2A\u4EBA\u521B\u4F5C\uFF0C\u53D1\u7ED9\u522B\u4EBA\u524D\u8BF7\u81EA\u5DF1\u786E\u8BA4\u53EF\u4EE5\u5171\u4EAB\u3002");
+    } else {
+      lines.push("\xB7 \u65E5\u8BB0\u4E0E\u5E7F\u64AD\u7684\u6B63\u6587\u5DF2\u4ECE\u6837\u672C\u4E2D\u79FB\u9664\uFF08\u9ED8\u8BA4\uFF09\u3002\u8981\u4FDD\u7559\u8BF7\u5728\u751F\u6210\u5BF9\u8BDD\u6846\u91CC\u52FE\u9009\u3002");
+    }
+    lines.push("");
+    lines.push(`\u6837\u672C\u6570\u91CF\uFF1A${samples.length} \u4EFD\uFF08\u4E0A\u9650 ${input.sampleLimit} \u4EFD\uFF0C\u5355\u4EFD\u4E0A\u9650 ${input.sampleByteLimit} \u5B57\u7B26\uFF0C\u8D85\u51FA\u5373\u622A\u65AD\u5E76\u5728 summary.json \u6807 truncated\uFF09\u3002`);
+    lines.push("\u9664\u4E0A\u8FF0\u5185\u5BB9\u5916\uFF0C\u5305\u91CC\u6CA1\u6709\u522B\u7684\u6587\u4EF6\uFF1B\u811A\u672C\u6CA1\u6709\u628A\u4EFB\u4F55\u4E1C\u897F\u4E0A\u4F20\u5230\u4EFB\u4F55\u5730\u65B9\u3002");
+    return `${lines.join("\n")}
+`;
+  }
+  function buildPrivacyStamp({ redactions = [], includePersonalBodies = false, samples = [], limits = {} }) {
+    const total = {};
+    for (const r of redactions) total[r.type] = (total[r.type] || 0) + r.count;
+    return {
+      version: 1,
+      userTriggered: true,
+      credentialsIncluded: false,
+      personalBodiesIncluded: Boolean(includePersonalBodies),
+      redactedTypes: total,
+      sampleCount: samples.length,
+      sampleCountLimit: Number(limits.count) || 0,
+      sampleByteLimit: Number(limits.bytes) || 0,
+      truncatedSamples: samples.filter((s) => s && s.truncated).length,
+      archiveContents: "counts only\uFF08\u6761\u6570/\u4F53\u79EF/\u635F\u574F\u6570\uFF09\uFF0C\u4E0D\u542B\u6761\u76EE\u5B57\u6BB5"
+    };
+  }
+
+  // src/notion-schema.mjs
+  var KNOWN_IDS = new Set([
+    ...FIELD_SCHEMA,
+    ...NOTE_FIELD_SCHEMA,
+    ...BROADCAST_FIELD_SCHEMA
+  ].map((f) => f.id));
+  var TECHNICAL_FIELD_IDS = ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "rawInfo"];
+  var DIARY_BANNED_FIELD_IDS = [
+    "creators",
+    "author",
+    "countryOrRegion",
+    "doubanRating",
+    "myRating",
+    "identifier",
+    "publisherOrStudio",
+    "price",
+    "year",
+    "genre",
+    "dateText",
+    "cover",
+    "mediaType",
+    "status",
+    // 第 9 轮新拆出的角色/版本字段同样是"媒体的"，日记库里一概不许出现
+    "director",
+    "writers",
+    "casts",
+    "imdb",
+    "binding",
+    "pages",
+    "series",
+    "edition",
+    "medium",
+    "discCount"
+  ];
+  var NOTION_SCHEMAS = {
+    book: {
+      database: "\u8C46\u74E3\u4E66\u7C4D",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u4E66\u7C4D", type: "table", fields: ["title", "status", "myRating", "doubanRating", "author", "pubYear", "publisher"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "author", "myRating", "status"] },
+        { name: "\u60F3\u8BFB", type: "table", filter: { field: "status", equals: "\u60F3\u8BFB" }, fields: ["title", "author", "doubanRating", "link"] },
+        { name: "\u5728\u8BFB", type: "table", filter: { field: "status", equals: "\u5728\u8BFB" }, fields: ["title", "author", "myRating", "markedAt", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        { name: "\u9605\u8BFB\u72B6\u6001", id: "status", required: true },
+        { name: "\u4F5C\u8005", id: "creators" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u51FA\u7248\u793E", id: "publisherOrStudio" },
+        { name: "\u51FA\u7248\u65E5\u671F", id: "dateText" },
+        { name: "\u51FA\u7248\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "ISBN", id: "identifier" },
+        { name: "\u539F\u4F5C\u540D", id: "originalTitle" },
+        { name: "\u88C5\u5E27", id: "binding" },
+        { name: "\u9875\u6570", id: "pages" },
+        { name: "\u4E1B\u4E66", id: "series" },
+        { name: "\u5185\u5BB9\u7B80\u4ECB", id: "summary" },
+        { name: "\u5C01\u9762", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        // 真实存在但本轮没做：书页有 `summary-rating`（评分人数），解析器还没接。
+        { name: "\u8BC4\u5206\u4EBA\u6570", id: "ratingCount", available: false, reason: "\u4E66\u9875\u6709\u8BC4\u5206\u4EBA\u6570\uFF0C\u4F46\u89E3\u6790\u5668\u672C\u8F6E\u672A\u63A5\u5165\uFF1B\u4E0D\u7528\u4F30\u7B97\u503C\u4EE3\u66FF" }
+      ]
+    },
+    movie: {
+      database: "\u8C46\u74E3\u5F71\u89C6",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u5F71\u89C6", type: "table", fields: ["title", "status", "myRating", "doubanRating", "director", "casts", "year", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u6D77\u62A5\u5899", type: "gallery", cover: "cover", fields: ["title", "director", "myRating", "status"] },
+        { name: "\u60F3\u770B", type: "table", filter: { field: "status", equals: "\u60F3\u770B" }, fields: ["title", "director", "doubanRating", "link"] },
+        { name: "\u5728\u770B", type: "table", filter: { field: "status", equals: "\u5728\u770B" }, fields: ["title", "director", "myRating", "markedAt", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        { name: "\u89C2\u770B\u72B6\u6001", id: "status", required: true },
+        // 导演/编剧/主演：解析器目前只给出笼统的"创作者"，拆三个角色要等真实页面样本确认选择器
+        // 第 9 轮：三个角色各自取 #info 里独立的 `<span class="pl">`，
+        // 不再把导演塞进「创作者」让"编剧=导演、主演=空"。
+        { name: "\u5BFC\u6F14", id: "director", role: "director" },
+        { name: "\u7F16\u5267", id: "writers", role: "writer" },
+        { name: "\u4E3B\u6F14", id: "casts", role: "cast" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u4E0A\u6620\u65E5\u671F", id: "dateText" },
+        { name: "\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "\u5236\u7247\u56FD\u5BB6/\u5730\u533A", id: "countryOrRegion" },
+        { name: "\u7C7B\u578B", id: "genre" },
+        { name: "\u8BED\u8A00", id: "language" },
+        { name: "IMDb", id: "imdb" },
+        { name: "\u5185\u5BB9\u7B80\u4ECB", id: "summary" },
+        { name: "\u6D77\u62A5", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        { name: "\u83B7\u5956\u8BB0\u5F55", id: "awards", available: false, reason: "\u5728 /movie/xxx/awards \u5B50\u9875\uFF0C\u9700\u8981\u53E6\u4E00\u6B21\u8BF7\u6C42\u4E0E\u65B0\u7684\u89E3\u6790\u5206\u652F" }
+      ]
+    },
+    music: {
+      database: "\u8C46\u74E3\u97F3\u4E50",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u97F3\u4E50", type: "table", fields: ["title", "status", "myRating", "doubanRating", "artist", "publishDate", "genre"], sorts: [{ field: "markedAt", direction: "desc" }] },
+        { name: "\u5C01\u9762\u5899", type: "gallery", cover: "cover", fields: ["title", "artist", "myRating", "status"] },
+        { name: "\u60F3\u542C", type: "table", filter: { field: "status", equals: "\u60F3\u542C" }, fields: ["title", "artist", "doubanRating", "link"] },
+        { name: "\u5728\u542C", type: "table", filter: { field: "status", equals: "\u5728\u542C" }, fields: ["title", "artist", "myRating", "markedAt", "link"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "encodingStatus", "markedAt"] }
+      ],
+      fields: [
+        { name: "\u4E13\u8F91\u540D\u79F0", id: "title", required: true },
+        { name: "\u6536\u542C\u72B6\u6001", id: "status", required: true },
+        { name: "\u827A\u672F\u5BB6/\u8868\u6F14\u8005", id: "creators" },
+        { name: "\u8C46\u74E3\u8BC4\u5206", id: "doubanRating", type: "number" },
+        { name: "\u6211\u7684\u8BC4\u5206", id: "myRating", type: "number" },
+        { name: "\u5531\u7247\u5382\u724C", id: "publisherOrStudio" },
+        { name: "\u53D1\u884C\u65E5\u671F", id: "dateText" },
+        { name: "\u53D1\u884C\u5E74\u4EFD", id: "year", type: "number" },
+        { name: "\u5531\u7247\u56FD\u5BB6/\u5730\u533A", id: "countryOrRegion" },
+        { name: "\u6D41\u6D3E", id: "genre" },
+        { name: "\u4ECB\u8D28", id: "medium" },
+        { name: "\u5531\u7247\u6570", id: "discCount" },
+        { name: "\u6761\u5F62\u7801", id: "identifier" },
+        { name: "\u66F2\u76EE\u5217\u8868", id: "tracklist", available: false, reason: '\u9700\u8981"\u6BCF\u9996\u6B4C\u4E00\u884C"\u7684\u6570\u636E\u6A21\u578B\uFF0C\u672C\u8F6E\u672A\u5B9E\u73B0\uFF0C\u5148\u4E0D\u62FF\u534A\u622A\u5B57\u7B26\u4E32\u51D1\u4E00\u5217' },
+        { name: "\u4E13\u8F91\u7B80\u4ECB", id: "summary" },
+        { name: "\u5C01\u9762", id: "cover", type: "url" },
+        { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+      ]
+    },
+    note: {
+      database: "\u8C46\u74E3\u65E5\u8BB0",
+      primaryKey: "subjectId",
+      views: [
+        { name: "\u5168\u90E8\u65E5\u8BB0", type: "table", fields: ["title", "publishedAt", "tags"], sorts: [{ field: "publishedAt", direction: "desc" }] },
+        { name: "\u6309\u6807\u7B7E", type: "table", group: "tags", fields: ["title", "publishedAt"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["subjectId", "fetchStatus", "fetchError", "exportTime"] }
+      ],
+      fields: [
+        { name: "\u6807\u9898", id: "title", required: true },
+        // 正文走 Notion 页面内容块（buildNotionBlocks），不用页面属性：
+        // 属性有长度上限，长日记会被静默截断——任务书 §三 明确禁止。
+        { name: "\u6B63\u6587", id: "bodyMarkdown", asPageContent: true, required: true },
+        { name: "\u53D1\u5E03\u65F6\u95F4", id: "publishedAt", type: "date", required: true, isOriginalPublishTime: true },
+        { name: "\u8C46\u74E3\u539F\u6587\u94FE\u63A5", id: "link", type: "url", required: true },
+        { name: "\u6807\u7B7E", id: "tags" },
+        { name: "\u56FE\u7247\u94FE\u63A5", id: "images" },
+        { name: "\u89C6\u9891\u94FE\u63A5", id: "videos" },
+        { name: "\u5173\u8054\u6761\u76EE", id: "embeddedLinks" }
+      ]
+    },
+    broadcast: {
+      database: "\u8C46\u74E3\u5E7F\u64AD",
+      primaryKey: "broadcastId",
+      views: [
+        { name: "\u5168\u90E8\u5E7F\u64AD", type: "table", fields: ["activityLabel", "publishedAt", "bodyMarkdown"], sorts: [{ field: "publishedAt", direction: "desc" }] },
+        { name: "\u5E26\u5173\u8054\u6761\u76EE\u7684", type: "table", filter: { field: "subjectRef", notEmpty: true }, fields: ["activityLabel", "subjectRef", "publishedAt"] },
+        { name: "\u540C\u6B65\u6392\u9519\uFF08\u6280\u672F\uFF09", type: "table", technical: true, fields: ["broadcastId", "fetchStatus", "fetchError"] }
+      ],
+      fields: [
+        { name: "\u52A8\u6001\u7C7B\u578B", id: "activityLabel", required: true },
+        { name: "\u5E7F\u64AD\u65F6\u95F4", id: "publishedAt", type: "date", required: true, isOriginalPublishTime: true },
+        { name: "\u5185\u5BB9", id: "bodyMarkdown", asPageContent: true },
+        { name: "\u8F6C\u64AD\u6765\u6E90", id: "repost" },
+        { name: "\u5173\u8054\u6761\u76EE", id: "subjectRef" },
+        { name: "\u56FE\u7247\u94FE\u63A5", id: "images" },
+        { name: "\u89C6\u9891\u94FE\u63A5", id: "videos" },
+        { name: "\u5185\u5D4C\u94FE\u63A5", id: "embeddedLinks" },
+        { name: "\u53EF\u89C1\u8303\u56F4", id: "visibility" },
+        { name: "\u5E7F\u64AD\u94FE\u63A5", id: "link", type: "url", required: true }
+      ]
+    }
+  };
+  var TECHNICAL_NAMES = {
+    subjectId: "\u6761\u76EEID",
+    broadcastId: "\u5E7F\u64ADID",
+    fetchStatus: "\u6293\u53D6\u72B6\u6001",
+    fetchError: "\u6293\u53D6\u9519\u8BEF",
+    encodingStatus: "\u7F16\u7801\u72B6\u6001",
+    rawInfo: "\u539F\u59CB\u4FE1\u606F",
+    exportTime: "\u5BFC\u51FA\u65F6\u95F4"
+  };
+  var LEGACY_HEADER_MAP = Object.fromEntries(
+    FIELD_SCHEMA.filter((f) => f.notionKey).map((f) => [f.notionKey, f.id])
+  );
+  var STATUS_VOCABULARY = Object.freeze({
+    book: Object.freeze(statusLabelsOf("book")),
+    movie: Object.freeze(statusLabelsOf("movie")),
+    music: Object.freeze(statusLabelsOf("music"))
+  });
+  function notionSchemaOf(media) {
+    const schema = NOTION_SCHEMAS[String(media || "").toLowerCase()];
+    if (!schema) return null;
+    return {
+      ...schema,
+      exportable: schema.fields.filter((f) => f.available !== false),
+      planned: schema.fields.filter((f) => f.available === false)
+    };
+  }
+  function technicalFieldsOf(media) {
+    const schema = notionSchemaOf(media);
+    if (!schema) return [];
+    return [...TECHNICAL_FIELD_IDS, ...media === "broadcast" ? ["broadcastId"] : [], "exportTime"].map((id) => ({ id, name: TECHNICAL_NAMES[id] || id }));
+  }
+  function buildNotionMigrationPlan(medias = Object.keys(NOTION_SCHEMAS)) {
+    const lines = [];
+    lines.push("# Notion \u6570\u636E\u5E93\u8FC1\u79FB\u8BA1\u5212\uFF08\u6309\u5A92\u4F53\u5206\u5E93\uFF09");
+    lines.push("");
+    lines.push("\u5E42\u7B49\u952E\uFF1A\u540C\u4E00\u6761\u8C46\u74E3\u6761\u76EE\u4EE5 `\u6761\u76EEID`\uFF08\u5E7F\u64AD\u7528 `\u5E7F\u64ADID`\uFF09\u552F\u4E00\uFF0C\u91CD\u590D\u5BFC\u5165\u53EA\u66F4\u65B0\u4E0D\u65B0\u5EFA\u3002");
+    lines.push("\u4FDD\u62A4\u9879\uFF1A`\u6211\u7684\u8BC4\u5206`\u3001`\u6211\u7684\u7B80\u8BC4` \u7531\u7528\u6237\u5728 Notion \u4FA7\u6539\u52A8\u65F6\u4E0D\u8986\u76D6\uFF08\u5BFC\u51FA\u503C\u4EC5\u5728\u4E3A\u7A7A\u65F6\u5199\u5165\uFF09\u3002");
+    lines.push("");
+    for (const media of medias) {
+      const schema = notionSchemaOf(media);
+      if (!schema) continue;
+      lines.push(`## ${schema.database}`);
+      lines.push("");
+      lines.push(`- \u552F\u4E00\u952E\uFF1A${schema.primaryKey} \u2192 ${TECHNICAL_NAMES[schema.primaryKey] || schema.primaryKey}`);
+      lines.push(`- \u5C55\u793A\u5217\uFF08${schema.exportable.length}\uFF09\uFF1A${schema.exportable.map((f) => f.name).join("\u3001")}`);
+      const hidden = technicalFieldsOf(media);
+      lines.push(`- \u9ED8\u8BA4\u9690\u85CF\u7684\u6280\u672F\u5217\uFF1A${hidden.map((f) => f.name).join("\u3001")}`);
+      if (schema.planned.length) {
+        lines.push(`- \u8BA1\u5212\u4E2D\uFF08\u89E3\u6790\u5668\u5F53\u524D\u62FF\u4E0D\u5230\uFF0C**\u4E0D\u4F1A\u7528\u5360\u4F4D\u503C\u7CCA\u4E0A**\uFF09\uFF1A${schema.planned.map((f) => f.name).join("\u3001")}`);
+      }
+      if (media === "note") {
+        lines.push(`- \u9ED1\u540D\u5355\u5DF2\u5254\u9664\uFF1A${DIARY_BANNED_FIELD_IDS.length} \u4E2A\u5A92\u4F53\u4E13\u5C5E\u5B57\u6BB5\u4E0D\u51FA\u73B0\u5728\u65E5\u8BB0\u5E93`);
+        lines.push("- \u6B63\u6587\u4EE5\u9875\u9762\u5185\u5BB9\u5757\u5199\u5165\uFF08Notion \u9875\u9762\u5C5E\u6027\u6709\u957F\u5EA6\u4E0A\u9650\uFF0C\u957F\u65E5\u8BB0\u4F1A\u88AB\u9759\u9ED8\u622A\u65AD\uFF09");
+      }
+      lines.push("- \u89C6\u56FE\uFF1A" + schema.views.map((v) => `${v.name}(${v.type})`).join("\u3001"));
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+
+  // src/notion-builder.mjs
+  var NOTION_PAGE_BODY_SOFT_LIMIT = 9e4;
+  var PAGE_DIRS = { note: "\u8C46\u74E3\u65E5\u8BB0", broadcast: "\u8C46\u74E3\u5E7F\u64AD" };
+  var NOTION_CELL_SUMMARY_LIMIT = 1200;
+  function summarizeForCell(body, col, item) {
+    const text = collapseCellText(body);
+    if (!text) return "";
+    if (text.length <= NOTION_CELL_SUMMARY_LIMIT) return text;
+    const pointer = col.pageDir ? `\uFF08\u5B8C\u6574${col.name.replace("\u6458\u8981", "")}\u89C1\u540C\u5305 ${col.pageDir}/${pageFileBase(item)}.md\uFF09` : "";
+    return `${text.slice(0, NOTION_CELL_SUMMARY_LIMIT)}\u2026\u5DF2\u622A\u65AD${pointer}`;
+  }
+  var MEDIA_OF_GROUP = {
+    book: "book",
+    movie: "movie",
+    music: "music",
+    note: "note",
+    broadcast: "broadcast"
+  };
+  function normalizeNotionValue(field, item) {
+    let raw = getFieldValue(item, field.id);
+    if (field.id === "year" && isEmptyValue(raw)) raw = item.dateText || "";
+    if (field.id === "publishedAt" && isEmptyValue(raw)) raw = item.dateText || "";
+    if (field.id === "fetchStatus") return fetchStatusLabel(raw);
+    if (field.type === "number") return toNumberOrEmpty(raw);
+    if (field.type === "date") return toIsoDateOrEmpty(raw || item.dateText);
+    if (field.type === "url") return /^https?:\/\//i.test(String(raw || "").trim()) ? String(raw).trim() : "";
+    const text = typeof raw === "string" ? raw : String(raw ?? "");
+    if (field.asPageContent) return text;
+    return collapseCellText(text);
+  }
+  function isEmptyValue(value) {
+    return value === void 0 || value === null || String(value).trim() === "";
+  }
+  function toNumberOrEmpty(value) {
+    const m = String(value ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+    if (!m) return "";
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : "";
+  }
+  function toIsoDateOrEmpty(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    const cn = raw.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
+    if (cn) return `${cn[1]}-${pad(cn[2])}-${pad(cn[3])}`;
+    const ym = raw.match(/(\d{4})\s*[年.\-/]\s*(\d{1,2})/);
+    if (ym) return `${ym[1]}-${pad(ym[2])}`;
+    const y = raw.match(/(\d{4})/);
+    return y ? y[1] : "";
+  }
+  function pad(v) {
+    return String(v).padStart(2, "0");
+  }
+  function collapseCellText(text) {
+    return String(text || "").replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  function csvCell(value) {
+    const text = value === null || value === void 0 ? "" : String(value);
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  function buildNotionCsv(media, items, options = {}) {
+    const schema = notionSchemaOf(media);
+    if (!schema) throw new Error(`\u672A\u77E5\u7684 Notion \u5E93\uFF1A${media}`);
+    const selected = options.selectedFields;
+    const display = schema.exportable.filter((f) => !f.asPageContent && (!selected || selected.has(f.id)));
+    const pageFields = schema.exportable.filter((f) => f.asPageContent && (!selected || selected.has(f.id)));
+    const technical = options.hideTechnical ? [] : [schema.primaryKey, "fetchStatus", "fetchError"].map((id) => ({ id, name: TECHNICAL_NAMES[id] || id }));
+    const summaryColumns = pageFields.map((f) => ({
+      id: f.id,
+      name: `${f.name}\u6458\u8981`,
+      asSummaryOf: f.id,
+      pageDir: PAGE_DIRS[media] || ""
+    }));
+    const columns = [...display, ...summaryColumns, ...technical];
+    const rows = (items || []).map((item) => {
+      const out = [];
+      for (const col of columns) {
+        if (col.asSummaryOf) {
+          out.push(csvCell(summarizeForCell(item[col.asSummaryOf], col, item)));
+          continue;
+        }
+        if (col.id && !col.name) {
+          const v = col.id === "fetchStatus" ? fetchStatusLabel(item.fetchStatus) : String(item[col.id] ?? "");
+          out.push(csvCell(v));
+          continue;
+        }
+        out.push(csvCell(normalizeNotionValue(col, item)));
+      }
+      return out;
+    });
+    const header = columns.map((c) => csvCell(c.name)).join(",");
+    return {
+      fileName: `${schema.database}.csv`,
+      content: "\uFEFF" + [header, ...rows.map((r) => r.join(","))].join("\r\n") + "\r\n",
+      columns: columns.map((c) => c.name),
+      columnIds: columns.map((c) => c.id),
+      rowCount: rows.length
+    };
+  }
+  function safePageBase(title) {
+    const cleaned = String(title || "").replace(/[\\/:*?"<>|#^\[\]]/g, " ").replace(/\s+/g, " ").trim();
+    return (cleaned || "\u672A\u547D\u540D").slice(0, 60).replace(/\s/g, "-");
+  }
+  function pageFileBase(item) {
+    const title = String(item.title || item.activityLabel || "\u672A\u547D\u540D");
+    const id = String(item.subjectId || item.broadcastId || item.link || safePageBase(title)).slice(-14);
+    return `${safePageBase(title)}-${id}`;
+  }
+  function buildDiaryPageFiles(items, options = {}) {
+    const dir = options.dir || PAGE_DIRS.note;
+    const files = [];
+    for (const item of items || []) {
+      const body = String(item.bodyMarkdown || item.bodyText || "").trim();
+      const hasOtherContent = Boolean(
+        item.repost || Array.isArray(item.images) && item.images.length || Array.isArray(item.videos) && item.videos.length || item.subjectRef
+      );
+      if (!body && !hasOtherContent) continue;
+      const title = String(item.title || item.activityLabel || "\u672A\u547D\u540D");
+      const slug = safePageBase(title);
+      const id = String(item.subjectId || item.broadcastId || item.link || slug).slice(-14);
+      const published = toIsoDateOrEmpty(item.publishedAt || item.dateText);
+      const front = [
+        "---",
+        `title: ${yaml(title)}`,
+        // 广播的身份证是 broadcastId（它没有 subjectId），两种都要能在文件里核对回去
+        `douban_id: ${yaml(String(item.subjectId || item.broadcastId || ""))}`,
+        `published_at: ${yaml(published)}`,
+        `source: ${yaml(item.link || "")}`,
+        `exported_by: ${yaml(`douban-exporter ${options.version || ""}`.trim())}`,
+        body.length > NOTION_PAGE_BODY_SOFT_LIMIT ? `body_note: ${yaml("\u6B63\u6587\u8D85\u51FA\u8F6F\u4E0A\u9650\uFF0C\u5DF2\u5B8C\u6574\u4FDD\u7559\u5728\u672C\u6587\u4EF6\u5185")}` : null,
+        "---",
+        ""
+      ].filter((l) => l !== null);
+      const sections = [];
+      if (item.repost && typeof item.repost === "object") {
+        const who = item.repost.author ? `@${item.repost.author}` : item.repost.id ? `\u5E7F\u64AD ${item.repost.id}` : "\u539F\u6587";
+        sections.push("## \u8F6C\u64AD\u6765\u6E90", "", `\u8F6C\u64AD\u81EA ${who}`, "", String(item.repost.text || "").trim(), "");
+        if (item.repost.link) sections.push(`[\u539F\u6587](${item.repost.link})`, "");
+      }
+      if (item.subjectRef && typeof item.subjectRef === "object") {
+        const r = item.subjectRef;
+        sections.push("## \u5173\u8054\u6761\u76EE", "", `- ${r.title || ""}${r.rating ? `\uFF08${r.rating} \u661F\uFF09` : ""}`, r.url ? `- ${r.url}` : "", "");
+      }
+      if (Array.isArray(item.images) && item.images.length) {
+        sections.push("## \u56FE\u7247", "", ...item.images.map((im) => `![${im.alt || ""}](${im.url})`), "");
+      }
+      if (Array.isArray(item.videos) && item.videos.length) {
+        sections.push("## \u89C6\u9891", "", ...item.videos.map((v) => `- ${v.title || ""} ${v.url || ""}`.trim()), "");
+      }
+      if (Array.isArray(item.embeddedLinks) && item.embeddedLinks.length) {
+        sections.push("## \u5185\u5D4C\u94FE\u63A5", "", ...item.embeddedLinks.map((l) => `- [${l.text || l.title || l.url}](${l.url})`), "");
+      }
+      files.push({
+        fileName: `${dir}/${pageFileBase(item)}.md`,
+        // 注意这里不能用 filter(Boolean)：它会把"段落之间的空行"一起吃掉，
+        // 于是标题/时间/正文挤成一行，Markdown 导入 Notion 后是一坨。
+        content: [
+          ...front,
+          `# ${title}`,
+          "",
+          ...published ? [`\u53D1\u5E03\u65F6\u95F4\uFF1A${published}`, ""] : [],
+          // 空正文要说明原因，不能让页面文件看起来像"抓取失败"
+          body || "\uFF08\u672C\u6761\u6CA1\u6709\u6587\u5B57\u5185\u5BB9\uFF1A\u4EC5\u6709\u8F6C\u53D1 / \u56FE\u7247 / \u5173\u8054\u6761\u76EE\u3002\uFF09",
+          "",
+          ...sections
+        ].join("\n"),
+        bodyLength: body.length
+      });
+    }
+    return files;
+  }
+  function yaml(text) {
+    const s = String(text ?? "");
+    return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  function buildNotionViewConfig(media) {
+    const schema = notionSchemaOf(media);
+    if (!schema) return null;
+    const available = /* @__PURE__ */ new Set([
+      ...schema.exportable.map((f) => f.id),
+      schema.primaryKey,
+      "fetchStatus",
+      "fetchError",
+      "encodingStatus"
+    ]);
+    const views = schema.views.map((view) => ({
+      name: view.name,
+      type: view.type,
+      technical: Boolean(view.technical),
+      visibleProperties: (view.fields || []).filter((id) => available.has(id)).map((id) => nameOf(schema, id)),
+      hiddenProperties: [...available].filter((id) => !(view.fields || []).includes(id)).map((id) => nameOf(schema, id)),
+      coverProperty: view.cover ? nameOf(schema, view.cover) : null,
+      filter: view.filter ? { property: nameOf(schema, view.filter.field), equals: view.filter.equals } : null,
+      groupBy: view.group ? nameOf(schema, view.group) : null,
+      sorts: (view.sorts || []).map((s) => ({ property: nameOf(schema, s.field), direction: s.direction }))
+    }));
+    return { database: schema.database, primaryKey: nameOf(schema, schema.primaryKey), views };
+  }
+  function nameOf(schema, id) {
+    const field = schema.fields.find((f) => f.id === id);
+    if (field) return field.name;
+    return TECHNICAL_NAMES[id] || id;
+  }
+  function buildNotionDiffReport(byMedia, options = {}) {
+    const lines = [];
+    lines.push("# Notion \u8FC1\u79FB\u5DEE\u5F02\u62A5\u544A");
+    lines.push("");
+    lines.push("## 0. \u5148\u8BF4\u6E05\u695A Notion \u7684\u9650\u5236\uFF08\u51B3\u5B9A\u4E86\u4E0B\u9762\u7684\u505A\u6CD5\uFF09");
+    lines.push("");
+    lines.push("- Notion \u7684 CSV \u5BFC\u5165**\u53EA\u4F1A\u65B0\u5EFA\u6570\u636E\u5E93**\uFF0C\u4E0D\u4F1A\u6309\u67D0\u4E2A\u5217\u53BB\u66F4\u65B0\u5DF2\u6709\u8BB0\u5F55\u3002");
+    lines.push('  \u6240\u4EE5\u5DF2\u5BFC\u5165\u7684\u8BB0\u5F55\u4E0D\u80FD\u9760"\u518D\u5BFC\u4E00\u6B21 CSV"\u8986\u76D6\uFF0C\u53EA\u80FD\uFF1A\u65B0\u5EFA\u5E93 \u2192 \u6309\u300C\u6761\u76EEID\u300D\u6838\u5BF9 \u2192 \u5220\u65E7\u5E93\u3002');
+    lines.push("  \u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u5220\u5E93\uFF1B\u672C\u62A5\u544A\u5C31\u662F\u6838\u5BF9\u6E05\u5355\u3002");
+    lines.push("- \u9875\u9762**\u6B63\u6587**\u4E0D\u662F CSV \u80FD\u8868\u8FBE\u7684\u4E1C\u897F\uFF1ACSV \u7684\u6BCF\u4E00\u683C\u90FD\u4F1A\u53D8\u6210\u9875\u9762\u5C5E\u6027\uFF0C");
+    lines.push("  \u800C\u5BCC\u6587\u672C\u5C5E\u6027\u6709\u957F\u5EA6\u4E0A\u9650\u3002\u56E0\u6B64\u65E5\u8BB0\u6B63\u6587\u8D70 `\u8C46\u74E3\u65E5\u8BB0/*.md`\uFF08\u5BFC\u5165\u540E\u662F\u771F\u6B63\u7684\u9875\u9762\u5185\u5BB9\uFF09\uFF0C");
+    lines.push("  CSV \u53EA\u4FDD\u7559\u6807\u9898/\u53D1\u5E03\u65F6\u95F4/\u539F\u6587\u94FE\u63A5\u7B49\u5143\u6570\u636E\u3002**\u6CA1\u6709\u4EFB\u4F55\u6B63\u6587\u88AB\u622A\u65AD\u3002**");
+    lines.push("");
+    lines.push("## 1. \u5217\u540D\u6620\u5C04\uFF08\u65E7\u53CC\u8BED\u8868\u5934 \u2192 \u65B0\u4E2D\u6587\u5217\uFF09");
+    lines.push("");
+    lines.push("| \u65E7\u5217\u540D\uFF08\u2264 v2.4.0 \u5BFC\u51FA\uFF09 | \u53D6\u6570\u5B57\u6BB5 | \u65B0\u5E93\u4E2D\u7684\u5217 |");
+    lines.push("| --- | --- | --- |");
+    for (const [legacy, id] of Object.entries(LEGACY_HEADER_MAP)) {
+      const found = [];
+      for (const media of Object.keys(NOTION_SCHEMAS)) {
+        const schema = notionSchemaOf(media);
+        const field = schema.exportable.find((f) => f.id === id);
+        if (field) found.push(`${schema.database}\xB7${field.name}`);
+      }
+      lines.push(`| ${legacy} | ${id} | ${found.length ? found.join("\u3001") : "\uFF08\u8BE5\u5E93\u4E0D\u518D\u5C55\u793A\uFF09"} |`);
+    }
+    lines.push("");
+    lines.push("## 2. \u5404\u5E93\u672C\u6B21\u6570\u636E\u91CF");
+    lines.push("");
+    lines.push("| \u5E93 | \u6761\u76EE | \u5DF2\u8865\u8BE6\u60C5 | \u4EC5\u5217\u8868\u9875 | \u8865\u6293\u5931\u8D25 | \u5F85\u8865\u6293 |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const [media, items] of Object.entries(byMedia || {})) {
+      const schema = notionSchemaOf(media);
+      if (!schema || !items || !items.length) continue;
+      const s = summarizeFetchStatuses(items);
+      lines.push(
+        `| ${schema.database} | ${s.total} | ${s.counts.completed} | ${s.counts.skipped} | ${s.counts.failed} | ${s.counts.pending + s.counts.running} |`
+      );
+    }
+    lines.push("");
+    lines.push("## 3. \u672C\u6B21\u62FF\u4E0D\u5230\u3001\u4E14**\u4E0D\u4F1A\u7528\u5360\u4F4D\u503C\u586B**\u7684\u5B57\u6BB5");
+    lines.push("");
+    for (const media of Object.keys(NOTION_SCHEMAS)) {
+      const schema = notionSchemaOf(media);
+      if (!schema.planned.length) continue;
+      lines.push(`- ${schema.database}\uFF1A${schema.planned.map((f) => f.name).join("\u3001")}\uFF08\u89E3\u6790\u5668\u5F53\u524D\u53D6\u4E0D\u5230\uFF0C\u5F85\u771F\u5B9E\u9875\u9762\u6837\u672C\u786E\u8BA4\u9009\u62E9\u5668\u540E\u542F\u7528\uFF09`);
+    }
+    lines.push("");
+    lines.push("## 4. \u5EFA\u8BAE\u5BFC\u5165\u987A\u5E8F");
+    lines.push("");
+    lines.push("1. \u5148\u65B0\u5EFA\u4E00\u4E2A\u7A7A\u5E93\uFF08\u540D\u5B57\u7528 CSV \u6587\u4EF6\u540D\uFF09\uFF0C\u5BFC\u5165 CSV\uFF1B");
+    lines.push("2. \u65E5\u8BB0\u5E93\u53E6\u7528\u300C\u5BFC\u5165 Markdown\u300D\u628A `\u8C46\u74E3\u65E5\u8BB0/*.md` \u704C\u8FDB\u6B63\u6587\uFF08\u4E00\u7BC7\u4E00\u4E2A\u9875\u9762\uFF09\uFF1B");
+    lines.push("3. \u6309 `notion-views.json` \u5EFA\u89C6\u56FE\uFF1AGallery \u7528\u5C01\u9762\u5217\uFF0C\u6D4F\u89C8\u89C6\u56FE\u9690\u85CF\u300C\u6761\u76EEID / \u6293\u53D6\u72B6\u6001 / \u6293\u53D6\u9519\u8BEF\u300D\uFF1B");
+    lines.push("4. \u6838\u5BF9\u65B0\u5E93\u884C\u6570\u4E0E\u672C\u62A5\u544A\u7B2C 2 \u8282\u4E00\u81F4\u540E\uFF0C\u518D\u5220\u65E7\u5E93\u3002");
+    const note = fetchStatusNote(options.summary || summarizeFetchStatuses(Object.values(byMedia || {}).flat()));
+    if (note) {
+      lines.push("");
+      lines.push("## 5. \u672C\u8F6E\u6293\u53D6\u8D26\u76EE");
+      lines.push("");
+      lines.push(note);
+    }
+    return lines.join("\n");
+  }
+  function buildNotionBundle(byMedia, options = {}) {
+    const medias = Object.keys(MEDIA_OF_GROUP).filter((m) => Array.isArray(byMedia?.[m]) && byMedia[m].length);
+    const files = [];
+    const views = {};
+    for (const media of medias) {
+      const csv = buildNotionCsv(media, byMedia[media], options);
+      files.push({ fileName: csv.fileName, content: csv.content });
+      views[media] = buildNotionViewConfig(media);
+      if (PAGE_DIRS[media]) {
+        for (const page of buildDiaryPageFiles(byMedia[media], { ...options, dir: PAGE_DIRS[media] })) {
+          files.push({ fileName: page.fileName, content: page.content });
+        }
+      }
+    }
+    const allItems = medias.flatMap((m) => byMedia[m]);
+    const summary = summarizeFetchStatuses(allItems);
+    files.push({
+      fileName: "notion-views.json",
+      content: JSON.stringify(
+        { schemaNote: "Notion \u65E0\u6CD5\u7528 CSV \u5EFA\u89C6\u56FE\uFF1B\u8FD9\u4EFD\u914D\u7F6E\u662F\u7167\u7740\u70B9/\u6216\u4EA4\u7ED9 Notion API \u7684\u6E05\u5355", databases: views },
+        null,
+        2
+      )
+    });
+    files.push({ fileName: "NOTION-\u5BFC\u5165\u6307\u5357.md", content: buildNotionDiffReport(pick(byMedia, medias), { note: true, summary, version: options.version }) });
+    files.push({ fileName: "NOTION-\u5B57\u6BB5\u767D\u540D\u5355.md", content: buildNotionMigrationPlan(medias) });
+    return { files, summary, medias };
+  }
+  function pick(byMedia, medias) {
+    const out = {};
+    for (const m of medias) out[m] = byMedia[m];
+    return out;
+  }
+  function assertNotionBundleIntegrity(bundle) {
+    const problems = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const file of bundle.files) {
+      if (seen.has(file.fileName)) problems.push(`\u91CD\u540D\u6587\u4EF6\uFF1A${file.fileName}`);
+      seen.add(file.fileName);
+    }
+    for (const media of bundle.medias) {
+      const schema = notionSchemaOf(media);
+      const names = schema.exportable.map((f) => f.name);
+      if (new Set(names).size !== names.length) problems.push(`${schema.database} \u5217\u540D\u91CD\u590D`);
+      for (const name of names) {
+        if (name.includes(" / ")) problems.push(`${schema.database} \u5217\u540D\u4ECD\u662F\u53CC\u8BED\u8868\u5934\uFF1A${name}`);
+      }
+      if (media === "note") {
+        const ids = schema.fields.map((f) => f.id);
+        for (const banned of DIARY_BANNED_FIELD_IDS) {
+          if (ids.includes(banned)) problems.push(`\u65E5\u8BB0\u5E93\u51FA\u73B0\u5A92\u4F53\u5B57\u6BB5\uFF1A${banned}`);
+        }
+      }
+    }
+    if (problems.length) throw new Error(`Notion \u4EA4\u4ED8\u81EA\u68C0\u5931\u8D25\uFF1A
+- ${problems.join("\n- ")}`);
+    return true;
   }
 
   // src/xlsx-builder.mjs
@@ -4724,6 +6597,294 @@ var doubanExporter = (() => {
     };
   }
 
+  // src/obsidian-builder.mjs
+  var OBSIDIAN_ROOT_FOLDER = "Douban";
+  var OBSIDIAN_CATEGORY = {
+    book: { folder: "\u4E66", label: "\u4E66", baseName: "\u8C46\u74E3\u4E66\u7C4D" },
+    movie: { folder: "\u5F71", label: "\u5F71", baseName: "\u8C46\u74E3\u5F71\u89C6" },
+    music: { folder: "\u97F3", label: "\u97F3", baseName: "\u8C46\u74E3\u97F3\u4E50" }
+  };
+  function escapeObsidianInline(text) {
+    const str = String(text || "");
+    return str.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]").replace(/[*_`~]/g, "\\$&").replace(/\|/g, "\\|").replace(/^([ \t]*)#/gm, "$1\\#").replace(/<(?=[A-Za-z/!])/g, "&lt;");
+  }
+  function toSingleLine(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+  function renderStarRating(value, { scale = 5 } = {}) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const onScale = scale === 10 ? num / 2 : num;
+    const filled = Math.max(1, Math.min(5, Math.round(onScale)));
+    return "\u2605".repeat(filled) + "\u2606".repeat(5 - filled);
+  }
+  function toNumberOrNull(value) {
+    if (value === void 0 || value === null || value === "") return null;
+    const num = Number(String(value).replace(/[^\d.]/g, ""));
+    return Number.isFinite(num) ? num : null;
+  }
+  function toYearOrNull(value) {
+    const match = String(value || "").match(/\d{4}/);
+    return match ? Number(match[0]) : null;
+  }
+  function toListOrNull(value) {
+    if (value === void 0 || value === null || value === "") return null;
+    if (Array.isArray(value)) {
+      const arr2 = value.map((v) => toSingleLine(v && v.name ? v.name : v)).filter(Boolean);
+      return arr2.length ? arr2 : null;
+    }
+    const arr = String(value).split(/[;/；、|]/).map((s) => toSingleLine(s)).filter(Boolean);
+    return arr.length ? arr : null;
+  }
+  var OBSIDIAN_FIELD_MAP = [
+    { id: "status", prop: "status", label: "\u6807\u8BB0\u72B6\u6001", group: "mine" },
+    { id: "myRating", prop: "my_rating", label: "\u6211\u7684\u8BC4\u5206", group: "mine", kind: "rating5" },
+    { id: "markedAt", prop: "marked_at", label: "\u6807\u8BB0\u65E5\u671F", group: "mine", kind: "dateish" },
+    { id: "doubanRating", prop: "douban_rating", label: "\u8C46\u74E3\u8BC4\u5206", group: "meta", kind: "rating10" },
+    { id: "creators", prop: "creators", label: "\u521B\u4F5C\u8005", group: "meta", kind: "list" },
+    { id: "author", prop: "author", label: "\u4F5C\u8005", group: "meta", kind: "list" },
+    { id: "countryOrRegion", prop: "country_or_region", label: "\u56FD\u5BB6/\u5730\u533A", group: "meta" },
+    { id: "year", prop: "year", label: "\u5E74\u4EFD", group: "meta", kind: "year" },
+    { id: "dateText", prop: "date_text", label: "\u53D1\u884C/\u51FA\u7248\u65E5\u671F", group: "meta" },
+    { id: "publisherOrStudio", prop: "publisher_or_studio", label: "\u51FA\u7248\u793E/\u5236\u7247/\u5382\u724C", group: "meta" },
+    { id: "genre", prop: "genre", label: "\u6D41\u6D3E/\u7C7B\u578B", group: "meta", kind: "list" },
+    { id: "identifier", prop: "identifier", label: "ISBN/\u6761\u5F62\u7801/IMDb", group: "meta" },
+    { id: "price", prop: "price", label: "\u5B9A\u4EF7", group: "meta" },
+    { id: "comment", prop: "my_comment", label: "\u7B80\u8BC4", group: "section", kind: "section" },
+    { id: "summary", prop: "summary", label: "\u5185\u5BB9\u7B80\u4ECB", group: "section", kind: "section" }
+    // title / mediaType / subjectId / link / rawInfo / fetchStatus / fetchError / encodingStatus
+    // 不进这张表：它们分别由文件名、目录、douban_id、douban_url、正文、
+    // 以及 .json 产物承担，重复写进 YAML 只会变成用户抱怨的那种冗余。
+  ];
+  var OBSIDIAN_PROP_LABELS = (() => {
+    const map = {};
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      map[f.prop] = f.label;
+    });
+    map.file_name = "\u6807\u9898";
+    map.douban_id = "\u8C46\u74E3\u6761\u76EE ID";
+    map.douban_url = "\u8C46\u74E3\u94FE\u63A5";
+    return map;
+  })();
+  function obsidianSafeFileBase(title, fallback) {
+    const cleaned = String(title || "").replace(/[#^[\]|]/g, " ").replace(/\s+/g, " ").trim();
+    return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fallback || "\u672A\u547D\u540D\u6761\u76EE" });
+  }
+  function buildSubjectObsidianFile(item, options = {}) {
+    const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
+    const fields = options.fields instanceof Set ? options.fields : null;
+    const mediaType = resolveItemMediaType(item) || "other";
+    const category = OBSIDIAN_CATEGORY[mediaType];
+    const title = toSingleLine(item.title) || `\u672A\u547D\u540D\u6761\u76EE${options.index !== void 0 ? ` ${options.index + 1}` : ""}`;
+    const base = obsidianSafeFileBase(title, category ? `${category.label}\u6761\u76EE` : "\u6761\u76EE");
+    const used = options.usedNames || null;
+    let unique = base;
+    if (used) {
+      const key = `${category ? category.folder : "\u5176\u4ED6"}/${base.toLowerCase()}`;
+      const seen = used.get(key) || 0;
+      used.set(key, seen + 1);
+      if (seen > 0) unique = `${base}-${String(item.subjectId || seen + 1)}`;
+    }
+    const folder = `${OBSIDIAN_ROOT_FOLDER}/${category ? category.folder : "\u5176\u4ED6"}`;
+    const fileName = `${folder}/${unique}.md`;
+    const props = [];
+    const push = (prop, value, raw) => {
+      if (value === null || value === void 0 || value === "") return;
+      props.push({ prop, line: raw || `${prop}: ${yamlSerializeString(String(value))}` });
+    };
+    const pushList = (prop, value) => {
+      const list = toListOrNull(value);
+      if (!list) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+    };
+    push("title", title);
+    push("media_type", mediaType);
+    push("douban_id", String(item.subjectId || ""));
+    push("douban_url", item.link || "");
+    const usedProps = [];
+    const want = (id) => !fields || fields.has(id);
+    const addNumber = (prop, value) => {
+      const num = toNumberOrNull(value);
+      if (num === null) return;
+      props.push({ prop, line: `${prop}: ${num}` });
+      usedProps.push(prop);
+    };
+    const addList = (prop, value) => {
+      const list = toListOrNull(value);
+      if (!list) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+      usedProps.push(prop);
+    };
+    const addText = (prop, value) => {
+      const text = toSingleLine(value);
+      if (!text) return;
+      props.push({ prop, line: `${prop}: ${yamlSerializeString(text)}` });
+      usedProps.push(prop);
+    };
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      if (!want(f.id) || f.kind === "section") return;
+      const value = item[f.id];
+      if (value === void 0 || value === null || value === "") return;
+      if (f.kind === "list") addList(f.prop, value);
+      else if (f.kind === "rating5" || f.kind === "rating10") addNumber(f.prop, value);
+      else if (f.kind === "year") {
+        const y = toYearOrNull(value);
+        if (y === null) return;
+        props.push({ prop: f.prop, line: `${f.prop}: ${y}` });
+        usedProps.push(f.prop);
+      } else addText(f.prop, value);
+    });
+    if (want("cover") && item.cover) {
+      push("cover", String(item.cover));
+      usedProps.push("cover");
+    }
+    const tags = ["douban"];
+    if (category) tags.push(`douban/${category.folder}`);
+    const statusTag = toSingleLine(item.status || "").replace(/\s+/g, "");
+    if (statusTag) tags.push(`douban/${statusTag}`);
+    props.push({ prop: "tags", line: `tags: ${yamlSerializeArray(tags)}` });
+    usedProps.push("tags");
+    push("export_source", "douban-books-movies-music-exporter");
+    push("export_time", now);
+    const lines = [];
+    lines.push("---");
+    props.forEach((p) => lines.push(p.line));
+    lines.push("---");
+    lines.push("");
+    lines.push(`# ${escapeObsidianInline(title)}`);
+    lines.push("");
+    if (want("cover") && item.cover) {
+      lines.push(`![\u5C01\u9762](${item.cover})`);
+      lines.push("");
+    }
+    if (item.fetchStatus === "failed") {
+      lines.push(`> [!warning] \u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25`);
+      if (item.fetchError) lines.push(`> ${escapeObsidianInline(toSingleLine(item.fetchError))}`);
+      lines.push("");
+    }
+    const mine = [];
+    const meta = [];
+    OBSIDIAN_FIELD_MAP.forEach((f) => {
+      if (!want(f.id) || f.kind === "section") return;
+      const value = item[f.id];
+      if (value === void 0 || value === null || value === "") return;
+      let display = "";
+      if (f.kind === "rating5") {
+        const num = toNumberOrNull(value);
+        display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num)} ${num}/5`;
+      } else if (f.kind === "rating10") {
+        const num = toNumberOrNull(value);
+        display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num, { scale: 10 })} ${num}/10`;
+      } else if (f.kind === "list" || f.kind === "year" || f.kind === "dateish") {
+        display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join("\u3001") : value));
+      } else {
+        display = escapeObsidianInline(toSingleLine(value));
+      }
+      if (!display) return;
+      const row = `> - ${f.label}\uFF1A${display}`;
+      if (f.group === "mine") mine.push(row);
+      else if (f.group === "meta") meta.push(row);
+    });
+    if (mine.length) {
+      lines.push("> [!note] \u6211\u7684\u8BB0\u5F55");
+      mine.forEach((l) => lines.push(l));
+      lines.push("");
+    }
+    if (meta.length) {
+      lines.push("## \u6761\u76EE\u4FE1\u606F");
+      lines.push("");
+      meta.forEach((l) => lines.push(l.replace(/^> - /, "- ")));
+      lines.push("");
+    }
+    if (want("comment") && toSingleLine(item.comment)) {
+      lines.push("## \u6211\u7684\u7B80\u8BC4");
+      lines.push("");
+      lines.push(`> ${escapeObsidianInline(item.comment).replace(/\n/g, "\n> ")}`);
+      lines.push("");
+    }
+    if (want("summary") && toSingleLine(item.summary)) {
+      lines.push("## \u5185\u5BB9\u7B80\u4ECB");
+      lines.push("");
+      lines.push(escapeObsidianInline(item.summary));
+      lines.push("");
+    }
+    lines.push("---");
+    lines.push("");
+    lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u6761\u8BB0\u5F55](${item.link})` : `\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210`);
+    lines.push("");
+    return { fileName, content: lines.join("\n"), mediaType, props: usedProps };
+  }
+  var BASE_COLUMN_ORDER = [
+    "file.name",
+    "status",
+    "my_rating",
+    "douban_rating",
+    "creators",
+    "author",
+    "year",
+    "country_or_region",
+    "publisher_or_studio",
+    "genre",
+    "marked_at",
+    "date_text"
+  ];
+  function buildObsidianBaseFile(mediaType, info = {}) {
+    const category = OBSIDIAN_CATEGORY[mediaType];
+    if (!category) return "";
+    const seen = new Set(info.props || []);
+    const columns = BASE_COLUMN_ORDER.filter((c) => c === "file.name" || seen.has(c));
+    const displayNames = {};
+    columns.forEach((c) => {
+      if (c === "file.name") return;
+      const label = OBSIDIAN_PROP_LABELS[c];
+      if (label) displayNames[c] = label;
+    });
+    const coverOk = (info.props || []).includes("cover");
+    const lines = [];
+    lines.push("# \u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u81EA\u52A8\u751F\u6210 \u2014\u2014 Obsidian 1.9+ \u7684 Bases \u89C6\u56FE");
+    lines.push("# \u653E\u5728 vault \u91CC\u4EFB\u610F\u4F4D\u7F6E\u90FD\u80FD\u7528\uFF1A\u4E0B\u9762\u7684\u7B5B\u9009\u8D70 media_type \u5C5E\u6027\uFF0C\u4E0D\u4F9D\u8D56\u76EE\u5F55\u540D\u3002");
+    lines.push(`# \u53CC\u51FB\u672C\u6587\u4EF6\u5C31\u662F\u300C\u8C46\u74E3${category.label}\u300D\u7684\u8868\u683C\u754C\u9762\u3002`);
+    lines.push("");
+    lines.push("filters:");
+    lines.push("  and:");
+    lines.push(`    - 'media_type == "${mediaType}"'`);
+    if (Object.keys(displayNames).length) {
+      lines.push("properties:");
+      Object.entries(displayNames).forEach(([prop, label]) => {
+        lines.push(`  ${prop}:`);
+        lines.push(`    displayName: ${yamlSerializeString(label)}`);
+      });
+    }
+    lines.push("views:");
+    lines.push("  - type: table");
+    lines.push("    name: \u5168\u90E8");
+    lines.push("    order:");
+    columns.forEach((c) => lines.push(`      - ${c}`));
+    if (seen.has("my_rating")) {
+      lines.push("    summaries:");
+      lines.push("      my_rating: Average");
+    }
+    if (seen.has("status")) {
+      lines.push("  - type: table");
+      lines.push("    name: \u6309\u72B6\u6001\u5206\u7EC4");
+      lines.push("    groupBy:");
+      lines.push("      property: status");
+      lines.push("      direction: ASC");
+      lines.push("    order:");
+      columns.forEach((c) => lines.push(`      - ${c}`));
+    }
+    lines.push("  - type: cards");
+    lines.push("    name: \u5C01\u9762\u5899");
+    lines.push("    order:");
+    lines.push("      - file.name");
+    if (coverOk) lines.push("      - cover");
+    ["my_rating", "douban_rating", "status"].forEach((c) => {
+      if (columns.includes(c)) lines.push(`      - ${c}`);
+    });
+    lines.push("");
+    return lines.join("\n");
+  }
+
   // src/export-builder.mjs
   var EXPORT_FORMATS = {
     ALL: "all",
@@ -4736,78 +6897,42 @@ var doubanExporter = (() => {
     // 交付需求（打印、发给别人、粘进公众号/飞书后台）在原来的 5 种格式里没人做"。
     DOCX: "docx"
   };
-  function buildObsidianMd(items) {
-    const escapeMd = (text) => String(text || "").replace(/[`*_~\[\]()#+!{}>.<\\-]/g, "\\$&");
-    const now = (/* @__PURE__ */ new Date()).toISOString();
+  function buildObsidianMd(items, options = {}) {
+    const escapeMd = escapeObsidianInline;
+    const fields = options.fields instanceof Set ? options.fields : null;
+    const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
     const noteItems = items.filter(isNoteItem);
     const broadcastItems = items.filter(isBroadcastItem);
     const otherItems = items.filter((item) => !isNoteItem(item) && !isBroadcastItem(item));
     const files = [];
     if (otherItems.length > 0) {
-      const lines = [
-        "# \u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA",
-        "",
-        `\u5BFC\u51FA\u751F\u6210\u65F6\u95F4\uFF1A${now}`,
-        `\u6761\u76EE\u603B\u6570\uFF1A${otherItems.length}`,
-        "",
-        "---",
-        ""
-      ];
+      const usedNames = /* @__PURE__ */ new Map();
+      const propsByMedia = /* @__PURE__ */ new Map();
       otherItems.forEach((item, index) => {
-        const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u6761\u76EE") || `\u6761\u76EE ${index + 1}`;
-        lines.push(`## [[${safeTitle}]]`);
-        lines.push("");
-        lines.push("---");
-        lines.push(`\u7C7B\u578B\uFF1A${resolveItemMediaType(item)}`);
-        lines.push(`\u6807\u8BB0\u72B6\u6001\uFF1A${item.status || ""}`);
-        lines.push(`\u521B\u4F5C\u8005\uFF1A${item.creators || item.author || ""}`);
-        if (item.author) lines.push(`\u4F5C\u8005\uFF1A${item.author}`);
-        if (item.countryOrRegion) lines.push(`\u56FD\u5BB6/\u5730\u533A\uFF1A${item.countryOrRegion}`);
-        if (item.doubanRating) lines.push(`\u8C46\u74E3\u8BC4\u5206\uFF1A${item.doubanRating}`);
-        if (item.myRating) lines.push(`\u6211\u7684\u8BC4\u5206\uFF1A${item.myRating}`);
-        if (item.markedAt) lines.push(`\u6807\u8BB0\u65E5\u671F\uFF1A${item.markedAt}`);
-        if (item.dateText) lines.push(`\u53D1\u884C/\u51FA\u7248\u65E5\u671F\uFF1A${item.dateText}`);
-        if (item.year) lines.push(`\u5E74\u4EFD\uFF1A${item.year}`);
-        if (item.publisherOrStudio) lines.push(`\u51FA\u7248\u793E/\u5236\u7247\u5730\u533A/\u5382\u724C\uFF1A${item.publisherOrStudio}`);
-        if (item.identifier) lines.push(`ISBN/\u6761\u5F62\u7801/IMDb\uFF1A${item.identifier}`);
-        if (item.isbn) lines.push(`ISBN\uFF1A${item.isbn}`);
-        if (item.genre) lines.push(`\u6D41\u6D3E/\u7C7B\u578B\uFF1A${item.genre}`);
-        if (item.price) lines.push(`\u5B9A\u4EF7\uFF1A${item.price}`);
-        if (item.subjectId) lines.push(`\u8C46\u74E3\u6761\u76EE ID\uFF1A${item.subjectId}`);
-        if (item.link) lines.push(`\u8C46\u74E3\u94FE\u63A5\uFF1A${item.link}`);
-        if (item.cover) lines.push(`\u5C01\u9762\uFF1A![${safeTitle}](${item.cover})`);
-        if (item.fetchStatus) lines.push(`\u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus}`);
-        if (item.fetchError) lines.push(`\u6293\u53D6\u9519\u8BEF\uFF1A${item.fetchError}`);
-        lines.push("");
-        lines.push("---");
-        lines.push("");
-        if (item.comment) {
-          lines.push("### \u7B80\u8BC4");
-          lines.push("");
-          lines.push(escapeMd(item.comment));
-          lines.push("");
-        }
-        if (item.summary) {
-          lines.push("### \u6458\u8981");
-          lines.push("");
-          lines.push(escapeMd(item.summary));
-          lines.push("");
-        }
-        if (item.rawInfo && Object.keys(item.rawInfo).length > 0) {
-          lines.push("### \u539F\u59CB\u4FE1\u606F");
-          lines.push("");
-          lines.push("```json");
-          lines.push(JSON.stringify(item.rawInfo, null, 2));
-          lines.push("```");
-          lines.push("");
-        }
-        lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u4E66\u5F71\u97F3 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-        lines.push("");
-        lines.push("---");
-        lines.push("");
+        const file = buildSubjectObsidianFile(item, { index, now, fields, usedNames });
+        files.push({
+          fileName: file.fileName,
+          content: file.content,
+          mimeType: "text/markdown;charset=utf-8;"
+        });
+        const merged = propsByMedia.get(file.mediaType) || [];
+        file.props.forEach((prop) => {
+          if (!merged.includes(prop)) merged.push(prop);
+        });
+        propsByMedia.set(file.mediaType, merged);
       });
-      const fileName = `douban-other-${now.replace(/[:.-]/g, "")}.obsidian.md`;
-      files.push({ fileName, content: lines.join("\n") });
+      propsByMedia.forEach((props, mediaType) => {
+        const category = OBSIDIAN_CATEGORY[mediaType];
+        if (!category) return;
+        const content = buildObsidianBaseFile(mediaType, { props });
+        if (!content) return;
+        files.push({
+          // .base 与条目目录同级，解压后天然在一起
+          fileName: `${OBSIDIAN_ROOT_FOLDER}/${category.baseName}.base`,
+          content,
+          mimeType: "text/plain;charset=utf-8;"
+        });
+      });
     }
     noteItems.forEach((item, index) => {
       const safeTitle = escapeMd(item.title || "\u672A\u547D\u540D\u65E5\u8BB0") || `\u65E5\u8BB0-${index + 1}`;
@@ -4858,30 +6983,24 @@ var doubanExporter = (() => {
         });
         lines.push("");
       }
-      if (item.tags && item.tags.length > 0) {
-        lines.push("## \u6807\u7B7E");
-        lines.push("");
-        lines.push(item.tags.map((t) => `#${escapeMd(t)}`).join(" "));
-        lines.push("");
-      }
-      if (item.author) {
-        lines.push("## \u4F5C\u8005");
-        lines.push("");
-        lines.push(item.author);
-        lines.push("");
-      }
       lines.push("---");
       lines.push("");
-      lines.push(`> \u6293\u53D6\u72B6\u6001\uFF1A${item.fetchStatus || "\u672A\u77E5"}`);
-      if (item.fetchError) {
-        lines.push(`> \u6293\u53D6\u9519\u8BEF\uFF1A${escapeMd(item.fetchError)}`);
+      if (item.fetchStatus === "failed") {
+        lines.push(`> [!warning] \u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25`);
+        if (item.fetchError) lines.push(`> ${escapeMd(item.fetchError)}`);
+        lines.push("");
       }
-      lines.push("> \u6765\u6E90\uFF1A\u8C46\u74E3\u65E5\u8BB0 | \u5BFC\u51FA\u5DE5\u5177\uFF1Adouban-books-movies-music-exporter");
-      files.push({ fileName, content: lines.join("\n") });
+      lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u7BC7\u65E5\u8BB0](${item.link})` : "\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210");
+      lines.push("");
+      files.push({ fileName, content: lines.join("\n"), mimeType: "text/markdown;charset=utf-8;" });
     });
     broadcastItems.forEach((item, index) => {
       const fileName = buildBroadcastMdFileName(item, index);
-      files.push({ fileName, content: buildBroadcastMarkdown(item, { now, escapeMd }) });
+      files.push({
+        fileName,
+        content: buildBroadcastMarkdown(item, { now, escapeMd }),
+        mimeType: "text/markdown;charset=utf-8;"
+      });
     });
     return files;
   }
@@ -4925,7 +7044,7 @@ var doubanExporter = (() => {
       const head = sr.url ? `[${escapeMd(sr.title || "\u5173\u8054\u6761\u76EE")}](${sr.url})` : escapeMd(sr.title || "\u5173\u8054\u6761\u76EE");
       lines.push(`## \u5173\u8054\u6761\u76EE`);
       lines.push("");
-      lines.push(`- ${head}${sr.rating ? ` \xB7 \u6211\u7684\u8BC4\u5206 ${sr.rating} \u661F` : ""}`);
+      lines.push(`- ${head}${sr.rating ? ` \xB7 \u6211\u7684\u8BC4\u5206 ${renderStarRating(sr.rating)}` : ""}`);
       if (sr.summary) lines.push(`- \u6458\u8981\uFF1A${escapeMd(sr.summary)}`);
       lines.push("");
     }
@@ -4969,31 +7088,51 @@ var doubanExporter = (() => {
       lines.push(`> \u4E92\u52A8\uFF1A\u8D5E ${item.stats.likes || 0} \xB7 \u56DE\u5E94 ${item.stats.comments || 0}`);
       lines.push("");
     }
-    lines.push(`> \u6765\u6E90\uFF1A\u8C46\u74E3\u5E7F\u64AD \xB7 ${item.link || ""}`);
+    lines.push(item.link ? `\u{1F4D6} [\u5728\u8C46\u74E3\u67E5\u770B\u8FD9\u6761\u5E7F\u64AD](${item.link})` : "\u{1F4D6} \u672C\u6587\u4EF6\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300D\u751F\u6210");
     lines.push("");
     return lines.join("\n");
   }
   function buildMarkdownBundle(files, baseName, meta = {}) {
     if (!Array.isArray(files) || files.length <= 1) return null;
     const entries = files.map((f) => ({ name: `douban-markdown/${f.fileName}`, data: utf8Bytes(String(f.content == null ? "" : f.content)) }));
-    const noteCount = meta.noteCount == null ? files.length : meta.noteCount;
-    entries.unshift({
-      name: "douban-markdown/README.txt",
-      data: utf8Bytes(
-        [
-          "\u8C46\u74E3\u5BFC\u51FA \xB7 Markdown \u6587\u4EF6\u5305",
-          `\u751F\u6210\u65F6\u95F4\uFF1A${meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()}`,
-          `\u6587\u4EF6\u6570\uFF1A${files.length}\uFF08\u5176\u4E2D\u65E5\u8BB0 ${noteCount} \u7BC7\uFF09`,
-          "",
-          "\u7528\u6CD5\uFF1A",
-          "  1) \u89E3\u538B\u540E\u628A douban-markdown \u6587\u4EF6\u5939\u6574\u4F53\u62D6\u8FDB Obsidian \u7684 vault \u76EE\u5F55\u5373\u53EF\uFF1B",
-          "  2) \u6BCF\u4E2A .md \u9876\u90E8\u90FD\u6709 YAML frontmatter\uFF08\u6807\u9898 / \u8C46\u74E3 ID / \u53D1\u5E03\u65F6\u95F4 / \u6807\u7B7E\uFF09\uFF0C",
-          "     \u53EF\u4EE5\u76F4\u63A5\u88AB Obsidian\u3001Logseq\u3001Hugo \u7B49\u5DE5\u5177\u7D22\u5F15\uFF1B",
-          "  3) \u56FE\u7247\u4E0E\u5916\u94FE\u4FDD\u7559\u4E3A\u53EF\u70B9\u51FB\u94FE\u63A5\uFF0C\u5305\u5185\u4E0D\u542B\u56FE\u7247\u6587\u4EF6\uFF08\u907F\u514D\u518D\u53D1\u4E00\u8F6E\u8BF7\u6C42\u89E6\u53D1\u98CE\u63A7\uFF09\u3002"
-        ].join("\n")
-      )
-    });
+    const isSub = (f) => String(f.fileName).startsWith(`${OBSIDIAN_ROOT_FOLDER}/`);
+    const isBroad = (f) => String(f.fileName).startsWith("broadcasts/");
+    const noteCount = meta.noteCount == null ? files.filter((f) => String(f.fileName).endsWith(".md") && !isSub(f) && !isBroad(f)).length : meta.noteCount;
+    const subjectCount = meta.subjectCount == null ? files.filter(isSub).length : meta.subjectCount;
+    const broadcastCount = meta.broadcastCount == null ? files.filter(isBroad).length : meta.broadcastCount;
+    const baseFiles = files.filter((f) => String(f.fileName).endsWith(".base")).map((f) => f.fileName);
+    const readme = [
+      "\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA \xB7 Obsidian \u6587\u4EF6\u5305",
+      "",
+      "\u672C\u5305\u7531\u300C\u8C46\u74E3\u4E66\u5F71\u97F3\u5BFC\u51FA\u5DE5\u5177\u300Ddouban-books-movies-music-exporter \u751F\u6210",
+      `\u5BFC\u51FA\u65F6\u95F4\uFF1A${meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()}`,
+      `\u5185\u5BB9\uFF1A\u4E66\u5F71\u97F3\u6761\u76EE ${subjectCount} \u7BC7 \xB7 \u65E5\u8BB0 ${noteCount} \u7BC7 \xB7 \u5E7F\u64AD ${broadcastCount} \u6761 \xB7 \u89C6\u56FE\u6587\u4EF6 ${baseFiles.length} \u4E2A`,
+      "",
+      "\u600E\u4E48\u7528\uFF0830 \u79D2\uFF09\uFF1A",
+      "  1) \u89E3\u538B\u540E\u628A douban-markdown \u76EE\u5F55\u91CC\u7684**\u5168\u90E8\u5185\u5BB9**\u590D\u5236\u8FDB vault \u6839\u76EE\u5F55\uFF0C\u518D\u91CD\u5F00 Obsidian",
+      "     \uFF08\u76EE\u5F55\u7ED3\u6784\uFF1ADouban/\u4E66\xB7\u5F71\xB7\u97F3 \u6BCF\u4E2A\u6761\u76EE\u4E00\u7BC7\u3001Douban/*.base \u89C6\u56FE\u3001broadcasts/ \u6BCF\u6761\u5E7F\u64AD\u4E00\u7BC7\uFF0C",
+      "      \u65E5\u8BB0 .md \u5E73\u94FA\u5728\u5305\u6839\u76EE\u5F55\uFF09\uFF1B",
+      "  2) \u53CC\u51FB .base \u6587\u4EF6\uFF08\u5982 \u8C46\u74E3\u4E66\u7C4D.base\uFF09\u5C31\u662F\u8868\u683C\u754C\u9762 \u2014\u2014 Obsidian 1.9+ \u5185\u7F6E Bases\uFF0C",
+      "     \u4E0D\u9700\u8981\u88C5\u4EFB\u4F55\u63D2\u4EF6\uFF1B\u6BCF\u4E2A\u89C6\u56FE\u9876\u90E8\u53EF\u5207\u6362\u300C\u5168\u90E8 / \u6309\u72B6\u6001\u5206\u7EC4 / \u5C01\u9762\u5899\u300D\uFF1B",
+      "  3) \u5C01\u9762\u5899\uFF1A\u8FDB Cards \u89C6\u56FE \u2192 \u53F3\u4E0A\u89D2\u8BBE\u7F6E \u2192 Image property \u9009 cover\uFF1B",
+      "  4) \u88C5\u4E86 Dataview \u7684\u8BDD\uFF0C\u5C5E\u6027\u540C\u6837\u53EF\u7528\uFF08status / my_rating / douban_rating / creators \u2026\uFF09\u3002",
+      "",
+      "\u8BF4\u660E\uFF1A",
+      "  \xB7 \u4E00\u4E2A\u6761\u76EE = \u4E00\u4E2A .md\uFF0C\u56E0\u6B64\u53EF\u4EE5 [[\u53CC\u94FE]]\u3001\u6309\u5C5E\u6027\u7B5B\u9009\uFF1B\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u540C\u7406\uFF1B",
+      "  \xB7 \u6B63\u6587\u91CC\u4E0D\u518D\u9010\u6761\u91CD\u590D\u300C\u6293\u53D6\u72B6\u6001 / \u6765\u6E90 / \u5BFC\u51FA\u5DE5\u5177\u300D\uFF0C\u9700\u8981\u7684\u8FC7\u7A0B\u5B57\u6BB5\uFF08\u542B pending \u72B6\u6001\uFF09",
+      "    \u5B8C\u6574\u4FDD\u7559\u5728\u540C\u6279 .json / .csv \u4EA7\u7269\u91CC\uFF1B",
+      "  \xB7 \u5305\u5185\u4E0D\u542B\u56FE\u7247\u6587\u4EF6\uFF08\u907F\u514D\u518D\u53D1\u4E00\u8F6E\u8BF7\u6C42\u89E6\u53D1\u98CE\u63A7\uFF09\uFF0C\u56FE\u7247\u4E0E\u5916\u94FE\u4FDD\u6301\u53EF\u70B9\u51FB\u3002",
+      ""
+    ].join("\n");
+    entries.unshift({ name: "douban-markdown/README.txt", data: utf8Bytes(readme) });
     return { fileName: `${baseName}.obsidian.zip`, content: createZip(entries), mimeType: "application/zip" };
+  }
+  function resolveNotionMediaKind(selectedMedia, items) {
+    const want = String(selectedMedia || "").toLowerCase();
+    if (!NOTION_SCHEMAS[want]) return "";
+    const kinds = new Set((items || []).map((it) => String(resolveItemMediaType(it) || "").toLowerCase()));
+    if (kinds.size !== 1 || !kinds.has(want)) return "";
+    return want;
   }
   function createDownloads(items, selectedMedia, mode, selectedFields, selectedFormats, options = {}) {
     const validation = validateSelectedFields(selectedFields);
@@ -5009,9 +7148,11 @@ var doubanExporter = (() => {
     const base = `douban-${selectedMedia}-${mode}-${datePart}`;
     const includeNoteFields = sortedItems.some(isNoteItem);
     const includeBroadcastFields = sortedItems.some(isBroadcastItem);
+    const medias = [...new Set(sortedItems.map((i) => resolveItemMediaType(i)))];
     const headerOptions = {
       includeNoteFields,
       includeBroadcastFields,
+      medias,
       columnLabels: options && options.columnLabels ? options.columnLabels : null
     };
     const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
@@ -5027,16 +7168,44 @@ var doubanExporter = (() => {
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
-      const notionRows = buildNotionRows(sortedItems, headerOptions);
-      const notionCsv = createCsvText(notionRows, notionHeaders);
-      downloads.notion = {
-        fileName: `${base}.notion.csv`,
-        content: notionCsv,
-        mimeType: "text/csv;charset=utf-8;"
-      };
+      const groupMedia = resolveNotionMediaKind(selectedMedia, sortedItems);
+      if (groupMedia) {
+        const csv = buildNotionCsv(groupMedia, sortedItems, {
+          selectedFields: selectedFields && selectedFields.size ? selectedFields : null
+        });
+        assertNotionBundleIntegrity({ files: [{ fileName: csv.fileName, content: csv.content }], medias: [groupMedia] });
+        downloads.notion = {
+          fileName: csv.fileName,
+          content: csv.content,
+          mimeType: "text/csv;charset=utf-8;",
+          perDatabase: true,
+          database: NOTION_SCHEMAS[groupMedia].database,
+          columns: csv.columns
+        };
+        if (PAGE_DIRS[groupMedia]) {
+          const bundle = buildNotionBundle({ [groupMedia]: sortedItems }, { columnLabels: headerOptions.columnLabels });
+          assertNotionBundleIntegrity(bundle);
+          downloads.notion.bundle = {
+            fileName: `${base}.notion.zip`,
+            content: createZip(bundle.files.map((f) => ({ name: f.fileName, data: f.content }))),
+            mimeType: "application/zip",
+            fileCount: bundle.files.length
+          };
+        }
+      } else {
+        const notionRows = buildNotionRows(sortedItems, headerOptions);
+        const notionCsv = createCsvText(notionRows, notionHeaders);
+        downloads.notion = {
+          fileName: `${base}.notion.csv`,
+          content: notionCsv,
+          mimeType: "text/csv;charset=utf-8;",
+          perDatabase: false,
+          mixedBatch: true
+        };
+      }
     }
     if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN)) {
-      const obsidianFiles = buildObsidianMd(sortedItems);
+      const obsidianFiles = buildObsidianMd(sortedItems, { fields: selectedFields, now: nowIso });
       downloads.obsidian = {
         files: obsidianFiles.map((f) => ({
           fileName: f.fileName,
@@ -5045,7 +7214,9 @@ var doubanExporter = (() => {
         })),
         bundle: buildMarkdownBundle(obsidianFiles, base, {
           createdAt: nowIso,
-          noteCount: sortedItems.filter(isNoteItem).length
+          noteCount: sortedItems.filter(isNoteItem).length,
+          broadcastCount: sortedItems.filter(isBroadcastItem).length,
+          subjectCount: sortedItems.filter((it) => !isNoteItem(it) && !isBroadcastItem(it)).length
         }),
         count: obsidianFiles.length
       };
@@ -5801,7 +7972,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.3.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.4.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -5949,6 +8120,18 @@ var doubanExporter = (() => {
     function getCurrentStart() {
       const params = new URLSearchParams(location.search);
       return Number(params.get("start") || "0");
+    }
+    function getBroadcastPageCursor() {
+      const params = new URLSearchParams(location.search);
+      const rawStart = params.get("start");
+      if (rawStart !== null && rawStart !== "") return Number(rawStart) || 0;
+      for (const key of ["p", "page", "pn", "offset"]) {
+        const value = params.get(key);
+        if (value !== null && /^\d+$/.test(value)) return Number(value);
+      }
+      const dbx = params.get("dbx_page");
+      if (dbx !== null && /^\d+$/.test(dbx)) return Number(dbx);
+      return 0;
     }
     function getMediaTypeFromHost() {
       if (location.hostname.startsWith("book.")) return "book";
@@ -6191,8 +8374,10 @@ var doubanExporter = (() => {
         </button>
       </div>
       <div id="douban-media-export-panel-body" style="margin-top:8px;"></div>
+      <div id="douban-media-export-panel-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(panel);
+      mountDiagnosticRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -6238,8 +8423,10 @@ var doubanExporter = (() => {
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
+      <div id="douban-media-export-overlay-foot" data-dbx-diag-foot style="margin-top:10px;border-top:1px solid #eee;padding-top:8px;font-size:12px;color:#666;"></div>
     `;
       document.body.appendChild(overlay);
+      mountDiagnosticRow(overlay);
       setupCollapsibleBox(overlay, {
         bodySelector: "#douban-media-export-overlay-body",
         toggleSelector: "#douban-media-export-overlay-toggle",
@@ -6734,8 +8921,23 @@ ${storageNotice}` : message;
     function statusTextForItem(selectedMedia, actualMedia, mode) {
       const media = MEDIA[actualMedia] || MEDIA[selectedMedia] || MEDIA.mixed;
       if (mode === "doulist") return "\u8C46\u5217";
+      const code = codeForLabel(actualMedia || selectedMedia, mode) || (MODE_ALIAS_TO_CODE[mode] || "");
+      const label = labelForCode(actualMedia || selectedMedia, code);
+      if (label) return label;
       return mode === "collect" ? media.statusCollect : media.statusWish;
     }
+    const MODE_ALIAS_TO_CODE = {
+      done: "collect",
+      finished: "collect",
+      marking: "do",
+      doing: "do",
+      reading: "do",
+      watching: "do",
+      listening: "do",
+      want: "wish",
+      mark: "wish",
+      toread: "wish"
+    };
     let lastListScope = null;
     function getListScopeNotice() {
       return lastListScope ? describeListScope(lastListScope) : "";
@@ -6807,6 +9009,12 @@ ${storageNotice}` : message;
       return items;
     }
     function httpGetText(url) {
+      return httpGetTextRaw(url).then((html) => {
+        recordPageSample(url, html);
+        return html;
+      });
+    }
+    function httpGetTextRaw(url) {
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -6916,6 +9124,227 @@ ${storageNotice}` : message;
         );
         await sleep(backoffMs);
         return fetchWithRetry(url, attempt + 1);
+      }
+    }
+    const DIAGNOSTIC_SAMPLE_LIMIT = 12;
+    const DIAGNOSTIC_SAMPLE_BYTES = 3e5;
+    const diagnosticSamples = [];
+    function classifySampleUrl(url) {
+      const u = String(url || "");
+      if (/\/subject\/\d+/.test(u)) {
+        if (/book\.douban/.test(u)) return "book-detail";
+        if (/movie\.douban/.test(u)) return "movie-detail";
+        if (/music\.douban/.test(u)) return "music-detail";
+        return "subject-detail";
+      }
+      if (/\/note\/\d+/.test(u)) return "note-detail";
+      if (/\/status\/\d+/.test(u)) return "broadcast-detail";
+      if (/\/statuses/.test(u)) return "broadcast-list";
+      if (/\/notes/.test(u)) return "note-list";
+      if (/\/collect|\/do|\/wish/.test(u)) return "subject-list";
+      return "other";
+    }
+    function recordPageSample(url, html) {
+      try {
+        const text = String(html || "");
+        if (!text) return;
+        const kind = classifySampleUrl(url);
+        const sameKind = diagnosticSamples.filter((x) => x.kind === kind);
+        if (sameKind.length >= 4) {
+          const oldest = sameKind[0];
+          const i = diagnosticSamples.indexOf(oldest);
+          if (i >= 0) diagnosticSamples.splice(i, 1);
+        }
+        while (diagnosticSamples.length >= DIAGNOSTIC_SAMPLE_LIMIT) diagnosticSamples.shift();
+        const existing = diagnosticSamples.findIndex((x) => x.url === url);
+        if (existing >= 0) diagnosticSamples.splice(existing, 1);
+        diagnosticSamples.push({
+          url,
+          kind,
+          capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          bytes: text.length,
+          truncated: text.length > DIAGNOSTIC_SAMPLE_BYTES,
+          html: text.slice(0, DIAGNOSTIC_SAMPLE_BYTES)
+        });
+      } catch (_) {
+      }
+    }
+    function diagnosticSummary() {
+      const byKind = {};
+      for (const x of diagnosticSamples) byKind[x.kind] = (byKind[x.kind] || 0) + 1;
+      return {
+        version: SCRIPT_VERSION,
+        collectedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+        pageUrl: typeof location !== "undefined" ? location.href : "",
+        samples: diagnosticSamples.map((x) => ({ url: x.url, kind: x.kind, bytes: x.bytes, truncated: x.truncated, capturedAt: x.capturedAt })),
+        byKind,
+        archives: (() => {
+          try {
+            const info = collectArchiveEntries();
+            return { count: info.totals.count, items: info.totals.items, bytes: info.totals.bytes, corrupt: info.corrupt.length, storageUnavailable: Boolean(info.storageUnavailable) };
+          } catch (_) {
+            return { error: "\u8BFB\u4E0D\u51FA\u5B58\u6863" };
+          }
+        })()
+      };
+    }
+    function buildDiagnosticZip(options = {}) {
+      const includePersonalBodies = Boolean(options.includePersonalBodies);
+      const allRedactions = [];
+      const prepare = (html) => {
+        let text = String(html === void 0 || html === null ? "" : html);
+        if (!includePersonalBodies && looksLikePersonalBodyPage(text)) {
+          text = stripPersonalBodies(text).text;
+        }
+        const red = redactSensitive(text);
+        for (const r of red.redactions) {
+          const hit = allRedactions.find((x) => x.type === r.type);
+          if (hit) hit.count += r.count;
+          else allRedactions.push({ ...r });
+        }
+        return red.text;
+      };
+      const summary = diagnosticSummary();
+      summary.privacy = buildPrivacyStamp({
+        redactions: allRedactions,
+        includePersonalBodies,
+        samples: summary.samples,
+        limits: { count: DIAGNOSTIC_SAMPLE_LIMIT, bytes: DIAGNOSTIC_SAMPLE_BYTES }
+      });
+      const entries = [
+        {
+          name: "README.txt",
+          data: buildDiagnosticDisclosure({
+            version: summary.version,
+            collectedAt: summary.collectedAt,
+            pageUrl: summary.pageUrl,
+            userAgent: summary.userAgent,
+            samples: summary.samples,
+            sampleLimit: DIAGNOSTIC_SAMPLE_LIMIT,
+            sampleByteLimit: DIAGNOSTIC_SAMPLE_BYTES,
+            includePersonalBodies
+          })
+          // 旧版把说明直接写在代码里（含"样本里含你自己的 Cookie 无关内容"这种误导性说法），
+          // 现在收敛到 src/diagnostic-privacy.mjs，让隐私口径能被单测指名验证。
+          /* eslint-disable */
+          /* legacy: [
+            '豆瓣导出工具 · 诊断包',
+            '',
+            `版本：${summary.version}`,
+            `生成时间：${summary.collectedAt}`,
+            `当前页面：${summary.pageUrl}`,
+            `浏览器：${summary.userAgent}`,
+            '',
+            '这个包是用来定位「某一列抓不到」的：',
+            '· this-page.html     —— 你点按钮时所在页面的原始 HTML',
+            '· samples/NN-*.html  —— 本轮抓取实际拿到的豆瓣页面（列表页 / 详情页各留几份）',
+            '· summary.json       —— 样本清单与本地断点存档概况',
+            '',
+            `本轮共留了 ${summary.samples.length} 份页面样本（上限 ${DIAGNOSTIC_SAMPLE_LIMIT} 份，单份上限 ${DIAGNOSTIC_SAMPLE_BYTES} 字符，超出会截断并在 summary.json 里标 truncated）。`,
+            '样本里含你自己的 Cookie 无关内容，但会带用户名与条目链接 —— 只发给要帮你排错的人。',
+          ].join('\n'),
+          */
+        },
+        { name: "summary.json", data: JSON.stringify(summary, null, 2) },
+        {
+          name: "this-page.html",
+          data: (() => {
+            try {
+              return prepare(String(document.documentElement?.outerHTML || "")).slice(0, DIAGNOSTIC_SAMPLE_BYTES);
+            } catch (_) {
+              return "\uFF08\u8BFB\u4E0D\u5230\u5F53\u524D\u9875\u9762 DOM\uFF09";
+            }
+          })()
+        }
+      ];
+      diagnosticSamples.forEach((x, i) => {
+        const slug = String(x.url).replace(/^https?:\/\//, "").replace(/[^\w.\/-]+/g, "_").slice(-90);
+        entries.push({ name: `samples/${String(i + 1).padStart(2, "0")}-${x.kind}-${slug}.html`, data: prepare(x.html) });
+      });
+      const seen = /* @__PURE__ */ new Set();
+      const safe = entries.filter((e) => {
+        if (seen.has(e.name)) return false;
+        seen.add(e.name);
+        return true;
+      });
+      return { fileName: `douban-diagnostic-${SCRIPT_VERSION}.zip`, mimeType: "application/zip", files: safe };
+    }
+    function mountDiagnosticRow(panel) {
+      const foot = panel.querySelector("[data-dbx-diag-foot]");
+      if (!foot || foot.dataset.mounted) return;
+      foot.dataset.mounted = "1";
+      const line = document.createElement("div");
+      line.style.cssText = "display:flex;gap:6px;align-items:center;";
+      const hint = document.createElement("span");
+      hint.style.cssText = "flex:1;";
+      hint.textContent = "\u67D0\u5217\u6293\u4E0D\u5230\uFF1F\u5148\u628A\u771F\u5B9E\u9875\u9762\u6837\u672C\u53D1\u7ED9\u5E2E\u4F60\u6392\u9519\u7684\u4EBA";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "douban-diagnostic-button";
+      btn.textContent = "\u5BFC\u51FA\u8BCA\u65AD\u5305";
+      btn.style.cssText = "border:1px solid #bcd;background:#f4f8ff;color:#2b6cb0;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;";
+      btn.addEventListener("click", () => downloadDiagnosticPackage());
+      line.appendChild(hint);
+      line.appendChild(btn);
+      foot.appendChild(line);
+    }
+    function setDiagnosticNote(text) {
+      try {
+        const host = document.querySelector("[data-dbx-diag-foot]");
+        if (!host) return;
+        let note = host.querySelector("[data-dbx-diag-note]");
+        if (!note) {
+          note = document.createElement("div");
+          note.setAttribute("data-dbx-diag-note", "1");
+          note.style.cssText = "margin-top:6px;color:#2b6cb0;";
+          host.appendChild(note);
+        }
+        note.textContent = text;
+      } catch (_) {
+      }
+    }
+    function downloadDiagnosticPackage() {
+      return new Promise((resolve) => {
+        const consent = document.createElement("label");
+        consent.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:8px 0 0 0;font-size:13px;";
+        consent.innerHTML = '<input type="checkbox" style="margin-top:3px;">';
+        const consentText = document.createElement("span");
+        consentText.textContent = "\u628A\u65E5\u8BB0 / \u5E7F\u64AD\u7684\u6B63\u6587\u539F\u6837\u653E\u8FDB\u8BCA\u65AD\u5305\uFF08\u9ED8\u8BA4\u4E0D\u653E\uFF09\u3002\u51ED\u636E\u3001\u624B\u673A\u53F7\u3001\u90AE\u7BB1\u3001\u4E2A\u4EBA\u8BC4\u5206\u4E0E\u77ED\u8BC4\u65E0\u8BBA\u52FE\u4E0D\u52FE\u90FD\u4F1A\u88AB\u8131\u654F\u3002";
+        consent.appendChild(consentText);
+        openDialog(document, {
+          title: "\u5BFC\u51FA\u8BCA\u65AD\u5305",
+          description: "\u8BCA\u65AD\u5305\u53EA\u5728\u4F60\u672C\u5730\u751F\u6210\uFF0C\u4E0D\u4F1A\u4E0A\u4F20\u3002\u91CC\u9762\u662F\u5F53\u524D\u9875\u9762\u4E0E\u672C\u8F6E\u6293\u53D6\u5230\u7684\u8C46\u74E3\u9875\u9762\u6837\u672C\uFF0C\u7528\u4E8E\u5B9A\u4F4D\u300C\u67D0\u4E00\u5217\u6293\u4E0D\u5230\u300D\u3002",
+          contentNodes: [consent],
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: "\u751F\u6210\u5E76\u4E0B\u8F7D", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              setDiagnosticNote("\u5DF2\u53D6\u6D88\uFF1A\u6CA1\u6709\u751F\u6210\u8BCA\u65AD\u5305\u3002");
+              resolve(false);
+              return;
+            }
+            resolve(deliverDiagnosticZip(consent.querySelector("input")?.checked));
+          }
+        });
+      });
+    }
+    function deliverDiagnosticZip(includePersonalBodies) {
+      try {
+        const pkg = buildDiagnosticZip({ includePersonalBodies });
+        const url = createBlobUrl(createZip(pkg.files.map((f) => ({ name: f.name, data: f.data }))), "application/zip");
+        triggerDownload(url, pkg.fileName);
+        setDiagnosticNote(
+          `\u5DF2\u5BFC\u51FA ${pkg.fileName}\uFF08\u542B ${Math.max(0, pkg.files.length - 3)} \u4EFD\u9875\u9762\u6837\u672C\uFF0C${includePersonalBodies ? "\u542B\u65E5\u8BB0/\u5E7F\u64AD\u6B63\u6587" : "\u672A\u542B\u65E5\u8BB0\u4E0E\u5E7F\u64AD\u6B63\u6587"}\uFF09`
+        );
+        return true;
+      } catch (error) {
+        console.warn("[\u8C46\u74E3\u5907\u4EFD] \u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A", error);
+        alert(`\u8BCA\u65AD\u5305\u5BFC\u51FA\u5931\u8D25\uFF1A${error?.message || error}`);
+        return false;
       }
     }
     function cleanInfoLabel(label) {
@@ -7207,6 +9636,15 @@ ${storageNotice}` : message;
         )?.textContent || qs(
           ".related_info .indent",
           doc
+        )?.textContent || // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
+        // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
+        // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
+        qs(
+          '#link-report [property="v:summary"]',
+          doc
+        )?.textContent || qs(
+          '[property="v:summary"]',
+          doc
         )?.textContent
       ) || "";
       let creators = "";
@@ -7223,6 +9661,16 @@ ${storageNotice}` : message;
       let genre = "";
       let binding = "";
       let edition = "";
+      let pages = "";
+      let series = "";
+      let medium = "";
+      let discCount = "";
+      let originalTitle = "";
+      let language = "";
+      let director = "";
+      let writers = "";
+      let casts = "";
+      let imdb = "";
       if (media === "book") {
         author = extractBookAuthor(
           infoMap,
@@ -7272,6 +9720,27 @@ ${storageNotice}` : message;
             "Edition"
           ]
         );
+        pages = getInfoValue(
+          infoMap,
+          [
+            "\u9875\u6570",
+            "Pages"
+          ]
+        );
+        series = getInfoValue(
+          infoMap,
+          [
+            "\u4E66\u7CFB",
+            "\u4ECE\u4E66"
+          ]
+        );
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u539F\u4F5C\u540D",
+            "\u539F\u6587\u540D"
+          ]
+        );
         genre = "";
       }
       if (media === "movie") {
@@ -7300,10 +9769,30 @@ ${storageNotice}` : message;
           /[()]/g,
           ""
         ) || "";
-        creators = getInfoValue(
+        director = getInfoValue(
           infoMap,
-          ["\u5BFC\u6F14"]
-        ) || item.intro || "";
+          ["\u5BFC\u6F14", "Director"]
+        );
+        writers = getInfoValue(
+          infoMap,
+          ["\u7F16\u5267", "Writer", "Writers"]
+        );
+        casts = getInfoValue(
+          infoMap,
+          ["\u4E3B\u6F14", "Actor", "Actors", "\u6F14\u5458"]
+        );
+        creators = director || writers || casts || item.intro || "";
+        imdb = getInfoValue(
+          infoMap,
+          ["IMDb"]
+        );
+        language = getInfoValue(
+          infoMap,
+          [
+            "\u8BED\u8A00",
+            "Language"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -7314,10 +9803,7 @@ ${storageNotice}` : message;
         dateText = releaseDates.join(" / ") || yearText || "";
         year = (yearText.match(/\d{4}/) || [""])[0] || (dateText.match(/\d{4}/) || [""])[0];
         publisherOrStudio = countryOrRegion;
-        identifier = getInfoValue(
-          infoMap,
-          ["IMDb"]
-        );
+        identifier = imdb;
         genre = genres.join(" / ");
       }
       if (media === "music") {
@@ -7372,6 +9858,20 @@ ${storageNotice}` : message;
           infoMap,
           ["\u6D41\u6D3E"]
         );
+        medium = getInfoValue(
+          infoMap,
+          [
+            "\u4ECB\u8D28",
+            "Format"
+          ]
+        );
+        discCount = getInfoValue(
+          infoMap,
+          [
+            "\u5531\u7247\u6570",
+            "\u789F\u7247\u6570"
+          ]
+        );
       }
       return {
         ...item,
@@ -7397,8 +9897,21 @@ ${storageNotice}` : message;
         genre: normalizeText(genre),
         binding: normalizeText(binding),
         edition: normalizeText(edition),
+        pages: normalizeText(pages),
+        series: normalizeText(series),
+        medium: normalizeText(medium),
+        discCount: normalizeText(discCount),
+        director: normalizeText(director),
+        writers: normalizeText(writers),
+        casts: normalizeText(casts),
+        imdb: normalizeText(imdb),
+        originalTitle: normalizeText(originalTitle),
+        language: normalizeText(language),
         rawInfo: infoMap,
-        fetchStatus: "ok",
+        // 状态词表只有 pending/running/completed/failed/skipped；写 "ok" 会被
+        // normalizeFetchStatus 归到 pending，看起来就像"没抓过"。真正的 completed
+        // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
+        fetchStatus: "skipped",
         fetchError: "",
         encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
       };
@@ -7498,6 +10011,7 @@ ${storageNotice}` : message;
         items,
         worker: async (item) => {
           try {
+            if (markEnrichmentRunning(item)) await flushCheckpoint(false);
             const out = await enrichItem(item);
             settled.push(out);
             await flushCheckpoint(false);
@@ -7642,13 +10156,30 @@ ${storageNotice}` : message;
         };
       }
       if (selectedFormats.has(EXPORT_FORMATS.NOTION) && pureDownloads.notion) {
-        downloads.notion = {
-          fileName: `${base}.notion.csv`,
-          url: createBlobUrl(
-            pureDownloads.notion.content,
-            "text/csv;charset=utf-8;"
-          )
-        };
+        const bundle = pureDownloads.notion.bundle;
+        if (bundle) {
+          downloads.notion = {
+            fileName: bundle.fileName,
+            url: createBlobUrl(bundle.content, "application/zip"),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database,
+            // zip 形态：正文走 .md 页面，CSV 只是属性表
+            bundle,
+            // 不再为 zip 里已经装着的那份 CSV 额外建一个 Blob URL：
+            // 多建等于白占内存，也会被 E2E 的"每个交付物恰好一个 URL"抓到（E2E.35）。
+            csvFileName: pureDownloads.notion.fileName
+          };
+        } else {
+          downloads.notion = {
+            fileName: pureDownloads.notion.fileName || `${base}.notion.csv`,
+            url: createBlobUrl(
+              pureDownloads.notion.content,
+              "text/csv;charset=utf-8;"
+            ),
+            perDatabase: pureDownloads.notion.perDatabase,
+            database: pureDownloads.notion.database
+          };
+        }
       }
       if (selectedFormats.has(EXPORT_FORMATS.OBSIDIAN) && pureDownloads.obsidian) {
         const bundle = pureDownloads.obsidian.bundle;
@@ -7848,28 +10379,47 @@ ${storageNotice}` : message;
       if (!isProfileAutoRun()) return null;
       return profileRunPlan();
     }
-    function saveProfileFromRun(run2) {
-      try {
-        profileUi().promptSaveAs(run2, () => {
-        });
-      } catch (error) {
-        console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-save-failed: ${String(error && error.message || error)}`);
+    function conditionalFieldGroups() {
+      return [
+        { label: "\u65E5\u8BB0\u4E13\u5C5E\u5217", ids: NOTE_FIELD_IDS },
+        { label: "\u5E7F\u64AD\u4E13\u5C5E\u5217", ids: BROADCAST_FIELD_IDS }
+      ];
+    }
+    function filledFieldsNote(reconcile) {
+      const filled = reconcile && reconcile.filled || [];
+      const partial = reconcile && reconcile.partial || [];
+      const omitted = reconcile && reconcile.omitted || [];
+      const parts = [];
+      if (filled.length) {
+        parts.push(
+          `\u65B9\u6848\u91CC\u6CA1\u63D0\u53CA${filled.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001")}\uFF0C\u5DF2\u6309\u672C\u6B21\u5185\u5BB9\u81EA\u52A8\u8865\u9F50`
+        );
       }
+      if (partial.length) {
+        parts.push(
+          `\u65B9\u6848\u6CA1\u6709\u63D0\u53CA${partial.map((g) => g.label).join("\u3001")}\uFF0C\u4F46\u6B63\u6587\u4E0E\u53D1\u5E03\u65F6\u95F4\u4E22\u4E86\u5C31\u7B49\u4E8E\u6CA1\u5907\u4EFD\u5185\u5BB9\uFF0C\u5DF2\u4FDD\u7559\uFF1B\u5176\u4F59\u4E13\u5C5E\u5217\u6309\u65B9\u6848\u7701\u7565`
+        );
+      } else if (omitted.length) {
+        parts.push(`\u65B9\u6848\u672A\u5305\u542B${omitted.map((g) => `${g.label}\uFF08${g.ids.length} \u5217\uFF09`).join("\u3001")}\uFF0C\u672C\u6B21\u5DF2\u7701\u7565`);
+      }
+      return parts.join("\uFF1B");
     }
     function autoSelectionFor(selectedMedia) {
       const plan = profileAutoPlan();
       if (!plan) return null;
       const options = collectFieldOptions(selectedMedia);
       const allowed = new Set(options.map((o) => o.key));
-      const fields = new Set([...plan.fields].filter((id) => allowed.has(id)));
+      const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+      const fields = reconcile.fields;
       for (const o of options) {
         if (o.required) fields.add(o.key);
       }
       if (!fields.size || !plan.formats || plan.formats.size === 0) return null;
+      const note = filledFieldsNote(reconcile);
       return {
         fields,
         formats: plan.formats,
-        notes: plan.notes,
+        notes: note ? [...plan.notes || [], note] : plan.notes,
         columnLabels: plan.columnLabels
       };
     }
@@ -7905,11 +10455,13 @@ ${storageNotice}` : message;
         let noticeText = remembered.ok ? "\u5DF2\u6062\u590D\u4E0A\u6B21\u7684\u5B57\u6BB5\u9009\u62E9\uFF1B\u672C\u6B21\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u3002" : "\u9996\u6B21\u5BFC\u51FA\u9ED8\u8BA4\u5168\u9009\uFF1B\u786E\u8BA4\u540E\u4F1A\u8BB0\u4F4F\u672C\u6B21\u9009\u62E9\u3002";
         if (profile && Array.isArray(profile.fields) && plan && plan.fields) {
           const allowed = new Set(allIds);
-          const picked = new Set([...plan.fields].filter((id) => allowed.has(id)));
+          const reconcile = reconcileProfileFields(plan.fields, allowed, conditionalFieldGroups());
+          const picked = reconcile.fields;
           for (const id of requiredIds) picked.add(id);
           if (picked.size) {
             initialChecked = picked;
-            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002`;
+            const fillNote = filledFieldsNote(reconcile);
+            noticeText = `\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${picked.size} \u5217\uFF1B\u8FD9\u91CC\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF0C\u4E0D\u4F1A\u52A8\u65B9\u6848\u3002` + (fillNote ? `\uFF08${fillNote}\uFF09` : "");
           }
         }
         const group = createCheckboxList(document, {
@@ -7922,7 +10474,7 @@ ${storageNotice}` : message;
         notice.textContent = noticeText;
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
-          description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9709\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
+          description: "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9700\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
           contentNodes: [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
@@ -7994,14 +10546,31 @@ ${storageNotice}` : message;
           // 用户可以一键补齐，而不是逐个点。
           showToolbar: true
         });
+        let inlineSave = null;
+        try {
+          inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const base = activeProfile() || {};
+              return {
+                fields: lastFieldSelection || base.fields || null,
+                formats: [...group.selectedValues()],
+                scope: options && options.profileScope || base.scope || null,
+                time: options && options.profileTime || base.time || null,
+                enrich: base.enrich !== false,
+                columnLabels: base.columnLabels || null
+              };
+            }
+          });
+        } catch (error) {
+          console.warn(`[\u8C46\u74E3\u5907\u4EFD] inline-save-row-failed: ${String(error && error.message || error)}`);
+          inlineSave = null;
+        }
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u6587\u4EF6\u683C\u5F0F",
           description: FORMAT_HINT + " \u53EF\u591A\u9009\uFF1B\u53EA\u52FE\u4E00\u79CD\u4E5F\u80FD\u6B63\u5E38\u5BFC\u51FA\u3002",
-          contentNodes: [notice, group.container],
+          contentNodes: inlineSave ? [notice, group.container, inlineSave.container] : [notice, group.container],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
-            // 「存为方案」与「确认导出」并列：勾完顺手固化，不用导出完再去别处找入口
-            { value: "save-profile", label: "\u5B58\u4E3A\u65B9\u6848\u2026", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" }
           ],
           backdrop: "close",
@@ -8017,18 +10586,6 @@ ${storageNotice}` : message;
               return;
             }
             memory.save([...selected]);
-            if (action.value === "save-profile") {
-              const base = activeProfile() || {};
-              saveProfileFromRun({
-                // 只存"这一次真的生效"的东西：字段来自上一步确认，格式来自这里
-                fields: lastFieldSelection || base.fields || null,
-                formats: [...selected],
-                scope: options && options.profileScope || base.scope || null,
-                time: options && options.profileTime || base.time || null,
-                enrich: base.enrich !== false,
-                columnLabels: base.columnLabels || null
-              });
-            }
             resolve(selected);
           }
         });
@@ -8086,6 +10643,39 @@ ${storageNotice}` : message;
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
         return;
       }
+      let exportItems = items;
+      const statusStamp = { fetch: null, export: null, stats: null, skipped: "" };
+      {
+        const distinct = new Set(
+          items.filter((i) => isStatusMedia(i && (i.media || i.mediaType))).map((i) => normalizeCollectionStatus(i.media || i.mediaType, i.status)).filter((n) => n.known).map((n) => `${n.media}|${n.code}`)
+        );
+        if (!auto && distinct.size > 1) {
+          const picked = await promptExportStatusFilter("\u5BFC\u51FA\uFF1A\u9009\u62E9\u8981\u4EA4\u4ED8\u7684\u6536\u85CF\u72B6\u6001", {
+            items,
+            description: "\u53EA\u5F71\u54CD\u672C\u6B21\u5BFC\u51FA\u7684\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u5220\u6539\u672C\u5730\u65AD\u70B9\u5B58\u6863\u3002"
+          });
+          if (!picked) {
+            setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u6216\u6362\u4E00\u79CD\u72B6\u6001\u91CD\u65B0\u5BFC\u51FA\u3002");
+            return;
+          }
+          if (picked.skipped) {
+            statusStamp.skipped = picked.skipped;
+          } else {
+            const result = filterItemsByCollectionStatus(items, picked.statuses);
+            exportItems = result.items;
+            statusStamp.export = picked.statuses;
+            statusStamp.stats = { kept: result.keptCount, dropped: result.droppedCount, unknown: result.unknown, byMedia: result.byMedia, applied: result.applied };
+            if (!exportItems.length) {
+              setOverlayStatus("\u6309\u6240\u9009\u6536\u85CF\u72B6\u6001\u7B5B\u5B8C\u6CA1\u6709\u6761\u76EE\u53EF\u5BFC\u51FA\uFF08\u5B58\u6863\u672A\u6539\u52A8\uFF09\u3002");
+              return;
+            }
+            if (result.unknown.length) {
+              console.log(`[\u8C46\u74E3\u5907\u4EFD] ${result.unknown.length} \u6761\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5DF2\u4FDD\u7559\uFF1A${result.unknown.map((u) => `${u.media}:${u.raw || "(\u7A7A)"}(${u.reason})`).join(", ")}`);
+            }
+            setOverlayStatus(describeStatusFilter(picked.statuses, result));
+          }
+        }
+      }
       const selectedFormats = auto ? auto.formats : await promptFormatSelection(format);
       if (selectedFormats === null) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002");
@@ -8098,7 +10688,7 @@ ${storageNotice}` : message;
       let downloads;
       try {
         downloads = createDownloads2(
-          items,
+          exportItems,
           selectedMedia,
           mode,
           selectedFields,
@@ -8131,6 +10721,18 @@ ${storageNotice}` : message;
           if (!selectedFormats.has(fmt)) continue;
           const entry = downloads[fmt];
           if (!entry) continue;
+          if (fmt === EXPORT_FORMATS.NOTION && entry.bundle && entry.bundle.url) {
+            triggerDownload(entry.bundle.url, entry.bundle.fileName);
+            delivered.push({
+              format: fmt,
+              fileName: entry.bundle.fileName,
+              url: entry.bundle.url,
+              note: `${entry.database || "Notion"} \u5206\u5E93 / ${entry.bundle.fileCount || 0} \u4E2A\u6587\u4EF6`
+            });
+            releaseObjectUrl(entry.bundle.url, OBJECT_URL_RELEASE_GRACE_MS);
+            await sleep(600);
+            continue;
+          }
           if (fmt === EXPORT_FORMATS.OBSIDIAN) {
             if (entry.bundle && entry.bundle.url) {
               triggerDownload(entry.bundle.url, entry.bundle.fileName);
@@ -8222,16 +10824,19 @@ ${storageNotice}` : message;
       const spec = fromUrl || state && state.broadcast && state.broadcast.filter || { mode: TIME_FILTER_MODES.ALL };
       return spec;
     }
-    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec) {
+    function broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, cursor) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) return "";
       const url = new URL(nextHref, location.href);
+      if (!/[?&](start|p|page|pn|offset)=/.test(url.search || "")) {
+        url.searchParams.set("dbx_page", String((Number(cursor) || 0) + 1));
+      }
       applyExportParams(url, { sourceId, media: selectedMedia, mode, format, runId: state.runId });
       applyTimeFilterParams(url, spec);
       return url.toString();
     }
     async function runBroadcastExportFlow(payload) {
-      const currentStart = getCurrentStart();
+      const currentStart = getBroadcastPageCursor();
       const { sourceId, media: selectedMedia, mode, format } = payload;
       let state = loadState(sourceId, selectedMedia, mode);
       if (!state || !Array.isArray(state.items) || !Array.isArray(state.visitedStarts)) {
@@ -8302,7 +10907,7 @@ ${storageNotice}` : message;
         return;
       }
       const stopDecision = decideBroadcastStop(state, filter);
-      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec);
+      const nextPageUrl = broadcastNextPageUrl(state, selectedMedia, mode, format, sourceId, spec, currentStart);
       setOverlayStatus(
         `${progress}
 \u672C\u9875 ${parsed.items.length} \u6761\uFF08\u8303\u56F4\u5185 ${page.inRange}\uFF0C\u66F4\u65E9 ${page.before}\uFF0C\u66F4\u665A ${page.after}\uFF0C\u65E0\u65F6\u95F4 ${page.undated}\uFF09` + (mergeStats.duplicates ? `\uFF0C\u9875\u5185\u91CD\u590D ${mergeStats.duplicates} \u6761\u5DF2\u5408\u5E76` : "") + (parsed.duplicateIds.length ? `\uFF0C\u4E0E\u5B58\u6863\u540C id ${parsed.duplicateIds.length} \u6761` : "")
@@ -8399,15 +11004,69 @@ ${rows.join("\n")}`,
         });
       });
     }
+    function statusesOfAll() {
+      return { book: [...STATUS_CODES], movie: [...STATUS_CODES], music: [...STATUS_CODES] };
+    }
+    function statusesFromInclude(include) {
+      const out = {};
+      for (const media of ["book", "movie", "music"]) {
+        out[media] = statusesOf(media).filter((st) => include && include[statusTaskKey(media, st.code)]).map((st) => st.code);
+      }
+      return out;
+    }
     function promptBackupScope(people) {
       return new Promise((resolve) => {
         const defs = backupTaskDefinitions();
         const profile = activeProfile();
         const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
-        const group = createCheckboxList(document, {
-          options: defs.map((d) => ({ key: d.key, label: d.label, required: false })),
-          checked: scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude())
-        });
+        const initialKeys = scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude());
+        const initial = new Set(initialKeys);
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = subject ? `${group.label} \xB7 \u9009\u62E9\u6536\u85CF\u72B6\u6001\uFF08\u53EF\u53EA\u52FE\u4E00\u4E2A\uFF0C\u4E5F\u53EF\u4EFB\u610F\u7EC4\u5408\uFF09` : group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initial.has(key))
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:12px 0 0 0;font-size:12px;color:#666;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+        const MEDIA_CN = { book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `\xB7 ${MEDIA_CN[media]}\uFF1A${codes.map((c) => labelForCode(media, c)).join("\u3001")}` : `\xB7 ${MEDIA_CN[media]}\uFF1A\u4E0D\u6293`);
+          }
+          lines.push(`\xB7 \u65E5\u8BB0\uFF1A${include.notes ? "\u6293" : "\u4E0D\u6293"} / \u5E7F\u64AD\uFF1A${include.broadcasts ? "\u6293" : "\u4E0D\u6293"}`);
+          summary.textContent = `\u672C\u6B21\u5C06\u6293\u53D6\uFF1A
+${lines.join("\n")}`;
+          return { statuses, include };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        renderSummary();
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
         const enrichChecked = !profile || profile.enrich !== false;
@@ -8419,10 +11078,20 @@ ${rows.join("\n")}`,
         note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
         note.textContent = `\u5C06\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6 ${people} \u7684\u516C\u5F00\u8D44\u6599\uFF0C\u5168\u90E8\u5728\u4F60\u672C\u5730\u6D4F\u89C8\u5668\u5185\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002${scoped ? `
 \uFF08\u5DF2\u6309\u65B9\u6848\u300C${profile.name}\u300D\u9884\u7F6E ${scoped.size} \u4E2A\u7C7B\u522B\uFF0C\u6539\u52A8\u53EA\u5F71\u54CD\u672C\u6B21\uFF09` : ""}`;
+        const contentNodes = [note];
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(summary, enrich);
         openDialog(document, {
           title: "\u4E00\u952E\u5168\u91CF\u5907\u4EFD\uFF1A\u9009\u62E9\u8303\u56F4",
-          description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u7C7B\u522B\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
-          contentNodes: [note, group.container, enrich],
+          description: "\u52FE\u9009\u8981\u5907\u4EFD\u7684\u5185\u5BB9\u4E0E\u8C46\u74E3\u6536\u85CF\u72B6\u6001\u3002\u4E2D\u9014\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u672C\u8F6E\u6293\u53D6\u300D\uFF0C\u5DF2\u6293\u5230\u7684\u90E8\u5206\u4F1A\u4FDD\u7559\u5E76\u53EF\u4EE5\u6253\u5305\u4EA4\u4ED8\u3002",
+          contentNodes,
+          // §一-4：一个都没勾就不许开始 —— 空选择不是"抓全部"的暗号，
+          // 悄悄抓全量会让用户以为备份做完了，实际多花了半小时请求。
+          validate: () => {
+            const { include } = readSelection();
+            const any = Object.values(include).some(Boolean);
+            return any ? "" : "\u8BF7\u81F3\u5C11\u52FE\u9009\u4E00\u9879\u5185\u5BB9\u6216\u6536\u85CF\u72B6\u6001\u518D\u5F00\u59CB\u5907\u4EFD\uFF1A\u5168\u90FD\u6CA1\u52FE\u7684\u8BDD\u6CA1\u6709\u4EFB\u4F55\u4E1C\u897F\u53EF\u6293\u3002";
+          },
           actions: [
             { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
             { value: "ok", label: "\u5F00\u59CB\u5907\u4EFD", kind: "primary" }
@@ -8433,9 +11102,10 @@ ${rows.join("\n")}`,
               resolve(null);
               return;
             }
-            const picked = new Set(group.selectedValues());
+            const { statuses, include } = renderSummary();
             resolve({
-              include: Object.fromEntries(defs.map((d) => [d.key, picked.has(d.key)])),
+              include,
+              statuses,
               enrichDetails: Boolean(enrich.querySelector("input")?.checked)
             });
           }
@@ -8459,7 +11129,32 @@ ${rows.join("\n")}`,
         return { items: items2, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
       const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      return { items, status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY, reason: "" };
+      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      const empty = classifyEmptySubjectList(doc);
+      return {
+        items,
+        status: empty.confirmedEmpty ? PARSE_STATUS.EMPTY : PARSE_STATUS.STRUCTURE_MISMATCH,
+        reason: empty.confirmedEmpty ? "" : empty.reason,
+        emptyConfirmed: empty.confirmedEmpty
+      };
+    }
+    function classifyEmptySubjectList(doc) {
+      const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
+      try {
+        const container = LIST_CONTAINER_SELECTORS.some((sel) => {
+          try {
+            return Boolean(doc.querySelector(sel));
+          } catch (_) {
+            return false;
+          }
+        });
+        const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
+        const notice = EMPTY_NOTICE.test(text);
+        if (container || notice) return { confirmedEmpty: true, reason: "" };
+        return { confirmedEmpty: false, reason: "\u9875\u9762\u91CC\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u5217\u8868\u5BB9\u5668\uFF0C\u4E5F\u6CA1\u6709\u300C\u8FD8\u6CA1\u6709\u6807\u8BB0\u300D\u4E4B\u7C7B\u7684\u7A7A\u63D0\u793A\uFF1A\u7ED3\u6784\u53EF\u80FD\u5DF2\u6539\u7248" };
+      } catch (error) {
+        return { confirmedEmpty: false, reason: `\u7A7A\u5217\u8868\u5224\u5B9A\u5931\u8D25\uFF1A${String(error?.message || error)}` };
+      }
     }
     function readStartFromUrl(url) {
       try {
@@ -8599,15 +11294,15 @@ ${rows.join("\n")}`,
         }
       }
       const autoPlan = profileAutoPlan();
-      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), enrichDetails: false } : autoPlan ? {
-        include: Object.fromEntries(
+      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false } : autoPlan ? (() => {
+        const include = Object.fromEntries(
           tasks.map((t) => [
             t.key,
             autoPlan.tasks ? autoPlan.tasks.includes(t.key) : defaultBackupInclude()[t.key] !== false
           ])
-        ),
-        enrichDetails: autoPlan.enrich !== false
-      } : await promptBackupScope(people);
+        );
+        return { include, statuses: statusesFromInclude(include), enrichDetails: autoPlan.enrich !== false };
+      })() : await promptBackupScope(people);
       if (!scope) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u3002\u65E2\u6709\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u3002");
         return;
@@ -8686,6 +11381,13 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             abortAll = "\u9047\u5230\u767B\u5F55/\u5B89\u5168\u9A8C\u8BC1\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4EFB\u52A1";
             break;
           }
+          if (parsed.status === PARSE_STATUS.STRUCTURE_MISMATCH && !parsed.items.length) {
+            task.error = parsed.reason || "\u9875\u9762\u7ED3\u6784\u65E0\u6CD5\u8BC6\u522B";
+            recordBackupPage(task, { url, items: [], error: task.error });
+            settleBackupTask(task);
+            break;
+          }
+          if (!parsed.items.length && parsed.emptyConfirmed) task.emptyConfirmed = true;
           const merged = mergeItemsIntoState(state, parsed.items);
           recordBackupPage(task, {
             url,
@@ -8715,10 +11417,12 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         if (abortAll) break;
       }
+      let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
         const pendingSubjects = state.items.filter(
-          (item) => item && resolveItemMediaType(item) !== "note" && resolveItemMediaType(item) !== "broadcast" && item.fetchStatus !== "completed"
+          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
         );
+        enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
           setOverlayStatus(`\u5217\u8868\u6293\u53D6\u5B8C\u6210\uFF0C\u5F00\u59CB\u8865\u5168 ${pendingSubjects.length} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\uFF08\u6BCF\u6761 \u22652 \u79D2\uFF09...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
@@ -8728,8 +11432,18 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           if (blocked) abortAll = abortAll || `\u9047\u5230\u98CE\u63A7\uFF1A${blocked}`;
           if (cancelled) abortAll = abortAll || "\u7528\u6237\u505C\u6B62";
         }
+      } else {
+        const changed = markEnrichmentSkipped(state.items, repackOnly ? "repack_only" : "enrich_off");
+        enrichment = {
+          enabled: false,
+          reason: repackOnly ? "\u53EA\u91CD\u65B0\u6253\u5305\uFF08\u6CBF\u7528\u5DF2\u6709\u5B58\u6863\uFF09" : "\u672C\u8F6E\u672A\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D",
+          marked: changed
+        };
+        if (changed) {
+          saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+        }
       }
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -8741,6 +11455,86 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
     function backupGroupOf(item) {
       const media = resolveItemMediaType(item);
       return media === "book" || media === "movie" || media === "music" || media === "note" || media === "broadcast" ? media : "";
+    }
+    function promptExportStatusFilter(title, options = {}) {
+      const items = options.items || [];
+      const medias = STATUS_MEDIA.filter((media) => items.some((item) => (item && (item.media || item.mediaType)) === media));
+      return new Promise((resolve) => {
+        if (!medias.length) {
+          setOverlayStatus("\u672C\u6B21\u6761\u76EE\u91CC\u6CA1\u6709\u4E66\u5F71\u97F3\u8BB0\u5F55\uFF0C\u6536\u85CF\u72B6\u6001\u7B5B\u9009\u8DF3\u8FC7\uFF08\u65E5\u8BB0/\u5E7F\u64AD\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002");
+          resolve({ statuses: {}, stats: null, skipped: "no-status-media" });
+          return;
+        }
+        const distribution = describeStatusDistribution(items);
+        const groups = [];
+        for (const media of medias) {
+          const options2 = statusesOf(media).map((st) => {
+            const count = (distribution.distribution[media] || {})[st.code] || 0;
+            const unknown = (distribution.distribution[media] || {})["(\u65E0\u6CD5\u8BC6\u522B)"] || 0;
+            return { key: st.code, label: `${st.label}\uFF08${count} \u6761\uFF09`, required: false, count };
+          });
+          const list = createCheckboxList(document, { options: options2, checked: options2.map((o) => o.key) });
+          list.container.setAttribute("data-dbx-export-media", media);
+          const head = document.createElement("div");
+          head.style.cssText = "font-weight:600;font-size:13px;margin:12px 0 6px 0;color:#333;";
+          head.textContent = `${{ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" }[media]} \xB7 \u8981\u5BFC\u51FA\u54EA\u4E9B\u6536\u85CF\u72B6\u6001\uFF1F`;
+          groups.push({ media, list, head });
+        }
+        const unknownCount = distribution.unknown.length;
+        const note = document.createElement("p");
+        note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;line-height:1.6;white-space:pre-line;";
+        note.textContent = `\u4ECE\u5DF2\u6709\u5B58\u6863\u91CC\u6311\u9009\u672C\u6B21\u8981\u4EA4\u4ED8\u7684\u6761\u76EE\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u5220\u6539\u672C\u5730\u5B58\u6863\u3002${unknownCount ? `
+\u6CE8\u610F\uFF1A\u6709 ${unknownCount} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5B83\u4EEC\u4F1A\u88AB**\u4FDD\u7559**\u5E76\u5199\u8FDB\u5BFC\u51FA\u8BF4\u660E\uFF08\u811A\u672C\u4E0D\u731C\u72B6\u6001\uFF0C\u4E5F\u4E0D\u9759\u9ED8\u4E22\u6570\u636E\uFF09\u3002` : ""}`;
+        const readSelection = () => {
+          const statuses = {};
+          for (const group of groups) statuses[group.media] = group.list.selectedValues();
+          return statuses;
+        };
+        openDialog(document, {
+          title,
+          description: options.description || "",
+          contentNodes: [note, ...groups.flatMap((g) => [g.head, g.list.container])],
+          validate: () => {
+            const statuses = readSelection();
+            const empty = Object.entries(statuses).filter(([, codes]) => !codes || !codes.length).map(([media]) => media);
+            if (!empty.length) return "";
+            const cn = { book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" };
+            return `${empty.map((m) => cn[m]).join(" / ")}\u4E00\u4E2A\u72B6\u6001\u90FD\u6CA1\u52FE\u3002\u8981\u4E48\u52FE\u81F3\u5C11\u4E00\u4E2A\uFF0C\u8981\u4E48\u628A\u8BE5\u7C7B\u4ECE\u672C\u6B21\u4EA4\u4ED8\u91CC\u6574\u7C7B\u53D6\u6D88\uFF08\u6539\u56DE\u4E0A\u4E00\u6B65\u7684\u7C7B\u522B\u52FE\u9009\uFF09\u3002`;
+          },
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: options.okLabel || "\u6309\u6240\u9009\u72B6\u6001\u5BFC\u51FA", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            resolve({ statuses: readSelection(), skipped: "" });
+          }
+        });
+      });
+    }
+    function applyStatusFilterToGroups(grouped, statuses) {
+      const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
+      const out = /* @__PURE__ */ new Map();
+      for (const [group, list] of grouped) {
+        const result = filterItemsByCollectionStatus(list, statuses || {});
+        out.set(group, result.items);
+        stats.kept += result.keptCount;
+        stats.dropped += result.droppedCount;
+        stats.applied = stats.applied || result.applied;
+        for (const u of result.unknown) if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) stats.unknown.push(u);
+        for (const [media, bucket] of Object.entries(result.byMedia)) {
+          const target = stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+          target.total += bucket.total;
+          target.kept += bucket.kept;
+          target.dropped += bucket.dropped;
+          for (const [slot, n] of Object.entries(bucket.byStatus)) target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
+        }
+      }
+      return { grouped: out, stats };
     }
     const BACKUP_DIR_NAMES = {
       book: "books",
@@ -8755,7 +11549,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`\u6CA1\u6709\u6293\u5230\u4EFB\u4F55\u6761\u76EE${abortAll ? `\uFF08${abortAll}\uFF09` : ""}\u3002\u53EF\u4EE5\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u9875\u9762\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u5148\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u8C46\u74E3\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`);
@@ -8786,11 +11580,60 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         const baseName = `douban-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`;
         const entries = [];
         const taken = /* @__PURE__ */ new Set();
-        const grouped = /* @__PURE__ */ new Map();
+        let grouped = /* @__PURE__ */ new Map();
         for (const item of items) {
           const group = backupGroupOf(item) || "misc";
           if (!grouped.has(group)) grouped.set(group, []);
           grouped.get(group).push(item);
+        }
+        const dedupeReports = {};
+        for (const [group, list] of grouped) {
+          const { items: deduped, report } = dedupeItems(list);
+          grouped.set(group, deduped);
+          dedupeReports[group] = report;
+        }
+        const fetchStatuses = state.backup && state.backup.scope && state.backup.scope.statuses || null;
+        let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
+        if (!auto) {
+          const picked = await promptExportStatusFilter("\u5BFC\u51FA\u5907\u4EFD\uFF1A\u9009\u62E9\u8981\u4EA4\u4ED8\u7684\u6536\u85CF\u72B6\u6001", {
+            items: [...grouped.values()].flat(),
+            description: "\u53EA\u5F71\u54CD\u8FD9\u4E00\u6B21\u4EA4\u4ED8\u7684\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u65AD\u70B9\u5B58\u6863\u3002"
+          });
+          if (!picked) {
+            setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u4ECD\u53EF\u7EE7\u7EED\u6216\u6362\u4E00\u79CD\u72B6\u6001\u91CD\u65B0\u5BFC\u51FA\u3002");
+            return;
+          }
+          if (picked.skipped) {
+            statusFilter.skipped = picked.skipped;
+          } else {
+            const filtered = applyStatusFilterToGroups(grouped, picked.statuses);
+            grouped = filtered.grouped;
+            statusFilter.export = picked.statuses;
+            statusFilter.stats = filtered.stats;
+            if (filtered.stats.unknown.length) {
+              warnings.push(`${filtered.stats.unknown.length} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5DF2\u4FDD\u7559\u5E76\u5199\u8FDB\u6E05\u5355 statusFilter.unknown\uFF08\u811A\u672C\u4E0D\u731C\u72B6\u6001\u3001\u4E0D\u9759\u9ED8\u5220\uFF09`);
+            }
+            if (!filtered.stats.kept) {
+              warnings.push("\u6309\u6240\u9009\u6536\u85CF\u72B6\u6001\u7B5B\u5B8C\u6CA1\u6709\u5269\u4F59\u6761\u76EE\uFF1A\u8BF7\u786E\u8BA4\u52FE\u7684\u72B6\u6001\u4E0E\u5B58\u6863\u91CC\u7684\u5B9E\u9645\u72B6\u6001\u5206\u5E03");
+            }
+          }
+        }
+        const dedupeCombined = {
+          mergedCount: 0,
+          sameTitleGroups: 0,
+          conflicts: 0,
+          statusViolations: 0
+        };
+        const dedupeDoc = [];
+        for (const [group, report] of Object.entries(dedupeReports)) {
+          if (!report) continue;
+          dedupeCombined.mergedCount += report.mergedCount;
+          dedupeCombined.sameTitleGroups += report.sameTitleGroups.length;
+          dedupeCombined.conflicts += report.conflicts.length;
+          dedupeCombined.statusViolations += report.statusViolations.length;
+          if (report.mergedCount || report.conflicts.length || report.sameTitleGroups.length || report.statusViolations.length) {
+            dedupeDoc.push(renderDedupeReport(report, { scope: group }));
+          }
         }
         const manifestTotals = {};
         for (const [group, dirName] of [...BACKUP_GROUP_DIRS, ["misc", "misc"]]) {
@@ -8825,8 +11668,34 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         if (!entries.length) {
           throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
         }
+        entries.push({
+          name: `${baseName}/reports/dedupe-report.md`,
+          data: dedupeDoc.length ? dedupeDoc.join("\n\n---\n\n") : "# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A\n\n\u5404\u7C7B\u522B\u5747\u672A\u53D1\u73B0\u540C ID \u91CD\u590D\u3001\u540C\u540D\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002\n",
+          kind: "report"
+        });
+        if (selectedFormats.has(EXPORT_FORMATS.NOTION)) {
+          const notionBundle = buildNotionBundle(Object.fromEntries(grouped), {
+            version: SCRIPT_VERSION,
+            selectedFields: selectedFields && selectedFields.size ? selectedFields : null
+          });
+          assertNotionBundleIntegrity(notionBundle);
+          for (const file of notionBundle.files) {
+            if (file.fileName.endsWith(".csv")) continue;
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: file.fileName.endsWith(".json") ? "config" : "report" });
+          }
+          for (const file of notionBundle.files.filter((f) => f.fileName.endsWith(".md") && !f.fileName.startsWith("NOTION"))) {
+            const name = `${baseName}/notion/${file.fileName}`;
+            if (taken.has(name)) continue;
+            taken.add(name);
+            entries.push({ name, data: file.content, kind: "markdown" });
+          }
+        }
         const manifest = buildBackupManifest({
           profile: profileStamp(),
+          statusFilter,
           tasks,
           items,
           version: SCRIPT_VERSION,
@@ -8836,7 +11705,9 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           filterLabel: filter && filter.active ? filter.label : "\u5168\u90E8\u65F6\u95F4",
           storageLevel: state.persistLevel || "full",
           errors: warnings,
-          countsByDir: manifestTotals
+          countsByDir: manifestTotals,
+          enrichment: enrichment || null,
+          dedupe: dedupeCombined
         });
         const readme = buildBackupReadme(manifest);
         const listed = [
@@ -8859,9 +11730,11 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         setOverlayStatus(
           `\u4E00\u952E\u5907\u4EFD\u5B8C\u6210${incomplete ? "\uFF08\u90E8\u5206\u5B8C\u6210\uFF09" : ""}\u3002
 \u6761\u76EE\uFF1A${items.length}\uFF08${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("\u3001")}\uFF09
+${formatFetchSummary(summarizeFetchStatuses(items))}
 \u538B\u7F29\u5305\uFF1A${fileName}
 \u5185\u542B ${packed.files.length} \u4E2A\u6587\u4EF6\uFF0C\u53E6\u6709 MANIFEST.json / README.txt
-` + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
+` + (fetchStatusNote(manifest.fetchStatus) ? `\u8BF4\u660E\uFF1A${fetchStatusNote(manifest.fetchStatus)}
+` : "") + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
 ${warnings.map((w) => `\xB7 ${w}`).join("\n")}
 ` : "") + (incomplete ? "\u82E5\u6709\u7C7B\u522B\u6CA1\u8DD1\u5B8C\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002\n" : "") + (storageNotice ? `${storageNotice}
 ` : "")
