@@ -51,6 +51,7 @@ Notion 的 CSV 导入器对这个形状的实际接受度，必须真机导入�
 
 | 关卡 | 命令 | 结果 |
 | --- | --- | --- |
+| 单元（最终计数） | `npm run test:unit` | **30 套件 / 941 项 / 0 失败**（第 11 轮基线 29 套件 918 → +1 套件、+23 项） |
 | 端到端 | `node test_e2e.mjs` | **90 通过 / 0 失败**（新增 E2E.89 / 89b / 89c：粘贴安装、官方通道查到 9.9.9 给升级链接、已是最新） |
 | 单元 | `npm run test:unit` | **30 套件 / 941 通过 / 0 失败**（新增 `test_update_channel.mjs` 21 项；`test_notion_builder.mjs` 28 → 30） |
 | 更新通道自检 | `node tools/check-update-channel.mjs` | 通过（版本三处同源、meta 头部与全文逐字节一致、通道成对、`@name`/`@namespace` 未变动） |
