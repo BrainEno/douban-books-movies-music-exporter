@@ -8,11 +8,34 @@ name: Publish Userscript
 # 或者 Release 附件传了旧构建，按 Release 装的人拿到两版前的代码。
 # 这个 workflow 在打 tag 时重跑全套门禁，并把产物附到 Release 上，
 # 让"仓库里的 main"和"能被下载到的产物"不可能对不上。
+#
+# 第 13 轮 P3 补的三件事（都是"这条流水线从来没真跑过"逼出来的）：
+#   ① workflow_dispatch + dry_run：不打 tag 也能把整条链路跑一遍（构建、门禁、哈希、
+#      预检），只跳过写 Release 的那两步。以前的流水线只能靠真发版来测试，
+#      而 v2.4.0 之后根本没发过版 —— 等于从没被执行过一次。
+#   ② tag ↔ main 祖先关系预检：产物是从 tag 的 commit 构建的，而已安装用户读的是
+#      main 分支的 raw。tag 不在 main 的历史里（比如忘了合 PR 就打 tag），
+#      就会出现"Release 上是 A 版、raw 上是 B 版"，用户装到的和页面写的不是一回事。
+#   ③ 发布后匿名验证：用不带 token 的 HTTP 取 raw 与 Release 附件，逐字节比哈希。
+#      认证过能取到 ≠ 匿名能取到（仓库一旦转私有，只有用户那边会静默失败）。
+#   没有改的东西：触发方式仍是 tag push、发布策略仍是"一个 tag 一个 Release + 三个附件"、
+#   仍不动历史、不删旧 Release。
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布 / 预演的 tag（形如 v2.7.0）'
+        required: true
+        type: string
+      dry_run:
+        description: '只跑门禁与构建，不创建也不覆盖任何 Release'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -21,9 +44,47 @@ jobs:
   publish:
     runs-on: ubuntu-latest
 
+    env:
+      # push 事件里 GITHUB_REF_NAME 就是 tag；手动触发时读输入。两者最终都走同一条判断逻辑。
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run || 'false' }}
+
     steps:
-      - name: 检出代码
+      - name: 检出 tag 对应的 commit
         uses: actions/checkout@v4
+        with:
+          # checkout 到 tag 而不是触发 ref：手动预演时触发分支是 main，
+          # 但真正要构建、要核对的是那个 tag 的内容。
+          ref: ${{ env.RELEASE_TAG }}
+          # 祖先关系预检需要完整历史（本仓库 111 个 commit，代价可忽略）
+          fetch-depth: 0
+
+      # 第 13 轮 P3-②：先确认"这个 tag 真的属于 main 的历史"。
+      - name: 发版预检（tag 格式 + 与 main 的祖先关系）
+        run: |
+          echo "目标 tag: ${RELEASE_TAG}   dry-run: ${DRY_RUN}"
+          if ! echo "${RELEASE_TAG}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "✗ tag 名不合规：${RELEASE_TAG}（必须形如 v2.7.0）"
+            exit 1
+          fi
+          TAG_SHA="$(git rev-parse HEAD)"
+          echo "tag commit: ${TAG_SHA}"
+          git fetch --no-tags --quiet origin main:refs/remotes/origin/main
+          MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
+          echo "main commit: ${MAIN_SHA}"
+          if git merge-base --is-ancestor "${TAG_SHA}" "${MAIN_SHA}"; then
+            echo "✓ tag 在 main 的历史里 —— Release 产物与 raw 通道同源"
+          else
+            echo "✗ tag 的 commit 不是 main 的祖先：Release 会带 A 版产物，"
+            echo "  而已安装用户靠 main 分支的 raw 更新，两边对不上。"
+            echo "  先把改动合进 main 再打 tag（不要为了发布去改历史或强推 tag）。"
+            if [ "${DRY_RUN}" = "true" ]; then echo "（dry-run：只报告，不中断）"; exit 0; fi
+            exit 1
+          fi
+          if [ "${TAG_SHA}" != "${MAIN_SHA}" ]; then
+            echo "ℹ 提醒：tag 落后于 main —— main 的 raw 上已是更新的代码，"
+            echo "  这个 Release 只是历史锚点，用户实际拿到的版本以 main 为准。"
+          fi
 
       - name: 安装 Node.js
         uses: actions/setup-node@v4
@@ -42,7 +103,23 @@ jobs:
           # tag == package.json == 源码 @version == 两个产物的 @version。
           # 不等就终止——"发了版却没升 @version"是最阴的失效：没有任何报错，
           # 而已安装的用户永远停在旧版。
-          node tools/check-release-tag.mjs "${GITHUB_REF_NAME}"
+          if [ -f tools/check-release-tag.mjs ]; then
+            node tools/check-release-tag.mjs "${RELEASE_TAG}"
+          else
+            # 补发历史 tag（v2.4.0 / v2.5.0 那批）时该工具还不存在，退回最小检查：
+            # package.json 与头部 @version 必须都等于 tag 名。
+            node -e '
+              const fs = require("fs");
+              const tag = process.argv[1].replace(/^v/, "");
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+              const head = fs.readFileSync("src/userscript-entry.js", "utf8").match(/^\/\/ @version\s+(\S+)/m)[1];
+              if (pkg !== tag || head !== tag) {
+                console.error(`✗ tag=${tag} package.json=${pkg} @version=${head} 不同源`);
+                process.exit(1);
+              }
+              console.log("✓ tag == package.json == @version ==" + tag);
+            ' "${RELEASE_TAG#v}"
+          fi
 
       - name: 构建 Userscript
         run: npm run build
@@ -55,17 +132,24 @@ jobs:
       # 提交里的产物必须就是这次构建出来的那份，否则 Release 附件与仓库代码不是同一东西。
       - name: 产物与源码一致性检查
         run: |
-          git diff --exit-code --stat script.js script.user.js script.meta.js || {
+          git diff --exit-code --stat -- script.js script.user.js || {
+            echo "错误：构建产物与提交内容不一致，请把 npm run build 的结果一起提交"
+            exit 1
+          }
+          git diff --exit-code --stat -- script.meta.js || {
             echo "错误：构建产物与提交内容不一致，请把 npm run build 的结果一起提交"
             exit 1
           }
           node tools/check-update-channel.mjs
+          echo "## 本次构建产物 sha256"
+          sha256sum script.js script.user.js script.meta.js | tee /tmp/build-sha256.txt
 
       - name: 发布到 GitHub Release
+        if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           sha256sum script.user.js script.meta.js script.js > SHA256SUMS.txt
           {
             echo "## 安装（任选一条，之后都会自动跟进新版本）"
@@ -91,19 +175,81 @@ jobs:
             gh release edit "$TAG" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" script.js script.user.js script.meta.js --clobber
           else
+            # 不写 --target：tag 已经存在（--verify-tag 会核），让 GitHub 把 Release
+            # 指向 tag 的 commit。以前写死 --target main 的风险是：tag 若落在合并前的
+            # PR 提交上，Release 页面显示的 commit 与实际构建用的源码就不是同一个。
+            # 这个错在第 13 轮被祖先预检（上面的步骤 ①）挡在发布之前。
             gh release create "$TAG" \
               script.js script.user.js script.meta.js \
-              --target main \
               --verify-tag \
               --title "$TAG" \
               --notes-file RELEASE_NOTES.md
           fi
           echo "已发布 $TAG"
 
-      # 只推 tag 不够：已安装的用户是靠 main 分支的 raw 产物更新的。
-      # 如果这次发版只在 main 上合了代码而没打 tag，更新通道其实没动 —— 提醒一句。
-      - name: 发布后检查更新通道可达
+      # 第 13 轮 P3-③：发布后**匿名**取一遍。带 token 能取到不代表用户能取到；
+      # raw 404 时管理器只会安静地不更新，用户完全看不出问题。
+      - name: 发布后验证更新通道（匿名 HTTP + 逐字节哈希）
+        if: env.DRY_RUN != 'true'
         run: |
-          echo "提醒：@updateURL 读的是 main 分支，因此下面两个地址必须能匿名取到（否则已安装用户永远收不到更新）"
-          echo "  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.meta.js"
-          echo "  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js"
+          TAG="${RELEASE_TAG}"
+          OWNER="${GITHUB_REPOSITORY}"
+          FAIL=0
+          fetch() { # $1=url $2=输出文件
+            curl -sSL --max-time 60 -o "$2" "$1" || return 1
+            [ -s "$2" ] || return 1
+          }
+          echo "── ① raw 通道（已安装用户实际更新的地方，不带任何凭证）"
+          for f in script.meta.js script.user.js; do
+            URL="https://raw.githubusercontent.com/${OWNER}/main/${f}"
+            if fetch "$URL" "/tmp/raw-${f}"; then
+              RAW=$(sha256sum "/tmp/raw-${f}" | cut -d' ' -f1)
+              BUILD=$(grep " ${f}\$" /tmp/build-sha256.txt | cut -d' ' -f1 || echo "无")
+              if [ "$RAW" = "$BUILD" ]; then
+                echo "  ✓ ${f}：raw == 本次构建（${RAW:0:16}…）"
+              else
+                echo "  ✗ ${f}：raw=${RAW:0:16}… 本次构建=${BUILD:0:16}…（main 比 tag 新属正常，见下方说明）"
+              fi
+            else
+              echo "  ✗ ${f}：匿名取不到 ${URL}"
+              FAIL=1
+            fi
+          done
+          echo "── ② Release 附件（必须与本次构建逐字节相同）"
+          for f in script.user.js script.meta.js script.js; do
+            if fetch "https://github.com/${OWNER}/releases/download/${TAG}/${f}" "/tmp/asset-${f}"; then
+              A=$(sha256sum "/tmp/asset-${f}" | cut -d' ' -f1)
+              B=$(grep " ${f}\$" /tmp/build-sha256.txt | cut -d' ' -f1 || echo "无")
+              if [ "$A" = "$B" ]; then echo "  ✓ ${f}：附件 == 构建（${A:0:16}…）"
+              else echo "  ✗ ${f}：附件=${A:0:16}… 构建=${B:0:16}…"; FAIL=1; fi
+            else
+              echo "  ✗ ${f}：Release 附件取不到"; FAIL=1
+            fi
+          done
+          echo "── ③ 头部一致性（检查更新只读 meta，它必须与全文同版本）"
+          if [ -f /tmp/raw-script.meta.js ]; then
+            MV=$(grep -m1 '^// @version' /tmp/raw-script.meta.js | awk '{print $3}' || echo "取不到")
+            UV=$(grep -m1 '^// @version' /tmp/raw-script.user.js | awk '{print $3}' || echo "取不到")
+            echo "  meta=${MV} user=${UV} tag=${TAG}"
+            [ -n "$MV" ] && [ "$MV" = "$UV" ] || { echo "  ✗ 两个通道的 @version 不一致"; FAIL=1; }
+          fi
+          echo "── ④ main 与本次发布是否同一版本（已安装用户装的是 main）"
+          if [ -f /tmp/raw-script.user.js ]; then
+            if cmp -s /tmp/raw-script.user.js script.user.js; then
+              echo "  ✓ main 的产物 == 本次 Release 产物"
+            else
+              echo "  ℹ main 已经比这个 tag 更新（正常：tag 是历史锚点，用户仍会自动升级到 main）"
+            fi
+          fi
+          # jsDelivr 有 1~12h 缓存，这里只报可达性，不作为失败条件
+          echo "── ⑤ jsDelivr 镜像（国内安装路径）"
+          curl -sS --max-time 60 -o /tmp/jsd.js -w "  HTTP %{http_code}\n" \
+            "https://cdn.jsdelivr.net/gh/${OWNER}@main/script.user.js" || echo "  （取不到，稍后缓存刷新再试）"
+          if [ -f /tmp/jsd.js ]; then
+            echo "  取到 $(wc -c < /tmp/jsd.js) 字节，@version $(grep -m1 '^// @version' /tmp/jsd.js | awk '{print $3}' || echo '未知')"
+          fi
+          if [ "${FAIL:-0}" != "0" ]; then
+            echo "发布后验证未通过 —— 已安装用户可能收不到更新，请立即排查（仓库是否私有 / 路径是否改名）"
+            exit 1
+          fi
+          echo "发布后验证通过"
