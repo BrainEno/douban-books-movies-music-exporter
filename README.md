@@ -190,12 +190,17 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 想固定在某一个版本（例如刚发新版怕有回归），把链接里的 `main` 换成 tag：
 
 ```
-https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/v2.3.0/script.user.js
+https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/v2.6.0/script.user.js
 ```
 
-> 仓库上目前真实存在的 tag 只有 **v2.2.0 / v2.3.0**（GitHub 的 `Latest` 还指着 v2.3.0，
-> 而 `main` 已经是 2.6.0 —— 这个失配正是本轮加发版流水线要治的）。合并 PR 后会补 `v2.4.0`
-> 起各版的 tag 与 Release；在那之前想留在某版，请用上面这条已存在的 tag 链接。
+> 固定版本时**别用 v2.4.0 以前的 tag**：`script.user.js` 是第 12 轮才产出的文件，
+> `v2.2.0` / `v2.3.0` 里没有它（`git ls-tree v2.3.0 -- script.user.js` 为空），
+> 那条 raw 地址会 404；就算改用存在的 `script.js`，脚本猫也不认没有 `.user.js` 后缀的安装链接。
+
+> 仓库上现在的 tag 是 **v2.2.0 / v2.3.0 / v2.4.0 / v2.5.0 / v2.6.0**，`Latest` 指向 **v2.6.0**
+> （v2.4.0 与 v2.5.0 是第 13 轮**补记**的历史锚点：当时只提交了代码没发 Release，
+> 两条都标着「请勿安装旧版」，见 `docs/RELEASE-PREFLIGHT-20261217.md`）。
+> `main` 可能比 `Latest` 更新 —— 已安装用户的自动更新走的是 `main` 上的产物，不是 Release。
 
 **装完请确认它绑上了更新源**：面板底部那一行应该显示 `v2.7.0 · 已绑定 GitHub 更新源`。
 如果显示的是 `手动粘贴安装（不会自动更新）`，说明你走成了方式 C —— 用上面第 1 步的链接重装一次就解决了。
