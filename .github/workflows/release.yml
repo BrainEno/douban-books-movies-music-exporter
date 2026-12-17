@@ -191,6 +191,10 @@ jobs:
       # raw 404 时管理器只会安静地不更新，用户完全看不出问题。
       - name: 发布后验证更新通道（匿名 HTTP + 逐字节哈希）
         if: env.DRY_RUN != 'true'
+        # ①②④⑤ 必须**匿名**（那才是用户走的路径），但 ②b 要读 Release 元数据 —— 上一版忘了给
+        # GH_TOKEN，gh 直接报错，②b 静默跳过。加回来；匿名性不受影响（②b 只是交叉核对）。
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # v2.7.0 首跑（run 50120564638）就是这一步红了，但 Release 本身是好的：
         #   ① raw ✓  ③ @version ✓  ④ main ✓  ⑤ jsDelivr 仍返回 2.6.0（缓存，只报不判）
         #   ② script.user.js 附件 = 0019dfc4b32d63c1… 而构建 = b6537c87749c6dd9…
@@ -206,6 +210,7 @@ jobs:
           TAG="${RELEASE_TAG}"
           OWNER="${GITHUB_REPOSITORY}"
           FAIL=0
+          SKIPPED=""
           sha_of() { sha256sum "$1" | cut -d' ' -f1; }
           # 匿名取回并体检：必须非空、且开头像 scripts 本体（不是 GitHub 的错误页/JSON）
           fetch_check() { # $1=url $2=输出文件
@@ -259,7 +264,12 @@ jobs:
               else echo "::error::${f} 服务端 digest 与构建不符"; echo "  ✗ ${f}：服务端=${API:0:16}… 构建=${B:0:16}…"; FAIL=1; fi
             done
           else
-            echo "  ⚠ 取不到 Release 元数据（gh api 失败），跳过 ②b"
+            # ⚠️ 这条 else 在 v2.7.0 重跑（run 50124370305）里真的执行了：gh 在没有 GH_TOKEN 的
+            # 步骤里直接报错，于是 ②b 变成"静默跳过的假核对"——正是本仓库最反对的那种门禁。
+            # 所以跳过必须写成注解（api.github.com 的 annotations 端点可读，沙箱看不到日志正文）。
+            SKIPPED="②b 服务端 digest 交叉核对未执行"
+            echo "::warning::${SKIPPED}（gh api 失败：多半是本步骤缺 GH_TOKEN）"
+            echo "  ⚠ ${SKIPPED}"
           fi
           echo "── ③ 头部一致性（检查更新只读 meta，它必须与全文同版本）"
           MV=$(grep -m1 '^// @version' /tmp/raw-script.meta.js 2>/dev/null | awk '{print $3}' || echo "")
@@ -290,6 +300,7 @@ jobs:
           else
             echo "  ⚠ 取不到，稍后缓存刷新再试"
           fi
+          [ -n "$SKIPPED" ] && echo "⚠ 注意：${SKIPPED} —— 附件哈希只由匿名下载（②）证明过"
           if [ "${FAIL:-0}" != "0" ]; then
             echo "发布后验证未通过 —— 已安装用户可能收不到更新，请立即排查（仓库是否私有 / 路径是否改名 / 附件是否真上传）"
             exit 1
