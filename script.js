@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.6.0
+// @version      2.7.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -5980,30 +5980,79 @@ var doubanExporter = (() => {
     const n = Number(m[0]);
     return Number.isFinite(n) ? n : "";
   }
-  function toIsoDateOrEmpty(value) {
+  function extractCalendarDate(value) {
     const raw = String(value ?? "").trim();
-    if (!raw) return "";
-    const m = raw.match(/(\d{4})\s*[-/.年]\s*(\d{1,2})?(?:\s*[-/.月]\s*(\d{1,2}))?/);
-    if (!m) return "";
-    const year = m[1];
-    const month = m[2] ? pad(m[2]) : "";
-    const day = m[3] ? pad(m[3]) : "";
-    if (!month) return "";
-    if (month && (Number(month) < 1 || Number(month) > 12)) return "";
-    if (day && (Number(day) < 1 || Number(day) > 31)) return "";
-    return `${year}-${month || "01"}-${day || "01"}T00:00:00.000Z`;
+    if (!raw) return null;
+    const hasDigit = (ch) => ch !== void 0 && ch !== "" && ch >= "0" && ch <= "9";
+    let bestMonth = null;
+    let bestYear = null;
+    const re = /(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月]\s*(\d{1,2}))?/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (hasDigit(raw[m.index - 1])) continue;
+      if (hasDigit(raw[m.index + m[0].length])) continue;
+      const year = Number(m[1]);
+      if (year < MIN_DATE_YEAR || year > MAX_DATE_YEAR) continue;
+      const month = Number(m[2]);
+      if (month < 1 || month > 12) continue;
+      if (m[3] === void 0) {
+        if (!bestMonth) bestMonth = { year, month, day: null, precision: "month", dayRejected: false };
+        continue;
+      }
+      const day = Number(m[3]);
+      if (day >= 1 && day <= daysInMonth(year, month)) {
+        return { year, month, day, precision: "day", dayRejected: false };
+      }
+      if (!bestMonth) bestMonth = { year, month, day: null, precision: "month", dayRejected: true };
+    }
+    if (bestMonth) return bestMonth;
+    const yre = /\d{4}/g;
+    let y;
+    while ((y = yre.exec(raw)) !== null) {
+      if (hasDigit(raw[y.index - 1]) || hasDigit(raw[y.index + 4])) continue;
+      const year = Number(y[0]);
+      if (year < MIN_DATE_YEAR || year > MAX_DATE_YEAR) continue;
+      bestYear = year;
+      break;
+    }
+    return bestYear === null ? null : { year: bestYear, month: null, day: null, precision: "year", dayRejected: false };
+  }
+  var MIN_DATE_YEAR = 1e3;
+  var MAX_DATE_YEAR = 2100;
+  function isLeapYear(year) {
+    return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+  }
+  var MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  function daysInMonth(year, month) {
+    if (month < 1 || month > 12) return 0;
+    return month === 2 && isLeapYear(year) ? 29 : MONTH_DAYS[month - 1];
+  }
+  function toIsoDateOrEmpty(value) {
+    const parsed = extractCalendarDate(value);
+    if (!parsed || parsed.precision === "year" || parsed.month === null) return "";
+    if (parsed.dayRejected) return "";
+    return `${parsed.year}-${pad(parsed.month)}-${pad(parsed.day || 1)}T00:00:00.000Z`;
   }
   function toPlainDateOrEmpty(value) {
     const raw = String(value ?? "").trim();
     if (!raw) return "";
-    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
-    const cn = raw.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
-    if (cn) return `${cn[1]}-${pad(cn[2])}-${pad(cn[3])}`;
-    const ym = raw.match(/(\d{4})\s*[年.\-/]\s*(\d{1,2})/);
-    if (ym) return `${ym[1]}-${pad(ym[2])}`;
-    const y = raw.match(/(\d{4})/);
-    return y ? y[1] : "";
+    const shape = raw.match(/^(\d{4})[-/年](\d{1,2})(?:[-/月](\d{1,2}))?\s*日?/);
+    if (shape) {
+      const year = Number(shape[1]);
+      const month = Number(shape[2]);
+      const day = shape[3] === void 0 ? null : Number(shape[3]);
+      if (year >= MIN_DATE_YEAR && year <= MAX_DATE_YEAR) {
+        if (month >= 1 && month <= 12 && (day === null || day >= 1 && day <= 31)) {
+          return day === null ? `${year}-${pad(month)}` : `${year}-${pad(month)}-${pad(day)}`;
+        }
+        return String(year);
+      }
+    }
+    const parsed = extractCalendarDate(raw);
+    if (!parsed) return "";
+    if (parsed.precision === "day") return `${parsed.year}-${pad(parsed.month)}-${pad(parsed.day)}`;
+    if (parsed.precision === "month") return `${parsed.year}-${pad(parsed.month)}`;
+    return String(parsed.year);
   }
   function pad(v) {
     return String(v).padStart(2, "0");
@@ -8411,7 +8460,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.6.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.7.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
