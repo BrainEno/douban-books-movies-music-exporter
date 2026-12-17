@@ -18,6 +18,7 @@
 | GitHub Release 附件上传 | **不可用** | `gh release create ... asset` → `Post https://uploads.github.com/... EOF`（沙箱出口只放行 github.com / api.github.com / codeload / npm / pypi） |
 | GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
 | OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
+| 安装链接必须带 `.user.js` 后缀 | **真机实测结论**（v2.3.0 轮用户报告 §9 第 6 条） | 脚本猫打开不带 `.user.js` 后缀的 raw 地址只显示纯文本、不弹安装页；Tampermonkey 两种都能弹。因此仓库同时产出 `script.user.js`（与 `script.js` 逐字节同内容），README 与 `@downloadURL` 一律指向它。原始报告文件不在仓库内，这条是把结论抄进仓库（README 的引用指向本行） |
 | **自动发版流水线** | 已写进仓库，**尚未真跑过一次** | 第 12 轮新增 `.github/workflows/release.yml`：
   推 `v*` tag → 校验 tag/`@version`/`package.json` 同源 → 全套门禁 → `gh release create` 挂产物。
   本沙箱推不了 tag 也建不了带附件的 Release，所以"打 tag 就发版"这条要等一次真实发版来证明；
