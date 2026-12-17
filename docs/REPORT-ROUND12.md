@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | T1 两截式更新通道 | ✅ 完成 | `build.mjs` 写出 `script.meta.js`（3,977 B = 全文 579,779 B 的 **1/146**）；头部 `@updateURL→…/main/script.meta.js`、`@downloadURL→…/main/script.user.js`，域名从 `github.com/…/raw/`（多一次 302）换成 `raw.githubusercontent.com`；新增 `@connect raw.githubusercontent.com / cdn.jsdelivr.net / github.com` |
 | T2 面板可见的版本 + 更新通道 | ✅ 完成 | 新纯模块 `src/update-channel.mjs`（头部解析 / 版本比较 / 安装方式判定 / 结果文案）+ 入口装配：面板底部一行 `v2.6.0 · 已绑定 GitHub 更新源` 或 `v2.6.0 · 手动粘贴安装（不会自动更新）`，后者直接挂一条「改用官方链接重装」；「检查更新」按钮给三种结论（发现新版 / 已是最新 / **检查失败 + 备用地址**），并带检查时刻 |
-| T3 发版流水线 | ✅ 代码就位，**未真跑** | `.github/workflows/release.yml`：推 `v*` tag → 校验 tag==`package.json`==`@version` → 全套门禁 → 产物一致性 → `gh release create` 挂三个产物与 sha256；`ci.yml` 的一致性检查从只盯 `script.js` 扩到三件套，并新增「更新通道门禁」一步 |
+| T3 发版流水线 | ✅ 代码就位，**未真跑** | `.github/workflows/release.yml`：推 `v*` tag → `tools/check-release-tag.mjs` 校验 tag == `package.json` == 源码 `@version` == 两个产物的 `@version` → 全套门禁 → 产物一致性 → `gh release create` 挂三个产物与 sha256；`ci.yml` 的一致性检查从只盯 `script.js` 扩到三件套，并新增「更新通道门禁」一步 |
 | T4 安装文档防呆 | ✅ 完成 | README「安装方法」整节重写：五种处境→用哪条链接的决策表；`.user.js` 后缀为什么必须；粘贴安装的三种错法（丢头部 / 截尾部 / 从 blob 视图带行号）与装完自检；三条硬知识（能不能自动更新取决于**怎么装的**、`@name`+`@namespace` 是身份不许改、忘升 `@version` 等于没发）；jsDelivr 备用与缓存口径 |
 | T5 不变量写回 | ✅ 完成 | `AGENTS.md` 新增 4 条：脚本身份不许改、检查失败不许渲染成"已是最新"、产物三件套、日期列两份交付各有各的形状 |
 | T6 `标记日期` 整列丢失 | ✅ 根因定位 + 修复（离线） | 见 §2 |
@@ -78,7 +78,7 @@ Notion 的 CSV 导入器对这个形状的实际接受度，必须真机导入�
 
 ## 5. 本轮改动的文件
 
-新增：`src/update-channel.mjs`、`tools/check-update-channel.mjs`、`test_update_channel.mjs`、
+新增：`src/update-channel.mjs`、`tools/check-update-channel.mjs`、`tools/check-release-tag.mjs`、`test_update_channel.mjs`、
 `script.meta.js`、`.github/workflows/release.yml`、`docs/REPORT-ROUND12-PLAN.md`、本报告。
 改动：`build.mjs`（meta 产物 + 通道校验）、`src/userscript-entry.js`（头部两截式通道 +
 `@connect` + 面板更新行 + 检查逻辑）、`src/notion-schema.mjs`（三库 `标记日期` → date）、

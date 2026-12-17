@@ -24,6 +24,7 @@
     "test:scheduler": "node test_scheduler.mjs",
     "test:dialog": "node test_dialog.mjs",
     "test:update": "node test_update_channel.mjs && node tools/check-update-channel.mjs",
+    "release:check": "node tools/check-release-tag.mjs",
     "test:scope": "node test_list_scope.mjs",
     "build": "node build.mjs",
     "test:docx": "node test_docx.mjs",

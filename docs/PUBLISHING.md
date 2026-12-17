@@ -247,8 +247,11 @@ git push origin v2.6.0        # → 触发 Publish Userscript job
 
 workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
 
-1. `tag 名 == package.json version == 头部 @version` —— 不等就终止。
-   这是"发不出去最阴的一种"：版本号不动，管理器永远认为本机是最新，用户静默停在旧版。
+1. `node tools/check-release-tag.mjs <tag>` —— tag == `package.json` == 源码 `@version`
+   == 两个产物的 `@version`，不等就终止。这是"发不出去最阴的一种"：版本号不动，
+   管理器永远认为本机是最新，用户静默停在旧版。判断写成独立脚本而不是塞在 workflow 的
+   `node -e` 里，是因为那段逻辑要同时在 YAML / shell / JS 三层转义里活着——
+   本地跑不了的门禁等于没有门禁（正反例都在本机试过）。
 2. `npm run build` → `npm run lint` → `npm test`（与 CI 同一套门）。
 3. `git diff --exit-code script.js script.user.js script.meta.js` ——
    提交里的产物必须就是这次构建出来的，否则 Release 附件与仓库代码不是同一份东西。

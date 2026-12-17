@@ -38,23 +38,11 @@ jobs:
       # 那样发出去的东西与上一个 Release 内容相同，管理器不会给任何人更新。
       - name: 校验 tag 与 @version 同源
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          node -e '
-            const fs = require("node:fs");
-            const tag = process.env.GITHUB_REF_NAME.replace(/^v/, "");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8")).version;
-            const header = (fs.readFileSync("src/userscript-entry.js", "utf-8")
-              .match(/^\/\/ @version\\s+(.+)$/m) || [])[1] || "";
-            if (tag !== pkg) {
-              console.error(`错误：tag ${process.env.GITHUB_REF_NAME} 与 package.json version v${pkg} 不一致`);
-              process.exit(1);
-            }
-            if (header.trim() !== pkg) {
-              console.error(`错误：@version (${header.trim()}) 与 package.json (${pkg}) 不一致`);
-              process.exit(1);
-            }
-            console.log(`版本同源确认：v${tag}（package.json / @version 一致）`);
-          '
+          # 判断逻辑在 tools/check-release-tag.mjs（本地可跑、正反例都试过）：
+          # tag == package.json == 源码 @version == 两个产物的 @version。
+          # 不等就终止——"发了版却没升 @version"是最阴的失效：没有任何报错，
+          # 而已安装的用户永远停在旧版。
+          node tools/check-release-tag.mjs "${GITHUB_REF_NAME}"
 
       - name: 构建 Userscript
         run: npm run build
