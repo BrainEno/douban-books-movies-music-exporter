@@ -14,12 +14,44 @@
 ## 常用命令
 
 ```
+npm ci                 # 沙箱重建后 node_modules 不在快照里，先装
 npm run build          # 产出 script.js 与 script.user.js（版本真源 = package.json）
-npm run test:unit      # 27 套件（含 tools/verify-evidence 的自检）
-node test_e2e.mjs      # 端到端 78 例（jsdom 驱动真实 script.js）
-npm run lint
+npm run test:unit      # 29 套件（含 tools/verify-evidence 的自检）
+node test_e2e.mjs      # 端到端 86 例（jsdom 驱动真实 script.js，跑满约 6~7 分钟）
+npm run lint           # 语法 + 接线 + test/await + 两份口径文档不漂移
+npm run docs:notion    # 重新生成 docs/NOTION_SCHEMA.md
+npm run docs:checklist # 重新生成 docs/REAL_PAGE_CHECKLIST.md
 npm run evidence:check -- <证据目录>   # 真机证据自检
 ```
 
-`docs/NOTION_SCHEMA.md` 由 `npm run docs:notion` 生成，`npm run test:notion` 会检查它与
-`src/notion-schema.mjs` 是否漂移——改字段白名单后必须重新生成。
+## 这个仓库的不变量（都是踩出来的，别再踩）
+
+- **收藏状态词只有一个真源**：`src/collection-status.mjs`（`wish/do/collect` ↔
+  想读·在读·读过 / 想看·在看·看过 / 想听·在听·听过 ↔ 豆瓣列表页路径）。
+  UI 文案、Notion 词表、去重排序、备份任务表都必须从它派生；**任何地方再硬写一份中文状态词，
+  下一轮就会漂移**。历史写法只作读入兼容，认不出的值必须 `known:false` 如实上报，
+  绝不默认成"已完成"。
+- **筛选与去重只作用于交付副本。** `state.items` 是续抓依据，就地改它等于删用户数据。
+  新增任何"少给一点"的功能（按状态筛、按时间筛、去重）都要返回新数组/新 Map。
+- **`MANIFEST.incomplete` 的判据是"有没有任务行不是 `done`"**，不是"有没有行看起来像失败"。
+  第 10 轮自查就是在这里抓到谎报：撞墙/中途停止时后面的档停在 `pending`，旧判据不看它，
+  于是缺了大半的包自称完整备份。加新状态时必须回头想这一位。
+- **断点存档往返的字段是白名单**：`src/backup-plan.mjs` 的 `restoreBackupTasks()`。
+  新增任何会影响判定的字段（例如 `emptyConfirmed`）必须显式加进白名单并补一条
+  "存一遍再读一遍"的单测（R.1~R.6）——这段逻辑以前内联在油猴脚本里，所以没人发现它会丢字段。
+- **交付层的用户可见文案不许假设调用形状**：`describeStatusFilter(selection, stats)` 同时接受
+  装配层的 `{book:['wish','collect']}` 与清单戳记的 `{book:{codes,labels}}`；
+  第 10 轮自查就是因为只认后者，让单类别导出在筛完那一刻整次报"运行失败"（E2E.87 钉住）。
+- **改 `BACKUP_TASKS`（当前 11 项）要同步改**：`test_e2e.mjs` 里的请求条数断言、
+  `backupSeedState()` 的默认 def 列表、`MANIFEST.tasks` 的键序向量、以及范围对话框相关的
+  `BK_PLAN_*` / `BK_ROUTES_*`。漏一处就是"看起来测过了"。
+- **E2E 跑的是构建产物 `script.js`，不是 `src/`。** 改完 src 必须先 `npm run build`，
+  否则测试测的是旧代码（本轮就这么白跑了一次）。`build.mjs` 会把非 ASCII 转义成 `\uXXXX`，
+  所以在产物里 grep 中文一定搜不到——**用 ASCII 片段或转义形式当锚点**。
+- **`test()` 必须 `await`**（`node tools/check-test-await.mjs` 是硬关卡）：漏 await 的套件
+  不进汇总，还会把 `&&` 链后面的套件全跳过，"全绿"变成假象。
+- **新增夹具必须在 `tests/fixtures/PROVENANCE.json` 登记来源**（合成 / 真实抓包）。
+  真实 DOM 只能由浏览器另存或诊断包导出后放进 `tests/fixtures/real/`，并把 sha256 记进去。
+  没有真机证据时 `docs/REAL_PAGE_CHECKLIST.md` 的结论栏一律保持「未验证」，**不许手写"已验证"**。
+- **`docs/NOTION_SCHEMA.md` 与 `docs/REAL_PAGE_CHECKLIST.md` 是生成物**：改字段白名单或状态表后
+  跑 `npm run docs:notion` / `npm run docs:checklist`，`npm run lint` 与 CI 都会检查漂移。

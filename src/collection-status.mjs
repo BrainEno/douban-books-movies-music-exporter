@@ -42,6 +42,9 @@ export const MEDIA_STATUSES = Object.freeze({
   ]),
 });
 
+/** 状态提示里给用户看的媒体名（各处再写一份中文媒体名就会与这里漂移） */
+export const STATUS_MEDIA_LABEL = Object.freeze({ book: '书籍', movie: '电影', music: '音乐' });
+
 /** 豆列不是收藏状态，但历史条目里会出现"豆列"这个状态词：认得它，且不算脏数据 */
 export const SPECIAL_STATUS_LABELS = Object.freeze({ 豆列: 'doulist' });
 
@@ -296,13 +299,27 @@ export function filterItemsByCollectionStatus(items, statusesByMedia) {
 export function describeStatusFilter(selection, stats) {
   const parts = [];
   for (const media of STATUS_MEDIA) {
-    const picked = selection && selection[media];
-    if (picked && picked.codes && picked.codes.length) parts.push(`${media}:${picked.labels.join('+')}`);
-    else if (picked && !picked.codes.length) parts.push(`${media}:未选(不筛)`);
+    const raw = selection && selection[media];
+    if (raw === undefined || raw === null) continue;
+    // 两种调用形状都要接住：装配层传的是用户当场选的 `{book:['wish','collect']}`（代码数组），
+    // 清单戳记里存的是 normalizeStatusFilterStamp 产出的 `{codes, labels}`。
+    // 只认后一种会让单类别导出在"筛完那一刻"直接 TypeError（第 10 轮自查由 E2E.87 抓到）。
+    const picked = Array.isArray(raw) || typeof raw === 'string' ? resolveStatusSelection(media, raw) : raw;
+    const labels = picked.labels && picked.labels.length
+      ? picked.labels
+      : (picked.codes || []).map((code) => labelForCode(media, code) || code).filter(Boolean);
+    const nothingDropped = !stats || !(Number(stats.droppedCount ?? stats.dropped) > 0);
+    if (!labels.length) parts.push(`${STATUS_MEDIA_LABEL[media] || media}：未选（该类不筛）`);
+    // 该类三档全勾、且整批一条都没筛掉 = 实际上没筛。
+    // 写成"按收藏状态筛选 书籍：想读+在读+读过"会让用户以为少拿了东西，而真相是"全给"。
+    else if (labels.length >= statusCodesOf(media).length && nothingDropped) continue;
+    else parts.push(`${STATUS_MEDIA_LABEL[media] || media}：${labels.join('+')}`);
   }
   if (!parts.length) return '未按收藏状态筛选（全部导出）';
-  const dropped = stats && stats.droppedCount ? `，筛掉 ${stats.droppedCount} 条` : '';
-  return `按收藏状态筛选 ${parts.join(' / ')}，保留 ${stats ? stats.keptCount : '?'} 条${dropped}`;
+  const kept = stats ? (stats.keptCount !== undefined ? stats.keptCount : stats.kept) : '?';
+  const droppedCount = stats ? (stats.droppedCount !== undefined ? stats.droppedCount : stats.dropped) : 0;
+  const dropped = droppedCount ? `，筛掉 ${droppedCount} 条` : '';
+  return `按收藏状态筛选 ${parts.join(' / ')}，保留 ${kept} 条${dropped}`;
 }
 
 export const COLLECTION_STATUS_VERSION = 1;

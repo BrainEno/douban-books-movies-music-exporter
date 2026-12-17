@@ -374,11 +374,16 @@ export function buildBackupManifest(input = {}) {
       finishedAt: t.finishedAt || null,
     })),
     // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-    // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
-    // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
-    // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
-    // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
-    incomplete: tasks.some((t) => t.status === 'failed' || t.status === 'partial' || t.status === 'skipped') || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
+    // 任务级 skipped（这轮故意没勾这一档）算 incomplete：清单要如实说"这不是全量"。
+    // 而**条目级**的 fetchStatus=skipped（只备列表页、没补详情）不算 incomplete ——
+    // 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，真正的失败反而被噪声盖住。
+    // 两者的区别写在 fetchStatus.note 里。
+    // 判据是"有没有任何一行不是 done"，而不是"有没有行看起来像失败"：
+    // 撞上登录墙/用户中途停止时，后面的类别**根本没轮到跑**，status 停在 pending/running。
+    // 旧写法只盯 failed/partial/skipped，于是"11 档里只备了 3 档"的清单会自称完整备份，
+    // 用户拿到的 zip 少了一大截却没有任何地方说破（第 10 轮自查发现）。
+    repackOnly: input.repackOnly === true,
+    incomplete: tasks.some((t) => t.status !== 'done') || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
     warnings: input.errors || [],
     files: [],
   };
@@ -516,7 +521,9 @@ export function buildBackupReadme(manifest) {
     // 两种都要跟"抓坏了"分开写清楚，否则用户会去重跑一个空状态。
     const tail =
       t.status === 'skipped'
-        ? ' — 本次未勾选，没有抓取'
+        ? Number(t.items) > 0
+          ? ' — 本次未勾选；上面的条目是上一次备份已抓到的（没有重新抓取）'
+          : ' — 本次未勾选，没有抓取'
         : t.emptyConfirmed || (t.status === 'done' && !t.items)
           ? ' — 该收藏状态下没有条目（不是抓取失败）'
           : '';
@@ -549,8 +556,9 @@ export function buildBackupReadme(manifest) {
     lines.push('');
   }
   const sf = manifest.statusFilter;
-  if (sf && (sf.fetch || sf.export)) {
+  if (manifest.repackOnly || (sf && (sf.fetch || sf.export))) {
     lines.push('收藏状态');
+    if (manifest.repackOnly) lines.push('  本轮没有抓取：包内就是上一次备份存档里已有的条目（没重新发请求）。');
     const fmt = (map) =>
       map
         ? Object.entries(map)
@@ -558,14 +566,18 @@ export function buildBackupReadme(manifest) {
             .map(([media, v]) => `${media}(${v.labels.join('+') || '未选'})`)
             .join(' ')
         : '';
-    if (sf.fetch) lines.push(`  抓取时选择：${fmt(sf.fetch) || '（无记录）'}`);
-    if (sf.export && Object.keys(sf.export).length) {
+    lines.push(
+      manifest.repackOnly
+        ? `  存档里的收藏状态：${sf && sf.fetch ? fmt(sf.fetch) || '（无记录）' : '（无记录）'}`
+        : `  抓取时选择：${sf && sf.fetch ? fmt(sf.fetch) || '（无记录）' : '（无记录）'}`
+    );
+    if (sf && sf.export && Object.keys(sf.export).length) {
       lines.push(`  交付时再筛：${fmt(sf.export)}（保留 ${sf.stats ? sf.stats.kept : '?'} 条 / 未交付 ${sf.stats ? sf.stats.dropped : '?'} 条）`);
       lines.push('  说明：交付筛选不会改动本地存档，也没重新抓取；被筛掉的条目仍在浏览器存档里，可换一种状态再导。');
     } else {
       lines.push('  交付时未再按状态筛：包内就是本次抓到的全部条目。');
     }
-    if (sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
+    if (sf && sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
       lines.push(`  ⚠ ${sf.stats.unknown.length} 条的收藏状态无法识别（已保留，详见 MANIFEST.json 的 statusFilter.stats.unknown）`);
     }
     lines.push('');
@@ -622,9 +634,9 @@ export function normalizeStatusFilterStamp(stamp) {
 
 /** 默认勾选：书影音 3×3 + 日记 + 广播（全部） */
 export function defaultBackupInclude() {
-  const out = {};
-  for (const def of TASK_DEFS) out[def.key] = true;
-  return out;
+  // 不另写一遍"每档都勾"的循环：默认值 = 三档全选的推导结果，
+  // 这样加第四种状态 / 改任务键时只有一处会错（第 10 轮自查）。
+  return backupIncludeFromStatuses({ book: 'all', movie: 'all', music: 'all' }).include;
 }
 
 /**
@@ -665,6 +677,60 @@ export function backupIncludeFromStatuses(statusesByMedia = {}, options = {}) {
     if (!picked.codes.length && !empty.includes(def.media)) empty.push(def.media);
   }
   return { include, unknown, empty };
+}
+
+/** 两个 URL 是否同一站点同一路径（解析不了就判"不同"，宁可重抓也不跨账号抓） */
+function sameRoute(a, b) {
+  if (!a) return true;
+  try {
+    const ua = new URL(String(a));
+    const ub = new URL(String(b));
+    return ua.origin === ub.origin && ua.pathname === ub.pathname;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 断点存档里的任务表 → 当前定义的任务表（老版本少几项、字段缺失都要接得住）。
+ *
+ * 这段逻辑原本内联在油猴脚本里，结果是**存档往返丢字段**这种问题没有任何测试能发现。
+ * 第 10 轮自查把它搬出来：白名单必须显式列出每个要随存档往返的字段，
+ * 尤其 `emptyConfirmed`——丢了它，下一轮续跑会把"这一档本来就是空的"重判成抓取失败。
+ *
+ * @param {object[]} storedTasks state.backup.tasks（可能是旧版本的 8 项表）
+ * @param {{people:string}} options 当前主页用户名，用于重建 URL
+ * @returns {object[]} 与 TASK_DEFS 同序、同长度；新增的档保持 pending（第一次跑当然要去抓）
+ */
+export function restoreBackupTasks(storedTasks, options = {}) {
+  const fresh = buildBackupTasks({ people: options.people || '' });
+  const previous = new Map(
+    (Array.isArray(storedTasks) ? storedTasks : [])
+      .filter((t) => t && t.key)
+      .map((t) => [String(t.key), t])
+  );
+  return fresh.map((task) => {
+    const old = previous.get(task.key);
+    if (!old) return task;
+    return {
+      ...task,
+      status: old.status || task.status,
+      pages: Number(old.pages) || 0,
+      items: Number(old.items) || 0,
+      added: Number(old.added) || 0,
+      duplicates: Number(old.duplicates) || 0,
+      failedPages: Number(old.failedPages) || 0,
+      error: String(old.error || ''),
+      stoppedBy: String(old.stoppedBy || ''),
+      startedAt: old.startedAt || null,
+      finishedAt: old.finishedAt || null,
+      // 续跑时 running 任务会直接拿 task.url 再发一次（见装配层），
+      // 所以只继承"同一站点同一路径"的 URL；跨账号或模板变旧的必须用当前定义重建，
+      // 否则一次改版就让备份悄悄抓到了别人的清单。
+      url: sameRoute(old.url, task.url) ? String(old.url) : task.url,
+      emptyConfirmed: old.emptyConfirmed === true,
+    };
+  });
 }
 
 /** 任务表按媒体分组（UI 用：每类媒体显示它自己的三个状态） */
@@ -774,10 +840,11 @@ const MODE_LABEL = {
  */
 export function archiveTypeLabel(media, mode) {
   const m = MEDIA_LABEL[media] || media;
-  const label = labelForCode(media, mode);
-  if (label) return `${m} · ${label}`;
-  const d = MODE_LABEL[mode];
-  return d ? `${m} · ${d}` : String(m);
+  const label = labelForCode(media, mode) || MODE_LABEL[mode];
+  // 日记 / 广播的"状态"就是它自己（存档键里 mode 与 media 同义），
+  // 拼成「日记 · 日记」是把内部结构端给用户看。
+  if (!label || label === m) return String(m);
+  return `${m} · ${label}`;
 }
 
 /**

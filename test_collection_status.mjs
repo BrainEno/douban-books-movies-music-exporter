@@ -406,9 +406,33 @@ await test('H.7 无法识别的状态保留并回报（宁可多导也不误删�
 
 await test('H.8 一句话说明：筛了什么、留了多少、没筛时说清楚', () => {
   const out = filterItemsByCollectionStatus([book('读过'), book('在读')], { book: ['collect'] });
-  assert.equal(describeStatusFilter(out.unknown.length ? {} : { book: resolveStatusSelection('book', ['collect']) }, out), '按收藏状态筛选 book:读过，保留 1 条，筛掉 1 条');
+  assert.equal(describeStatusFilter({ book: resolveStatusSelection('book', ['collect']) }, out), '按收藏状态筛选 书籍：读过，保留 1 条，筛掉 1 条');
   const all = filterItemsByCollectionStatus([book('读过')], {});
   assert.equal(describeStatusFilter({}, all), '未按收藏状态筛选（全部导出）');
+});
+
+
+await test('H.9 两种调用形状都要接住：装配层传的是代码数组，不是戳记对象（第 10 轮自查）', () => {
+  // 生产代码里 describeStatusFilter 收到的就是 `{book:['wish','collect']}` 这种当场勾选结果。
+  // 旧实现只认 `{codes,labels}`，于是单类别导出在筛完那一刻抛
+  // "Cannot read properties of undefined (reading 'length')"——整次导出报"运行失败"。
+  const out = filterItemsByCollectionStatus([book('读过'), book('想读'), book('在读')], { book: ['wish', 'collect'] });
+  assert.equal(
+    describeStatusFilter({ book: ['wish', 'collect'] }, out),
+    '按收藏状态筛选 书籍：想读+读过，保留 2 条，筛掉 1 条',
+    '数组形状（真实调用形状）必须能出文案，不能抛'
+  );
+  const stamped = filterItemsByCollectionStatus([book('读过')], { book: ['collect'] });
+  assert.equal(
+    describeStatusFilter({ book: resolveStatusSelection('book', ['collect']) }, stamped),
+    '按收藏状态筛选 书籍：读过，保留 1 条'
+  );
+  // 空数组 = 该类不筛（不是"全删"），文案要说清楚，别让用户以为数据没了
+  assert.match(describeStatusFilter({ movie: [] }, null), /电影：未选（该类不筛）/);
+  for (const bad of [null, undefined, {}, { book: null }, { book: 'all' }]) {
+    assert.doesNotThrow(() => describeStatusFilter(bad, null), `输入 ${JSON.stringify(bad)} 不许抛`);
+  }
+  assert.equal(describeStatusFilter({ book: 'all' }, null), '未按收藏状态筛选（全部导出）', '全选＝没筛，别写成筛过');
 });
 
 console.log(`\n===== 收藏状态模型测试结果: ${passed} 通过, ${failed} 失败 =====`);

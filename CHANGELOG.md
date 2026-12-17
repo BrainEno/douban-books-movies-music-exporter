@@ -8,6 +8,27 @@
 
 ### 第 10 轮：收藏状态可选（抓取前 + 导出时）与谨慎去重
 
+**自查补丁（同一轮内，逐条对着代码复核后修掉的谎报）**
+
+- **`MANIFEST.incomplete` 判据改成"有没有任务行不是 `done`"**。旧写法只看 `failed/partial/skipped`，
+  于是撞上登录墙或用户中途停止时——后面的档根本没轮到、停在 `pending`——这份缺了大半的包会自称完整备份，
+  「直接打包上次的结果」也一样。现在清单与 README 都会说破（单测 R.6 钉住六种状态的判定矩阵）。
+- **断点存档往返不再丢字段**：任务表的合并逻辑原先内联在油猴脚本里，`emptyConfirmed` 没进白名单，
+  跨页面续跑会把"这一档本来就是空的"重判成抓取失败。抽出为纯函数
+  `restoreBackupTasks(storedTasks, {people})` 并补 6 项单测（R.1~R.6）：v2.3 老存档补齐成 11 项、
+  记账保留、`emptyConfirmed` 往返、脏计数收敛、**存档 URL 指向别人账号时不得继承**（宁可重建 URL 也不跨账号抓）。
+- **「直接打包上次的结果」不再谎称三档都抓过**：repack 的 `statusFilter.fetch` 改为按存档里
+  真正 `done` 的档推导，清单新增 `repackOnly` 标记，README 相应改写「本轮没有抓取 / 存档里的收藏状态」。
+- **单类别导出把交付条数说清楚**：完成提示原先只报"原始条目数"（=存档条数），
+  按收藏状态筛过之后这个数字会偏大。现在同时给出「本次交付条目数 / 筛掉多少条 / 存档未改动」。
+- **存档类别名不再出现「日记 · 日记」**（`archiveTypeLabel` 对 media 与状态同义的类别只写一次）。
+- **接线检查升级**：`tools/check-bundle-modules.mjs` 支持一个模块查多个产物符号，
+  并因此抓到"`backupIncludeFromStatuses` 被 import 却没被调用（已被 tree-shake）"——
+  `defaultBackupInclude()` 改为复用它推导，默认值不再有第二套写法。
+- 测试补齐：E2E.63 改为钉 `repackOnly` 与 `incomplete` 新口径；新增 **E2E.87**（单类别导出的交付筛选：
+  筛掉的条目不进文件、也不从存档里删）；E2E.83 增加 XLSX 内层 XML 检查（被筛掉的状态词不许以任何形式残留）。
+
+
 - 新增 **`src/collection-status.mjs`**：豆瓣收藏状态的唯一真源。内部枚举 `wish / do / collect`
   ↔ 中文标签（想读·在读·读过 / 想看·在看·看过 / 想听·在听·听过）↔ 豆瓣列表页路径
   （`/people/<用户>/wish|do|collect`）。历史写法（`reading / watching / to-read / finished / 正在读` …）

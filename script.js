@@ -2167,6 +2167,7 @@ var doubanExporter = (() => {
       Object.freeze({ code: "collect", label: "\u542C\u8FC7", path: "collect", legacy: ["finished", "\u542C\u8FC7\u4E86", "\u5DF2\u542C"] })
     ])
   });
+  var STATUS_MEDIA_LABEL = Object.freeze({ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" });
   var SPECIAL_STATUS_LABELS = Object.freeze({ \u8C46\u5217: "doulist" });
   function isStatusMedia(media) {
     return Object.prototype.hasOwnProperty.call(MEDIA_STATUSES, String(media || "").toLowerCase());
@@ -2315,13 +2316,20 @@ var doubanExporter = (() => {
   function describeStatusFilter(selection, stats) {
     const parts = [];
     for (const media of STATUS_MEDIA) {
-      const picked = selection && selection[media];
-      if (picked && picked.codes && picked.codes.length) parts.push(`${media}:${picked.labels.join("+")}`);
-      else if (picked && !picked.codes.length) parts.push(`${media}:\u672A\u9009(\u4E0D\u7B5B)`);
+      const raw = selection && selection[media];
+      if (raw === void 0 || raw === null) continue;
+      const picked = Array.isArray(raw) || typeof raw === "string" ? resolveStatusSelection(media, raw) : raw;
+      const labels = picked.labels && picked.labels.length ? picked.labels : (picked.codes || []).map((code) => labelForCode(media, code) || code).filter(Boolean);
+      const nothingDropped = !stats || !(Number(stats.droppedCount ?? stats.dropped) > 0);
+      if (!labels.length) parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A\u672A\u9009\uFF08\u8BE5\u7C7B\u4E0D\u7B5B\uFF09`);
+      else if (labels.length >= statusCodesOf(media).length && nothingDropped) continue;
+      else parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A${labels.join("+")}`);
     }
     if (!parts.length) return "\u672A\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u5168\u90E8\u5BFC\u51FA\uFF09";
-    const dropped = stats && stats.droppedCount ? `\uFF0C\u7B5B\u6389 ${stats.droppedCount} \u6761` : "";
-    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${stats ? stats.keptCount : "?"} \u6761${dropped}`;
+    const kept = stats ? stats.keptCount !== void 0 ? stats.keptCount : stats.kept : "?";
+    const droppedCount = stats ? stats.droppedCount !== void 0 ? stats.droppedCount : stats.dropped : 0;
+    const dropped = droppedCount ? `\uFF0C\u7B5B\u6389 ${droppedCount} \u6761` : "";
+    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${kept} \u6761${dropped}`;
   }
 
   // src/backup-plan.mjs
@@ -2580,11 +2588,16 @@ var doubanExporter = (() => {
         finishedAt: t.finishedAt || null
       })),
       // incomplete 是这份清单最重要的一位：true 就意味着"这不是全量"，用户不该拿它当完整备份
-      // 注意这里"任务 skipped = 用户这轮故意没备这一类"仍算 incomplete：
-      // 清单要如实说"这不是全量"。而**条目级**的 fetchStatus=skipped（只备列表页）
-      // 不算 incomplete —— 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，
-      // 真正的失败反而被噪声盖住。两者的区别写在 fetchStatus.note 里。
-      incomplete: tasks.some((t) => t.status === "failed" || t.status === "partial" || t.status === "skipped") || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
+      // 任务级 skipped（这轮故意没勾这一档）算 incomplete：清单要如实说"这不是全量"。
+      // 而**条目级**的 fetchStatus=skipped（只备列表页、没补详情）不算 incomplete ——
+      // 那是这轮的选择，不是没备完；把它算进去会让每次正常导出都挂警告，真正的失败反而被噪声盖住。
+      // 两者的区别写在 fetchStatus.note 里。
+      // 判据是"有没有任何一行不是 done"，而不是"有没有行看起来像失败"：
+      // 撞上登录墙/用户中途停止时，后面的类别**根本没轮到跑**，status 停在 pending/running。
+      // 旧写法只盯 failed/partial/skipped，于是"11 档里只备了 3 档"的清单会自称完整备份，
+      // 用户拿到的 zip 少了一大截却没有任何地方说破（第 10 轮自查发现）。
+      repackOnly: input.repackOnly === true,
+      incomplete: tasks.some((t) => t.status !== "done") || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
       warnings: input.errors || [],
       files: []
     };
@@ -2675,7 +2688,7 @@ var doubanExporter = (() => {
     lines.push("");
     lines.push("\u6293\u53D6\u60C5\u51B5");
     for (const t of manifest.tasks || []) {
-      const tail = t.status === "skipped" ? " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF0C\u6CA1\u6709\u6293\u53D6" : t.emptyConfirmed || t.status === "done" && !t.items ? " \u2014 \u8BE5\u6536\u85CF\u72B6\u6001\u4E0B\u6CA1\u6709\u6761\u76EE\uFF08\u4E0D\u662F\u6293\u53D6\u5931\u8D25\uFF09" : "";
+      const tail = t.status === "skipped" ? Number(t.items) > 0 ? " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF1B\u4E0A\u9762\u7684\u6761\u76EE\u662F\u4E0A\u4E00\u6B21\u5907\u4EFD\u5DF2\u6293\u5230\u7684\uFF08\u6CA1\u6709\u91CD\u65B0\u6293\u53D6\uFF09" : " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF0C\u6CA1\u6709\u6293\u53D6" : t.emptyConfirmed || t.status === "done" && !t.items ? " \u2014 \u8BE5\u6536\u85CF\u72B6\u6001\u4E0B\u6CA1\u6709\u6761\u76EE\uFF08\u4E0D\u662F\u6293\u53D6\u5931\u8D25\uFF09" : "";
       lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}${tail}`);
     }
     const acct = manifest.fetchStatus;
@@ -2705,17 +2718,20 @@ var doubanExporter = (() => {
       lines.push("");
     }
     const sf = manifest.statusFilter;
-    if (sf && (sf.fetch || sf.export)) {
+    if (manifest.repackOnly || sf && (sf.fetch || sf.export)) {
       lines.push("\u6536\u85CF\u72B6\u6001");
+      if (manifest.repackOnly) lines.push("  \u672C\u8F6E\u6CA1\u6709\u6293\u53D6\uFF1A\u5305\u5185\u5C31\u662F\u4E0A\u4E00\u6B21\u5907\u4EFD\u5B58\u6863\u91CC\u5DF2\u6709\u7684\u6761\u76EE\uFF08\u6CA1\u91CD\u65B0\u53D1\u8BF7\u6C42\uFF09\u3002");
       const fmt = (map) => map ? Object.entries(map).filter(([, v]) => v && v.labels).map(([media, v]) => `${media}(${v.labels.join("+") || "\u672A\u9009"})`).join(" ") : "";
-      if (sf.fetch) lines.push(`  \u6293\u53D6\u65F6\u9009\u62E9\uFF1A${fmt(sf.fetch) || "\uFF08\u65E0\u8BB0\u5F55\uFF09"}`);
-      if (sf.export && Object.keys(sf.export).length) {
+      lines.push(
+        manifest.repackOnly ? `  \u5B58\u6863\u91CC\u7684\u6536\u85CF\u72B6\u6001\uFF1A${sf && sf.fetch ? fmt(sf.fetch) || "\uFF08\u65E0\u8BB0\u5F55\uFF09" : "\uFF08\u65E0\u8BB0\u5F55\uFF09"}` : `  \u6293\u53D6\u65F6\u9009\u62E9\uFF1A${sf && sf.fetch ? fmt(sf.fetch) || "\uFF08\u65E0\u8BB0\u5F55\uFF09" : "\uFF08\u65E0\u8BB0\u5F55\uFF09"}`
+      );
+      if (sf && sf.export && Object.keys(sf.export).length) {
         lines.push(`  \u4EA4\u4ED8\u65F6\u518D\u7B5B\uFF1A${fmt(sf.export)}\uFF08\u4FDD\u7559 ${sf.stats ? sf.stats.kept : "?"} \u6761 / \u672A\u4EA4\u4ED8 ${sf.stats ? sf.stats.dropped : "?"} \u6761\uFF09`);
         lines.push("  \u8BF4\u660E\uFF1A\u4EA4\u4ED8\u7B5B\u9009\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u5B58\u6863\uFF0C\u4E5F\u6CA1\u91CD\u65B0\u6293\u53D6\uFF1B\u88AB\u7B5B\u6389\u7684\u6761\u76EE\u4ECD\u5728\u6D4F\u89C8\u5668\u5B58\u6863\u91CC\uFF0C\u53EF\u6362\u4E00\u79CD\u72B6\u6001\u518D\u5BFC\u3002");
       } else {
         lines.push("  \u4EA4\u4ED8\u65F6\u672A\u518D\u6309\u72B6\u6001\u7B5B\uFF1A\u5305\u5185\u5C31\u662F\u672C\u6B21\u6293\u5230\u7684\u5168\u90E8\u6761\u76EE\u3002");
       }
-      if (sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
+      if (sf && sf.stats && sf.stats.unknown && sf.stats.unknown.length) {
         lines.push(`  \u26A0 ${sf.stats.unknown.length} \u6761\u7684\u6536\u85CF\u72B6\u6001\u65E0\u6CD5\u8BC6\u522B\uFF08\u5DF2\u4FDD\u7559\uFF0C\u8BE6\u89C1 MANIFEST.json \u7684 statusFilter.stats.unknown\uFF09`);
       }
       lines.push("");
@@ -2761,9 +2777,69 @@ var doubanExporter = (() => {
     };
   }
   function defaultBackupInclude() {
-    const out = {};
-    for (const def of TASK_DEFS) out[def.key] = true;
-    return out;
+    return backupIncludeFromStatuses({ book: "all", movie: "all", music: "all" }).include;
+  }
+  function backupIncludeFromStatuses(statusesByMedia = {}, options = {}) {
+    const include = {};
+    const unknown = [];
+    const empty = [];
+    const medias = Array.isArray(options.medias) && options.medias.length ? options.medias.map((m) => String(m).toLowerCase()) : null;
+    for (const def of TASK_DEFS) {
+      if (def.kind !== "subject") {
+        const on = def.kind === "note" ? options.note !== false : options.broadcast !== false;
+        include[def.key] = Boolean(on);
+        continue;
+      }
+      if (medias && !medias.includes(def.media)) {
+        include[def.key] = false;
+        continue;
+      }
+      const picked = resolveStatusSelection(def.media, statusesByMedia[def.media]);
+      for (const code of picked.unknown) {
+        if (!unknown.some((u) => u.media === def.media && u.raw === code)) unknown.push({ media: def.media, raw: code });
+      }
+      include[def.key] = picked.codes.includes(def.statusCode);
+      if (!picked.codes.length && !empty.includes(def.media)) empty.push(def.media);
+    }
+    return { include, unknown, empty };
+  }
+  function sameRoute(a, b) {
+    if (!a) return true;
+    try {
+      const ua = new URL(String(a));
+      const ub = new URL(String(b));
+      return ua.origin === ub.origin && ua.pathname === ub.pathname;
+    } catch (_) {
+      return false;
+    }
+  }
+  function restoreBackupTasks(storedTasks, options = {}) {
+    const fresh = buildBackupTasks({ people: options.people || "" });
+    const previous = new Map(
+      (Array.isArray(storedTasks) ? storedTasks : []).filter((t) => t && t.key).map((t) => [String(t.key), t])
+    );
+    return fresh.map((task) => {
+      const old = previous.get(task.key);
+      if (!old) return task;
+      return {
+        ...task,
+        status: old.status || task.status,
+        pages: Number(old.pages) || 0,
+        items: Number(old.items) || 0,
+        added: Number(old.added) || 0,
+        duplicates: Number(old.duplicates) || 0,
+        failedPages: Number(old.failedPages) || 0,
+        error: String(old.error || ""),
+        stoppedBy: String(old.stoppedBy || ""),
+        startedAt: old.startedAt || null,
+        finishedAt: old.finishedAt || null,
+        // 续跑时 running 任务会直接拿 task.url 再发一次（见装配层），
+        // 所以只继承"同一站点同一路径"的 URL；跨账号或模板变旧的必须用当前定义重建，
+        // 否则一次改版就让备份悄悄抓到了别人的清单。
+        url: sameRoute(old.url, task.url) ? String(old.url) : task.url,
+        emptyConfirmed: old.emptyConfirmed === true
+      };
+    });
   }
   function backupTasksByMedia() {
     const out = [];
@@ -2832,10 +2908,9 @@ var doubanExporter = (() => {
   };
   function archiveTypeLabel(media, mode) {
     const m = MEDIA_LABEL[media] || media;
-    const label = labelForCode(media, mode);
-    if (label) return `${m} \xB7 ${label}`;
-    const d = MODE_LABEL[mode];
-    return d ? `${m} \xB7 ${d}` : String(m);
+    const label = labelForCode(media, mode) || MODE_LABEL[mode];
+    if (!label || label === m) return String(m);
+    return `${m} \xB7 ${label}`;
   }
   function describeArchives(entries, opts = {}) {
     const nowMs = opts.now instanceof Date ? opts.now.getTime() : Date.now();
@@ -10775,6 +10850,7 @@ ${storageNotice}` : message;
 \u6765\u6E90\uFF1A${sourceId}
 \u7C7B\u578B\uFF1A${selectedMedia}
 \u72B6\u6001\uFF1A${mode}
+\u672C\u6B21\u4EA4\u4ED8\u6761\u76EE\u6570\uFF1A${exportItems.length}${statusStamp.stats ? `\uFF08\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u6389 ${statusStamp.stats.dropped} \u6761\uFF0C\u5B58\u6863\u672A\u6539\u52A8\uFF09` : ""}
 \u539F\u59CB\u6761\u76EE\u6570\uFF1A${items.length}${failedCount ? `\uFF08\u5176\u4E2D ${failedCount} \u6761\u6293\u53D6\u5931\u8D25\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\uFF09` : ""}
 \u751F\u6210\u6587\u4EF6\u6570\uFF1A${delivered.length}${storageNotice ? "\n" + storageNotice : ""}`
       );
@@ -10955,28 +11031,7 @@ ${storageNotice}` : message;
       return String(getPeopleIdFromUrl() || payload && payload.sourceId || "").trim();
     }
     function normalizeBackupTasks(state, people) {
-      const fresh = buildBackupTasks({ people });
-      const previous = new Map(
-        (state && state.backup && Array.isArray(state.backup.tasks) ? state.backup.tasks : []).map((t) => [t.key, t])
-      );
-      return fresh.map((task) => {
-        const old = previous.get(task.key);
-        if (!old) return task;
-        return {
-          ...task,
-          status: old.status || task.status,
-          pages: Number(old.pages) || 0,
-          items: Number(old.items) || 0,
-          added: Number(old.added) || 0,
-          duplicates: Number(old.duplicates) || 0,
-          failedPages: Number(old.failedPages) || 0,
-          error: old.error || "",
-          stoppedBy: old.stoppedBy || "",
-          startedAt: old.startedAt || null,
-          finishedAt: old.finishedAt || null,
-          url: old.url || task.url
-        };
-      });
+      return restoreBackupTasks(state && state.backup && state.backup.tasks || [], { people });
     }
     function promptBackupResume(tasks, state) {
       return new Promise((resolve) => {
@@ -11294,7 +11349,12 @@ ${lines.join("\n")}`;
         }
       }
       const autoPlan = profileAutoPlan();
-      const scope = repackOnly ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false } : autoPlan ? (() => {
+      const scope = repackOnly ? (() => {
+        const doneInclude = Object.fromEntries(tasks.map((t) => [t.key, t.status === "done"]));
+        const all = statusesFromInclude(doneInclude);
+        const statuses = Object.fromEntries(Object.entries(all).filter(([, codes]) => codes.length));
+        return { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses, enrichDetails: false };
+      })() : autoPlan ? (() => {
         const include = Object.fromEntries(
           tasks.map((t) => [
             t.key,
@@ -11443,7 +11503,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         }
       }
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment, repackOnly });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -11549,7 +11609,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment, repackOnly }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`\u6CA1\u6709\u6293\u5230\u4EFB\u4F55\u6761\u76EE${abortAll ? `\uFF08${abortAll}\uFF09` : ""}\u3002\u53EF\u4EE5\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u9875\u9762\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u5148\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u8C46\u74E3\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`);
@@ -11694,6 +11754,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           }
         }
         const manifest = buildBackupManifest({
+          repackOnly: Boolean(repackOnly),
           profile: profileStamp(),
           statusFilter,
           tasks,

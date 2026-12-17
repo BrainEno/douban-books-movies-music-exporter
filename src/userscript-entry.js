@@ -99,6 +99,7 @@ import {
   defaultBackupInclude,
   backupIncludeFromStatuses,
   backupTasksByMedia,
+  restoreBackupTasks,
 } from './backup-plan.mjs';
 // 第 10 轮 §一-7：收藏状态的三档模型（内部枚举 ↔ 中文标签 ↔ 豆瓣路径）只有一个来源，
 // UI、抓取、导出筛选、去重报告都从这里取值，避免"在读"在三处写成三种词。
@@ -3356,7 +3357,7 @@ import {
 \u6765\u6E90\uFF1A${sourceId}
 \u7C7B\u578B\uFF1A${selectedMedia}
 \u72B6\u6001\uFF1A${mode}
-\u539F\u59CB\u6761\u76EE\u6570\uFF1A${items.length}${failedCount ? `\uFF08\u5176\u4E2D ${failedCount} \u6761\u6293\u53D6\u5931\u8D25\uFF0C\u53EF\u4ECE\u65AD\u70B9\u7EE7\u7EED\uFF09` : ""}
+本次交付条目数：${exportItems.length}${statusStamp.stats ? `（按收藏状态筛掉 ${statusStamp.stats.dropped} 条，存档未改动）` : ""}\n原始条目数：${items.length}${failedCount ? `（其中 ${failedCount} 条抓取失败，可从断点继续）` : ""}
 \u751F\u6210\u6587\u4EF6\u6570\uFF1A${delivered.length}${storageNotice ? "\n" + storageNotice : ""}`
       );
       // 完成态也要说明"为什么到这里就停了"：早停（时间范围下界）与翻到底
@@ -3588,30 +3589,9 @@ import {
       return String(getPeopleIdFromUrl() || (payload && payload.sourceId) || "").trim();
     }
     function normalizeBackupTasks(state, people) {
-      // 存档里的任务表可能是旧版本（少任务/字段缺失）→ 以当前定义为准做补齐，
-      // 但**保留已完成任务的记账**，否则升级一次脚本就得从头再抓一遍。
-      const fresh = buildBackupTasks({ people });
-      const previous = new Map(
-        ((state && state.backup && Array.isArray(state.backup.tasks)) ? state.backup.tasks : []).map((t) => [t.key, t])
-      );
-      return fresh.map((task) => {
-        const old = previous.get(task.key);
-        if (!old) return task;
-        return {
-          ...task,
-          status: old.status || task.status,
-          pages: Number(old.pages) || 0,
-          items: Number(old.items) || 0,
-          added: Number(old.added) || 0,
-          duplicates: Number(old.duplicates) || 0,
-          failedPages: Number(old.failedPages) || 0,
-          error: old.error || "",
-          stoppedBy: old.stoppedBy || "",
-          startedAt: old.startedAt || null,
-          finishedAt: old.finishedAt || null,
-          url: old.url || task.url,
-        };
-      });
+      // 合并规则本身在 src/backup-plan.mjs 的 restoreBackupTasks 里（纯函数、有单测）：
+      // 这段逻辑以前内联在脚本里，"存档往返丢字段"没有任何测试抓得到。
+      return restoreBackupTasks((state && state.backup && state.backup.tasks) || [], { people });
     }
     // 续跑对话框按**任务**说话（哪一类备完、哪一类断在第几页），
     // 而不是复用列表页那个"已完成/未抓取条目"文案 —— 备份的续跑单位是类别，不是详情页。
@@ -3954,7 +3934,16 @@ import {
       // 存好方案，之后每次一键备份只有点一下、等一个 zip。
       const autoPlan = profileAutoPlan();
       const scope = repackOnly
-        ? { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses: statusesOfAll(), enrichDetails: false }
+        ? (() => {
+            // 「直接打包上次的结果」没有发过任何请求：抓取状态只能按**存档里真正备完的档**写，
+            // 用 statusesOfAll() 会让清单声称"三档都抓过"，而 v2.3 的存档根本没有 /do 记录。
+            const doneInclude = Object.fromEntries(tasks.map((t) => [t.key, t.status === "done"]));
+            // 只写真正有记录的媒体：给出 music(未选) 这种行等于暗示用户"你什么都没勾"，
+            // 而 repack 的真相是"这一类的档根本不在存档里"。
+            const all = statusesFromInclude(doneInclude);
+            const statuses = Object.fromEntries(Object.entries(all).filter(([, codes]) => codes.length));
+            return { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses, enrichDetails: false };
+          })()
         : autoPlan
         ? (() => {
             const include = Object.fromEntries(
@@ -4121,7 +4110,7 @@ import {
         }
       }
 
-      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment });
+      await deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment, repackOnly });
     }
     function settleBackupPageSafe(task) {
       try {
@@ -4238,7 +4227,7 @@ import {
       if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
       return utf8Bytes(String(data ?? "")).length;
     }
-    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment }) {
+    async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment, repackOnly }) {
       const items = state.items || [];
       if (!items.length) {
         setOverlayStatus(`没有抓到任何条目${abortAll ? `（${abortAll}）` : ""}。可以稍后重试；若页面提示需要登录，请先在浏览器里登录豆瓣，再点一次「一键全量备份」从断点继续。`);
@@ -4400,7 +4389,9 @@ import {
             taken.add(name);
             entries.push({ name, data: file.content, kind: "markdown" });
           }
-        }        const manifest = buildBackupManifest({
+        }
+        const manifest = buildBackupManifest({
+          repackOnly: Boolean(repackOnly),
           profile: profileStamp(),
           statusFilter,
           tasks,
