@@ -481,6 +481,80 @@ export function reconcileProfileFields(profileFields, allowedIds, groups = [], o
   return { fields: result, filled, partial: filledPartial || [], omitted, exhaustive };
 }
 
+/**
+ * 备份包里"这一个类别能导出哪些列"（真机证据 2026-12-17 run-a-enrich-off）。
+ *
+ * 用户在一键备份里拿到 26 列的广播表，而 JSON 行对象里明明有
+ * broadcastId / activityLabel / repost / subjectRef —— 那 5 列（还有 可见性）被静默吃掉了。
+ * 根因是"这一次要导哪些列"这份集合**不分媒体**，而它有两条来路：
+ *   · 方案（profile）在日记页的字段对话框里建的，那份目录只有 通用列 + 日记专属列，
+ *     广播专属 id 从没见过，也就永远不会被勾上；
+ *   · 字段记忆 `douban_media_export_pref:fields` 是同一个键跨媒体共用（真机截图里
+ *     日记页勾的 30/30 就是它），备份对话框把它原样恢复成初始勾选。
+ * 两条路都会在交付时把这一类别真正有的列裁掉，所以补齐要落在交付层，不能只修对话框。
+ *
+ * 所以按类别交付时必须逐类别重新对账，而不是把一份 id 集合套到五个类别上。
+ * 这里给出每个类别的"可用列全集"，reconcileFieldsForGroup 拿它去补。
+ */
+export function groupAllowedFieldIds(group) {
+  const allowed = new Set(FIELD_SCHEMA.map((f) => f.id));
+  const g = String(group || '');
+  const hasNote = g === 'note' || g === 'mixed' || g === 'misc';
+  const hasBroadcast = g === 'broadcast' || g === 'mixed' || g === 'misc';
+  if (hasNote) for (const id of NOTE_FIELD_IDS) allowed.add(id);
+  if (hasBroadcast) for (const id of BROADCAST_FIELD_IDS) allowed.add(id);
+  return allowed;
+}
+
+/**
+ * 条件字段组（日记 / 广播）——**永远把两组都交给对账逻辑**，即便本次只导其中一类。
+ *
+ * 看起来该只给当前那一组，但"方案对这组表过态没有"的判定依赖两组的**重叠部分**：
+ * 日记与广播共用 bodyMarkdown / publishedAt / images / videos / embeddedLinks，
+ * 只交一组时这些共享 id 会被算成"该组独有"，于是任何带正文的方案
+ * 都会被误读成"用户对广播专属列也表过态"→ 广播专属列又被静默裁掉（真机那个毛病）。
+ * 真正限制"能补哪些列"的是 allowedIds（按类别给），两组同时在场只影响判定的分母。
+ */
+export function groupConditionalFieldGroups() {
+  return [
+    { label: '日记专属列', ids: [...NOTE_FIELD_IDS] },
+    { label: '广播专属列', ids: [...BROADCAST_FIELD_IDS] },
+  ];
+}
+
+/**
+ * 把方案字段集合按**类别**重新对账（reconcileProfileFields 的按类别包装）。
+ *
+ * 与 reconcileProfileFields 的分工：那个函数只管"这一批的专属列该不该补"，
+ * 调用方要自己准备 allowedIds 与 groups；这里把"备份一次跑五个类别"这件事
+ * 固化下来，免得装配层每处各写一套（写漏一处就是这次的 4 列丢失）。
+ *
+ * 保底规则：方案里的 id 一个都不在这个类别的可用列里（异常数据/跨媒体乱套方案）
+ * → 退回原集合，绝不返回空表头——空表头等于交付一张没有列的 CSV。
+ *
+ * @param {Iterable<string>|null} profileFields 方案勾选的字段 id（null = 没方案，原样返回）
+ * @param {string} group 类别键（book/movie/music/note/broadcast/mixed/misc）
+ * @returns {{fields:Set<string>, filled:Array, partial:Array, omitted:Array, exhaustive:boolean, reconciled:boolean}}
+ */
+export function reconcileFieldsForGroup(profileFields, group) {
+  if (!profileFields || typeof profileFields[Symbol.iterator] !== 'function') {
+    return { fields: null, filled: [], partial: [], omitted: [], exhaustive: false, reconciled: false };
+  }
+  const allowed = groupAllowedFieldIds(group);
+  const result = reconcileProfileFields(profileFields, allowed, groupConditionalFieldGroups());
+  if (!result.fields || !result.fields.size) {
+    return {
+      fields: new Set(profileFields),
+      filled: [],
+      partial: [],
+      omitted: [],
+      exhaustive: false,
+      reconciled: false,
+    };
+  }
+  return { ...result, reconciled: true };
+}
+
 export function validateSelectedFields(selectedFields) {
   if (!selectedFields || selectedFields.size === 0) {
     return {

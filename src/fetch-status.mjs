@@ -117,10 +117,40 @@ export function summarizeDetailStatuses(items) {
   return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
 }
 
+/**
+ * 「抓不到」有两种，后果完全相反，绝不能共用一句话：
+ *   · permanent 原帖已经没了或不对我开放（被删、仅作者可见、空壳）——
+ *     重跑一万次也不会带回内容，叫用户"重新运行只补这些条目"是假承诺；
+ *   · retryable 网络/风控/解析崩了——下次运行确实能补上。
+ * 真机证据（2026-12-17 run-a-enrich-off）：广播的 90 条"补抓失败"里
+ * 90 条全是前者（81 条空壳 + 9 条豆瓣自己写的"仅作者本人可见 / 已被删除"），
+ * 而清单与说明文字把它们算成可重试的失败，用户据此重跑了一轮又一轮。
+ */
+export const PERMANENT_VISIBILITIES = Object.freeze(['deleted', 'empty', 'unavailable']);
+
+const PERMANENT_ERROR_PATTERN =
+  /(已删除|已被删除|已被作者删除|不可见|仅作者|仅.*可见|没有可提取的内容|无权访问|需要登录才能查看|原帖不存)/;
+
+/**
+ * 一条失败记录属于哪种。非 failed 的条目返回空串（不参与这本账）。
+ * @param {{fetchStatus?:string, fetchError?:string, visibility?:string}} item
+ * @returns {''|'permanent'|'retryable'}
+ */
+export function classifyFetchFailure(item) {
+  if (!item) return '';
+  if (normalizeFetchStatus(item.fetchStatus) !== 'failed') return '';
+  if (item.fetchFailureKind === 'permanent' || item.fetchFailureKind === 'retryable') return item.fetchFailureKind;
+  const visibility = String(item.visibility || '').trim().toLowerCase();
+  if (PERMANENT_VISIBILITIES.includes(visibility)) return 'permanent';
+  return PERMANENT_ERROR_PATTERN.test(String(item.fetchError || '')) ? 'permanent' : 'retryable';
+}
+
 /** 按状态分桶计数（MANIFEST / 导入指南 / 验收表都用这份账） */
 export function summarizeFetchStatuses(items) {
   const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
   const reasons = new Map();
+  // 失败里再分"重抓有用"与"重抓没用"两类（见 classifyFetchFailure 的注释）
+  const failureKinds = { permanent: 0, retryable: 0 };
   let total = 0;
   for (const item of items || []) {
     if (!item) continue;
@@ -131,6 +161,8 @@ export function summarizeFetchStatuses(items) {
     if (key === 'failed') {
       const reason = String(item.fetchError || '未记录原因').replace(/\s+/g, ' ').slice(0, 120);
       reasons.set(reason, (reasons.get(reason) || 0) + 1);
+      const kind = classifyFetchFailure(item);
+      if (kind) failureKinds[kind] += 1;
     }
   }
   const attempted = counts.completed + counts.failed + counts.running;
@@ -142,6 +174,8 @@ export function summarizeFetchStatuses(items) {
     successRate: attempted ? counts.completed / attempted : null,
     listOnly: counts.skipped,
     topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+    // 失败里"重抓能补回来"与"重抓也没用"各多少条；没有失败时都是 0
+    failureKinds,
     // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
     balanced:
       counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total,
@@ -162,9 +196,23 @@ export function fetchStatusNote(summary) {
     );
   }
   if (summary.counts.failed) {
-    parts.push(
-      `${summary.counts.failed} 个条目的详情页抓取失败（原因见「抓取错误」列），重新运行只补这些条目。`,
-    );
+    const kinds = summary.failureKinds || null;
+    const permanent = kinds ? kinds.permanent : 0;
+    const retryable = kinds ? kinds.retryable : 0;
+    if (permanent && permanent === summary.counts.failed) {
+      // 全是"原帖没了"：这时候叫用户重跑就是骗他白等
+      parts.push(
+        `${summary.counts.failed} 个条目抓不到内容，是原帖已被删除 / 仅作者本人可见 / 页面本身就是空壳（见「抓取错误」列与「可见性」列），重抓不会带回内容，不必为此重跑。`,
+      );
+    } else if (permanent && retryable) {
+      parts.push(
+        `${summary.counts.failed} 个条目抓取失败：其中 ${permanent} 条是原帖已删除或仅权限可见（重抓也没用），${retryable} 条可以重新运行补抓。`,
+      );
+    } else {
+      parts.push(
+        `${summary.counts.failed} 个条目的详情页抓取失败（原因见「抓取错误」列），重新运行只补这些条目。`,
+      );
+    }
   }
   if (summary.counts.pending || summary.counts.running) {
     parts.push(

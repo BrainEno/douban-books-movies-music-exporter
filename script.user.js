@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.4.0
+// @version      2.5.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -338,6 +338,39 @@ var doubanExporter = (() => {
       filled.push({ label: group.label || "\u4E13\u5C5E\u5B57\u6BB5", ids });
     });
     return { fields: result, filled, partial: filledPartial || [], omitted, exhaustive };
+  }
+  function groupAllowedFieldIds(group) {
+    const allowed = new Set(FIELD_SCHEMA.map((f) => f.id));
+    const g = String(group || "");
+    const hasNote = g === "note" || g === "mixed" || g === "misc";
+    const hasBroadcast = g === "broadcast" || g === "mixed" || g === "misc";
+    if (hasNote) for (const id of NOTE_FIELD_IDS) allowed.add(id);
+    if (hasBroadcast) for (const id of BROADCAST_FIELD_IDS) allowed.add(id);
+    return allowed;
+  }
+  function groupConditionalFieldGroups() {
+    return [
+      { label: "\u65E5\u8BB0\u4E13\u5C5E\u5217", ids: [...NOTE_FIELD_IDS] },
+      { label: "\u5E7F\u64AD\u4E13\u5C5E\u5217", ids: [...BROADCAST_FIELD_IDS] }
+    ];
+  }
+  function reconcileFieldsForGroup(profileFields, group) {
+    if (!profileFields || typeof profileFields[Symbol.iterator] !== "function") {
+      return { fields: null, filled: [], partial: [], omitted: [], exhaustive: false, reconciled: false };
+    }
+    const allowed = groupAllowedFieldIds(group);
+    const result = reconcileProfileFields(profileFields, allowed, groupConditionalFieldGroups());
+    if (!result.fields || !result.fields.size) {
+      return {
+        fields: new Set(profileFields),
+        filled: [],
+        partial: [],
+        omitted: [],
+        exhaustive: false,
+        reconciled: false
+      };
+    }
+    return { ...result, reconciled: true };
   }
   function validateSelectedFields(selectedFields) {
     if (!selectedFields || selectedFields.size === 0) {
@@ -2092,9 +2125,20 @@ var doubanExporter = (() => {
   function summarizeDetailStatuses(items) {
     return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
   }
+  var PERMANENT_VISIBILITIES = Object.freeze(["deleted", "empty", "unavailable"]);
+  var PERMANENT_ERROR_PATTERN = /(已删除|已被删除|已被作者删除|不可见|仅作者|仅.*可见|没有可提取的内容|无权访问|需要登录才能查看|原帖不存)/;
+  function classifyFetchFailure(item) {
+    if (!item) return "";
+    if (normalizeFetchStatus(item.fetchStatus) !== "failed") return "";
+    if (item.fetchFailureKind === "permanent" || item.fetchFailureKind === "retryable") return item.fetchFailureKind;
+    const visibility = String(item.visibility || "").trim().toLowerCase();
+    if (PERMANENT_VISIBILITIES.includes(visibility)) return "permanent";
+    return PERMANENT_ERROR_PATTERN.test(String(item.fetchError || "")) ? "permanent" : "retryable";
+  }
   function summarizeFetchStatuses(items) {
     const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
     const reasons = /* @__PURE__ */ new Map();
+    const failureKinds = { permanent: 0, retryable: 0 };
     let total = 0;
     for (const item of items || []) {
       if (!item) continue;
@@ -2105,6 +2149,8 @@ var doubanExporter = (() => {
       if (key === "failed") {
         const reason = String(item.fetchError || "\u672A\u8BB0\u5F55\u539F\u56E0").replace(/\s+/g, " ").slice(0, 120);
         reasons.set(reason, (reasons.get(reason) || 0) + 1);
+        const kind = classifyFetchFailure(item);
+        if (kind) failureKinds[kind] += 1;
       }
     }
     const attempted = counts.completed + counts.failed + counts.running;
@@ -2116,6 +2162,8 @@ var doubanExporter = (() => {
       successRate: attempted ? counts.completed / attempted : null,
       listOnly: counts.skipped,
       topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      // 失败里"重抓能补回来"与"重抓也没用"各多少条；没有失败时都是 0
+      failureKinds,
       // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
       balanced: counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total
     };
@@ -2129,9 +2177,22 @@ var doubanExporter = (() => {
       );
     }
     if (summary.counts.failed) {
-      parts.push(
-        `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
-      );
+      const kinds = summary.failureKinds || null;
+      const permanent = kinds ? kinds.permanent : 0;
+      const retryable = kinds ? kinds.retryable : 0;
+      if (permanent && permanent === summary.counts.failed) {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u4E0D\u5230\u5185\u5BB9\uFF0C\u662F\u539F\u5E16\u5DF2\u88AB\u5220\u9664 / \u4EC5\u4F5C\u8005\u672C\u4EBA\u53EF\u89C1 / \u9875\u9762\u672C\u8EAB\u5C31\u662F\u7A7A\u58F3\uFF08\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\u4E0E\u300C\u53EF\u89C1\u6027\u300D\u5217\uFF09\uFF0C\u91CD\u6293\u4E0D\u4F1A\u5E26\u56DE\u5185\u5BB9\uFF0C\u4E0D\u5FC5\u4E3A\u6B64\u91CD\u8DD1\u3002`
+        );
+      } else if (permanent && retryable) {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u53D6\u5931\u8D25\uFF1A\u5176\u4E2D ${permanent} \u6761\u662F\u539F\u5E16\u5DF2\u5220\u9664\u6216\u4EC5\u6743\u9650\u53EF\u89C1\uFF08\u91CD\u6293\u4E5F\u6CA1\u7528\uFF09\uFF0C${retryable} \u6761\u53EF\u4EE5\u91CD\u65B0\u8FD0\u884C\u8865\u6293\u3002`
+        );
+      } else {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
+        );
+      }
     }
     if (summary.counts.pending || summary.counts.running) {
       parts.push(
@@ -2372,8 +2433,8 @@ var doubanExporter = (() => {
       Object.freeze({ key: BACKUP_TASKS.BROADCASTS, media: "broadcast", mode: "broadcast", host: "www.douban.com", path: "statuses", label: "\u5E7F\u64AD", kind: "broadcast" })
     ])
   );
-  var BACKUP_MAX_PAGES_PER_TASK = 120;
-  var BACKUP_MAX_ITEMS_PER_TASK = 3600;
+  var BACKUP_MAX_PAGES_PER_TASK = 300;
+  var BACKUP_MAX_ITEMS_PER_TASK = 6e3;
   function buildBackupTasks(options = {}) {
     const people = String(options.people || "").trim();
     if (!people) throw new Error("buildBackupTasks \u9700\u8981\u4E00\u4E2A\u8C46\u74E3\u7528\u6237\u540D/\u7528\u6237 ID\uFF08people\uFF09");
@@ -2386,6 +2447,12 @@ var doubanExporter = (() => {
       status: "pending",
       pages: 0,
       items: 0,
+      // 本轮增量（上限判定用）：跨轮续跑时 pages/items 是累计值，拿它们比上限会把
+      // 第二次以后的每一轮都立刻截停（真机：广播永远停在 120 页）
+      runPages: 0,
+      runItems: 0,
+      maxPages: Number(options.maxPages) || BACKUP_MAX_PAGES_PER_TASK,
+      maxItems: Number(options.maxItems) || BACKUP_MAX_ITEMS_PER_TASK,
       added: 0,
       duplicates: 0,
       failedPages: 0,
@@ -2410,13 +2477,24 @@ var doubanExporter = (() => {
   }
   function nextBackupPage({ task, nextHref, visitedUrls, pageItems, totalItems }) {
     const visited = new Set(visitedUrls || []);
-    const pageCount = Number(task.pages) || 0;
+    const pageCount = Number.isFinite(Number(task.runPages)) && task.runPages !== void 0 && task.runPages !== null ? Number(task.runPages) : Number(task.pages) || 0;
     const collected = Number(totalItems) || 0;
-    if (pageCount >= BACKUP_MAX_PAGES_PER_TASK) {
-      return { next: null, stop: true, reason: `\u8FBE\u5230\u5355\u4EFB\u52A1\u9875\u6570\u4E0A\u9650 ${BACKUP_MAX_PAGES_PER_TASK}` };
+    const itemsThisRun = task.runItems !== void 0 && task.runItems !== null ? Number(task.runItems) || 0 : collected;
+    const maxPages = Number(task.maxPages) || BACKUP_MAX_PAGES_PER_TASK;
+    const maxItems = Number(task.maxItems) || BACKUP_MAX_ITEMS_PER_TASK;
+    if (pageCount >= maxPages) {
+      return {
+        next: null,
+        stop: true,
+        reason: `\u672C\u8F6E\u5DF2\u7FFB\u6EE1 ${pageCount} \u9875\uFF08\u5355\u8F6E\u4E0A\u9650 ${maxPages} \u9875\uFF09\uFF0C\u8FD9\u4E00\u6863\u53EF\u80FD\u8FD8\u6CA1\u5907\u5B8C\uFF1A\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4F1A\u4ECE\u4E0B\u4E00\u9875\u63A5\u7740\u6293\uFF0C\u5DF2\u6293\u5230\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293`
+      };
     }
-    if (collected >= BACKUP_MAX_ITEMS_PER_TASK) {
-      return { next: null, stop: true, reason: `\u8FBE\u5230\u5355\u4EFB\u52A1\u6761\u6570\u4E0A\u9650 ${BACKUP_MAX_ITEMS_PER_TASK}` };
+    if (itemsThisRun >= maxItems) {
+      return {
+        next: null,
+        stop: true,
+        reason: `\u672C\u8F6E\u5DF2\u6293\u6EE1 ${itemsThisRun} \u6761\uFF08\u5355\u8F6E\u6761\u6570\u4E0A\u9650 ${maxItems}\uFF09\uFF0C\u8FD9\u4E00\u6863\u53EF\u80FD\u8FD8\u6CA1\u5907\u5B8C\uFF1A\u518D\u8DD1\u4E00\u6B21\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED`
+      };
     }
     const href = String(nextHref || "").trim();
     if (!href) return { next: null, stop: true, reason: "\u6CA1\u6709\u4E0B\u4E00\u9875\u94FE\u63A5\uFF08\u5DF2\u5230\u672B\u9875\uFF09" };
@@ -2455,6 +2533,8 @@ var doubanExporter = (() => {
     task.pages = (Number(task.pages) || 0) + 1;
     const count = Array.isArray(items) ? items.length : 0;
     task.items = (Number(task.items) || 0) + count;
+    task.runPages = (Number(task.runPages) || 0) + 1;
+    task.runItems = (Number(task.runItems) || 0) + count;
     task.added = (Number(task.added) || 0) + Number(added || 0);
     task.duplicates = (Number(task.duplicates) || 0) + Number(duplicates || 0);
     if (error) {
@@ -2473,7 +2553,9 @@ var doubanExporter = (() => {
     const failedPages = Number(task.failedPages) || 0;
     if (items === 0 && failedPages >= pages) return failedPages ? "failed" : "partial";
     if (failedPages > 0) return "partial";
-    if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return "partial";
+    const runPages = task.runPages === void 0 || task.runPages === null ? pages : Number(task.runPages) || 0;
+    const runItems = task.runItems === void 0 || task.runItems === null ? items : Number(task.runItems) || 0;
+    if (runPages >= (Number(task.maxPages) || BACKUP_MAX_PAGES_PER_TASK) || runItems >= (Number(task.maxItems) || BACKUP_MAX_ITEMS_PER_TASK)) return "partial";
     if (items === 0 && failedPages === 0 && task.emptyConfirmed) return "done";
     if (task.status === "running" || task.status === "pending") return items > 0 ? "done" : "failed";
     if (SETTLED_STATUSES.has(task.status)) return task.status;
@@ -2520,6 +2602,8 @@ var doubanExporter = (() => {
       fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
     }
     const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === "broadcast" || i.media === "note")).length;
+    const failedItemsList = items.filter((i) => i && i.fetchStatus === "failed");
+    const permanentFailures = failedItemsList.filter((i) => classifyFetchFailure(i) === "permanent").length;
     return {
       kind: "douban-personal-export",
       manifestVersion: 1,
@@ -2540,6 +2624,13 @@ var doubanExporter = (() => {
         // 用户核对"我的书到底备了没"时不该自己去猜 books/ 是什么
         byDir: input.countsByDir || {},
         fetchFailed: failedItems,
+        // 同一批失败按"能不能靠重跑补回来"拆开：permanent 条数不是没备完，是原帖没了
+        // 抓不到内容、但**重跑也带不回来**的条数（原帖已删/仅作者可见/空壳）
+        unreadable: permanentFailures,
+        fetchFailedKinds: {
+          permanent: permanentFailures,
+          retryable: failedItemsList.length - permanentFailures
+        },
         undated: undatedItems
       },
       // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
@@ -2557,11 +2648,32 @@ var doubanExporter = (() => {
       },
       // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
       // 而不是半年后靠猜（任务书 §七-3）。
+      // 日记 / 广播的内容账（它们不走 subject 详情页，所以 fetchStatus 那本账里没有它们；
+      // 但 totals.fetchFailed 是把它们算进去的——真机上 90 条"失败"全是广播的原帖不可访问，
+      // 全靠这一段才能看出"这不是抓取坏了"）
+      contentFetch: (() => {
+        const rows = (input.items || []).filter((i) => i && !isDetailEnrichable(i));
+        if (!rows.length) return null;
+        const acc = summarizeFetchStatuses(rows);
+        return {
+          scope: "content-direct",
+          counts: acc.counts,
+          total: acc.total,
+          failureKinds: acc.failureKinds,
+          topFailureReasons: acc.topReasons.map(([reason, count]) => ({ reason, count })),
+          note: fetchStatusNote(acc)
+        };
+      })(),
       enrichment: input.enrichment || null,
       dedupe: input.dedupe || null,
       // 收藏状态的两道筛选（第 10 轮 §一）：抓取时选了哪些状态、交付时又筛了哪些。
       // 没有这一段，半年后打开 zip 无法分辨"书籍 CSV 里没有在读"是**当时没勾**还是**抓漏了**。
       statusFilter: normalizeStatusFilterStamp(input.statusFilter),
+      // 字段对账：方案是在别的媒体场景下建的时，这一类别真正有的专属列有没有被补回来。
+      // 没有这一段，用户只能自己发现"广播表怎么没有广播ID"，然后怀疑脚本偷了他的数据。
+      fieldAudit: input.fieldAudit || null,
+      // 计数对账：parsed / stored / delivered 三段差额分开列，让"少掉的行去哪了"有权威答案
+      countAudit: buildBackupCountAudit(tasks, input.countsByDir || {}),
       tasks: tasks.map((t) => ({
         key: t.key,
         label: t.label,
@@ -2577,6 +2689,12 @@ var doubanExporter = (() => {
         status: t.status,
         pages: Number(t.pages) || 0,
         items: Number(t.items) || 0,
+        // 累计 vs 本轮：续跑第 N 次的清单要能说明"这轮只新翻了 12 页"，
+        // 而不是让人以为 300 页是这一轮跑的
+        runPages: Number(t.runPages) || 0,
+        runItems: Number(t.runItems) || 0,
+        maxPages: Number(t.maxPages) || BACKUP_MAX_PAGES_PER_TASK,
+        maxItems: Number(t.maxItems) || BACKUP_MAX_ITEMS_PER_TASK,
         added: Number(t.added) || 0,
         duplicates: Number(t.duplicates) || 0,
         failedPages: Number(t.failedPages) || 0,
@@ -2597,7 +2715,10 @@ var doubanExporter = (() => {
       // 旧写法只盯 failed/partial/skipped，于是"11 档里只备了 3 档"的清单会自称完整备份，
       // 用户拿到的 zip 少了一大截却没有任何地方说破（第 10 轮自查发现）。
       repackOnly: input.repackOnly === true,
-      incomplete: tasks.some((t) => t.status !== "done") || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
+      // 失败项里**只有还能靠重跑补回来的**才算"没备完"：原帖已删除 / 仅作者可见的条目
+      // 无论重跑多少次都是同一个结果，把它们算进 incomplete 等于永久挂着一条"⚠ 不是完整备份"，
+      // 用户反而看不见真正没跑完的那一档（真机 90 条广播失败全属此类）。
+      incomplete: tasks.some((t) => t.status !== "done") || failedItemsList.length - permanentFailures > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
       warnings: input.errors || [],
       files: []
     };
@@ -2689,7 +2810,8 @@ var doubanExporter = (() => {
     lines.push("\u6293\u53D6\u60C5\u51B5");
     for (const t of manifest.tasks || []) {
       const tail = t.status === "skipped" ? Number(t.items) > 0 ? " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF1B\u4E0A\u9762\u7684\u6761\u76EE\u662F\u4E0A\u4E00\u6B21\u5907\u4EFD\u5DF2\u6293\u5230\u7684\uFF08\u6CA1\u6709\u91CD\u65B0\u6293\u53D6\uFF09" : " \u2014 \u672C\u6B21\u672A\u52FE\u9009\uFF0C\u6CA1\u6709\u6293\u53D6" : t.emptyConfirmed || t.status === "done" && !t.items ? " \u2014 \u8BE5\u6536\u85CF\u72B6\u6001\u4E0B\u6CA1\u6709\u6761\u76EE\uFF08\u4E0D\u662F\u6293\u53D6\u5931\u8D25\uFF09" : "";
-      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}${tail}`);
+      const round = t.runItems && t.runItems !== t.items ? `\uFF08\u672C\u8F6E +${t.runItems} \u6761 / ${t.runPages} \u9875\uFF09` : "";
+      lines.push(`  ${t.label}\uFF1A${t.status}\uFF08${t.items} \u6761 / ${t.pages} \u9875\uFF09${round}${t.error ? ` \u2014 ${t.error}` : ""}${t.stoppedBy ? ` \u2014 \u505C\u6B62\u539F\u56E0\uFF1A${t.stoppedBy}` : ""}${tail}`);
     }
     const acct = manifest.fetchStatus;
     if (acct) {
@@ -2705,6 +2827,22 @@ var doubanExporter = (() => {
       }
       lines.push("");
     }
+    if (manifest.contentFetch) {
+      const cf = manifest.contentFetch;
+      lines.push("\u5185\u5BB9\u6293\u53D6\uFF08\u65E5\u8BB0 / \u5E7F\u64AD\uFF1A\u6B63\u6587\u6765\u81EA\u5217\u8868\u9875\u6216\u5404\u81EA\u7684\u5206\u4EAB\u9875\uFF0C\u4E0D\u8D70\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\uFF09");
+      lines.push(`  \u5171 ${cf.total} \u884C\uFF1A\u6709\u5185\u5BB9 ${cf.counts.completed} / \u6293\u4E0D\u5230 ${cf.counts.failed} / \u5176\u5B83 ${cf.counts.pending + cf.counts.running + cf.counts.skipped + cf.counts.unknown}`);
+      if (cf.failureKinds) {
+        if (cf.failureKinds.permanent) {
+          lines.push(`  \u5176\u4E2D ${cf.failureKinds.permanent} \u6761\u662F\u539F\u5E16\u5DF2\u5220\u9664 / \u4EC5\u4F5C\u8005\u672C\u4EBA\u53EF\u89C1 / \u672C\u6765\u5C31\u662F\u7A7A\u58F3\uFF1A\u91CD\u8DD1\u4E5F\u62FF\u4E0D\u56DE\u6765\uFF0C\u4E0D\u5FC5\u4E3A\u6B64\u91CD\u6293`);
+        }
+        if (cf.failureKinds.retryable) {
+          lines.push(`  \u53EF\u4EE5\u518D\u6293\u4E00\u6B21\u7684\u6709 ${cf.failureKinds.retryable} \u6761\uFF08\u7F51\u7EDC/\u98CE\u63A7/\u89E3\u6790\u95EE\u9898\uFF09\uFF0C\u8BE6\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217`);
+        }
+      }
+      for (const r of cf.topFailureReasons || []) lines.push(`    \xB7 ${r.count} \xD7 ${r.reason}`);
+      if (cf.note) lines.push(`  \u8BF4\u660E\uFF1A${cf.note}`);
+      lines.push("");
+    }
     if (manifest.enrichment && manifest.enrichment.enabled === false) {
       lines.push(`\u6CE8\u610F\uFF1A\u672C\u8F6E\u6309\u9009\u62E9**\u6CA1\u6709\u8BF7\u6C42\u8BE6\u60C5\u9875**\uFF08\u539F\u56E0\uFF1A${manifest.enrichment.reason || "\u672A\u52FE\u9009\u8865\u6293"}\uFF09\u3002`);
       lines.push("     \u6240\u4EE5\u300C\u4F5C\u8005 / \u51FA\u7248\u793E / ISBN / \u56FD\u5BB6 / \u8BC4\u5206 / \u5C01\u9762 / \u6458\u8981\u300D\u7B49\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\u884C\u4E3A\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002");
@@ -2716,6 +2854,41 @@ var doubanExporter = (() => {
       lines.push("\u53BB\u91CD\u4E0E\u51B2\u7A81");
       lines.push(`  \u540C ID \u5408\u5E76 ${d.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${d.sameTitleGroups} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${d.conflicts} \u9879\uFF08\u8BE6\u89C1 reports/dedupe-report.md\uFF09`);
       lines.push("");
+    }
+    if (manifest.totals && manifest.totals.unreadable) {
+      lines.push(`\u6709 ${manifest.totals.unreadable} \u6761\u6293\u4E0D\u5230\u5185\u5BB9\uFF1A\u539F\u5E16\u5DF2\u88AB\u5220\u9664 / \u4EC5\u4F5C\u8005\u672C\u4EBA\u53EF\u89C1 / \u5E16\u5B50\u672C\u6765\u5C31\u662F\u7A7A\u58F3`);
+      lines.push("     \uFF08\u9010\u6761\u89C1\u8868\u683C\u7684\u300C\u6293\u53D6\u9519\u8BEF\u300D\u4E0E\u300C\u53EF\u89C1\u6027\u300D\u5217\uFF09\u3002\u8FD9\u90E8\u5206\u4E0D\u662F\u811A\u672C\u6CA1\u6293\u597D\uFF0C\u91CD\u8DD1\u4E5F\u4E0D\u4F1A\u5E26\u56DE\u5185\u5BB9\uFF1B");
+      lines.push("     \u771F\u8981\u7559\u6863\u53EA\u80FD\u56DE\u8C46\u74E3\u539F\u9875\u624B\u5DE5\u590D\u5236\uFF0C\u6216\u76F4\u63A5\u4EE5\u672C\u5305 JSON \u91CC\u7684\u94FE\u63A5\u4E3A\u51C6\u3002");
+      lines.push("");
+    }
+    const ca = manifest.countAudit;
+    if (ca && (ca.storedVsParsed.length || ca.storedVsDelivered.length)) {
+      lines.push("\u8BA1\u6570\u5BF9\u8D26");
+      for (const row of ca.rows) {
+        if (row.parsed === row.stored && !row.storedMinusDelivered) continue;
+        const bits = [`\u89E3\u6790 ${row.parsed}`, `\u5165\u5E93 ${row.stored}`];
+        if (row.delivered !== null) bits.push(`\u672C\u6B21\u4EA4\u4ED8 ${row.delivered}`);
+        lines.push(`  ${row.dir}\uFF1A${bits.join(" \u2192 ")}`);
+        if (row.parsedMinusStored) {
+          lines.push(`    \u89E3\u6790\u4E0E\u5165\u5E93\u5DEE ${row.parsedMinusStored} \u6761\uFF1A\u7FFB\u9875\u91CD\u53E0\u7684\u540C ID \u6761\u76EE\uFF08\u8C46\u74E3\u4F1A\u628A\u4E0A\u4E00\u6279\u672B\u5C3E\u518D\u7ED9\u4E00\u6B21\uFF09\uFF0C\u5DF2\u53BB\u91CD\uFF0C\u4E0D\u662F\u4E22\u6570\u636E`);
+        }
+        if (row.unaccounted) {
+          lines.push(`    \u26A0 \u6709 ${row.unaccounted} \u6761\u65E2\u6CA1\u5165\u5E93\u4E5F\u6CA1\u88AB\u8BB0\u6210\u91CD\u590D\uFF0C\u8BF7\u770B ${row.dir}/data/*.json \u6838\u5BF9`);
+        }
+        if (row.storedMinusDelivered) {
+          lines.push(`    \u5165\u5E93\u4E0E\u4EA4\u4ED8\u5DEE ${row.storedMinusDelivered} \u6761\uFF1A\u672C\u6B21\u7684\u540C ID \u5408\u5E76\u4E0E\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u6761\u76EE\u4ECD\u5728\u5B58\u6863\u91CC\uFF0C\u6362\u4E00\u79CD\u7B5B\u9009\u53EF\u518D\u5BFC\uFF09`);
+        }
+      }
+      lines.push("");
+    }
+    if (manifest.fieldAudit) {
+      const text = describeFieldAudit(manifest.fieldAudit);
+      if (text) {
+        lines.push("\u5B57\u6BB5\u5217");
+        lines.push(`  \u5BFC\u51FA\u65B9\u6848\u662F\u5728\u522B\u7684\u5A92\u4F53\u9875\u9762\u5EFA\u7684\uFF0C\u5217\u662F\u6309\u672C\u6B21\u5185\u5BB9\u9010\u7C7B\u522B\u91CD\u65B0\u5BF9\u8D26\u7684\uFF1A${text}`);
+        lines.push("  \u660E\u7EC6\u89C1 MANIFEST.json \u7684 fieldAudit\uFF1B\u6CA1\u88AB\u8865\u56DE\u7684\u5217\u4ECD\u7136\u5B8C\u6574\u5B58\u5728 data/*.json \u91CC\u3002");
+        lines.push("");
+      }
     }
     const sf = manifest.statusFilter;
     if (manifest.repackOnly || sf && (sf.fetch || sf.export)) {
@@ -2826,6 +2999,11 @@ var doubanExporter = (() => {
         status: old.status || task.status,
         pages: Number(old.pages) || 0,
         items: Number(old.items) || 0,
+        // 本轮计数一律清零：续跑要拿到一整轮的新预算（累计值照旧保留，清单要用）
+        runPages: 0,
+        runItems: 0,
+        maxPages: task.maxPages,
+        maxItems: task.maxItems,
         added: Number(old.added) || 0,
         duplicates: Number(old.duplicates) || 0,
         failedPages: Number(old.failedPages) || 0,
@@ -2875,6 +3053,51 @@ var doubanExporter = (() => {
     ["note", "notes"],
     ["broadcast", "broadcasts"]
   ]);
+  function buildBackupCountAudit(tasks = [], countsByDir = {}) {
+    const dirByMedia = new Map(BACKUP_GROUP_DIRS);
+    const acc = {};
+    for (const task of tasks || []) {
+      const media = String(task.media || (task.kind === "note" ? "note" : task.kind === "broadcast" ? "broadcast" : ""));
+      if (!media) continue;
+      const dir = dirByMedia.get(media) || media;
+      const row = acc[dir] || (acc[dir] = { dir, media, labels: [], parsed: 0, stored: 0, duplicates: 0, failedPages: 0, pages: 0 });
+      row.labels.push(task.label || task.key);
+      row.parsed += Number(task.items) || 0;
+      row.stored += Number(task.added) || 0;
+      row.duplicates += Number(task.duplicates) || 0;
+      row.failedPages += Number(task.failedPages) || 0;
+      row.pages += Number(task.pages) || 0;
+    }
+    const rows = [];
+    const storedVsParsed = [];
+    const storedVsDelivered = [];
+    for (const row of Object.values(acc)) {
+      const hasDelivered = Object.prototype.hasOwnProperty.call(countsByDir || {}, row.dir);
+      row.delivered = hasDelivered ? Number(countsByDir[row.dir]) || 0 : null;
+      row.parsedMinusStored = row.parsed - row.stored;
+      row.storedMinusDelivered = row.delivered === null ? null : row.stored - row.delivered;
+      row.unaccounted = row.parsed - row.stored - row.duplicates;
+      if (row.parsed !== row.stored) storedVsParsed.push(row);
+      if (row.storedMinusDelivered) storedVsDelivered.push(row);
+      rows.push(row);
+    }
+    rows.sort((a, b) => a.dir.localeCompare(b.dir));
+    return { rows, storedVsParsed, storedVsDelivered };
+  }
+  function describeFieldAudit(fieldAudit) {
+    const parts = [];
+    for (const [group, audit] of Object.entries(fieldAudit || {})) {
+      const filled = (audit.autoFilled || []).reduce((n, g) => n + (g.ids || []).length, 0);
+      const kept = (audit.keptEssentials || []).reduce((n, g) => n + (g.ids || []).length, 0);
+      const omitted = (audit.omitted || []).reduce((n, g) => n + (g.ids || []).length, 0);
+      const bits = [];
+      if (filled) bits.push(`\u8865\u56DE ${filled} \u5217`);
+      if (kept) bits.push(`\u4FDD\u7559\u6B63\u6587/\u65F6\u95F4 ${kept} \u5217`);
+      if (omitted) bits.push(`\u6309\u65B9\u6848\u7701\u7565 ${omitted} \u5217`);
+      if (bits.length) parts.push(`${group}\uFF1A${bits.join("\u3001")}`);
+    }
+    return parts.join("\uFF1B");
+  }
   var ARCHIVE_PREFIX = "douban_media_export_state:";
   function parseArchiveKey(key) {
     const raw = String(key || "");
@@ -8047,7 +8270,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.4.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.5.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -11636,6 +11859,25 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       setOverlayStatus("\u6B63\u5728\u6253\u5305\u5907\u4EFD\u6587\u4EF6...");
       const warnings = [];
       if (abortAll) warnings.push(String(abortAll));
+      const fieldAudit = {};
+      const groupFields = /* @__PURE__ */ new Map();
+      const fieldsForGroup = (group) => {
+        if (!groupFields.has(group)) {
+          const rec = reconcileFieldsForGroup(selectedFields, group);
+          if (selectedFields && selectedFields.size) {
+            fieldAudit[group] = {
+              declared: selectedFields.size,
+              exhaustive: rec.exhaustive,
+              reconciled: rec.reconciled,
+              autoFilled: (rec.filled || []).map((g) => ({ label: g.label, ids: [...g.ids] })),
+              keptEssentials: (rec.partial || []).map((g) => ({ label: g.label, ids: [...g.ids] })),
+              omitted: (rec.omitted || []).map((g) => ({ label: g.label, ids: [...g.ids] }))
+            };
+          }
+          groupFields.set(group, rec.fields && rec.fields.size ? rec.fields : selectedFields);
+        }
+        return groupFields.get(group);
+      };
       try {
         const baseName = `douban-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`;
         const entries = [];
@@ -11705,7 +11947,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
               groupItems,
               group === "misc" ? "mixed" : group,
               "full",
-              selectedFields,
+              fieldsForGroup(group),
               selectedFormats,
               // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
               { columnLabels: auto && auto.columnLabels || plan.columnLabels || null }
@@ -11753,6 +11995,17 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             entries.push({ name, data: file.content, kind: "markdown" });
           }
         }
+        const notes = [];
+        const auditLine = describeFieldAudit(fieldAudit);
+        if (auditLine) notes.push(`\u5217\u6309\u7C7B\u522B\u91CD\u65B0\u5BF9\u8D26\uFF1A${auditLine}`);
+        const countAudit = buildBackupCountAudit(tasks, manifestTotals);
+        for (const row of countAudit.storedVsParsed) {
+          if (row.unaccounted) {
+            warnings.push(`${row.dir} \u6709 ${row.unaccounted} \u6761\u65E2\u6CA1\u8FDB\u5B58\u6863\u4E5F\u6CA1\u8BB0\u6210\u91CD\u590D\uFF1A\u8BF7\u770B ${row.dir}/data/*.json \u6838\u5BF9`);
+          } else {
+            notes.push(`${row.dir} \u89E3\u6790 ${row.parsed} \u6761\u3001\u5165\u5E93 ${row.stored} \u6761\uFF1A\u5DEE\u7684 ${row.parsedMinusStored} \u6761\u662F\u7FFB\u9875\u91CD\u53E0\u7684\u540C ID \u6761\u76EE\uFF08\u5DF2\u53BB\u91CD\uFF0C\u4E0D\u662F\u4E22\u6570\u636E\uFF09`);
+          }
+        }
         const manifest = buildBackupManifest({
           repackOnly: Boolean(repackOnly),
           profile: profileStamp(),
@@ -11767,6 +12020,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           storageLevel: state.persistLevel || "full",
           errors: warnings,
           countsByDir: manifestTotals,
+          fieldAudit,
           enrichment: enrichment || null,
           dedupe: dedupeCombined
         });
@@ -11795,6 +12049,9 @@ ${formatFetchSummary(summarizeFetchStatuses(items))}
 \u538B\u7F29\u5305\uFF1A${fileName}
 \u5185\u542B ${packed.files.length} \u4E2A\u6587\u4EF6\uFF0C\u53E6\u6709 MANIFEST.json / README.txt
 ` + (fetchStatusNote(manifest.fetchStatus) ? `\u8BF4\u660E\uFF1A${fetchStatusNote(manifest.fetchStatus)}
+` : "") + (manifest.contentFetch && manifest.contentFetch.note ? `\u8BF4\u660E\uFF1A${manifest.contentFetch.note}
+` : "") + (notes.length ? `\u8BF4\u660E\uFF1A
+${notes.map((w) => `\xB7 ${w}`).join("\n")}
 ` : "") + (warnings.length ? `\u6CE8\u610F\u4E8B\u9879\uFF1A
 ${warnings.map((w) => `\xB7 ${w}`).join("\n")}
 ` : "") + (incomplete ? "\u82E5\u6709\u7C7B\u522B\u6CA1\u8DD1\u5B8C\uFF0C\u518D\u70B9\u4E00\u6B21\u300C\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u300D\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002\n" : "") + (storageNotice ? `${storageNotice}

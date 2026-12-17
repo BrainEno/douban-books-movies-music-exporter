@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.4.0
+// @version      2.5.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -96,6 +96,8 @@ import {
   stabilizeManifestFiles,
   backupEntriesFromDownloads,
   backupTaskDefinitions,
+  buildBackupCountAudit,
+  describeFieldAudit,
   defaultBackupInclude,
   backupIncludeFromStatuses,
   backupTasksByMedia,
@@ -178,6 +180,7 @@ import {
   NOTE_FIELD_IDS,
   BROADCAST_FIELD_IDS,
   reconcileProfileFields,
+  reconcileFieldsForGroup,
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
@@ -3993,9 +3996,12 @@ import {
         if (runToken.cancelled) { abortAll = "用户停止"; break; }
         task.status = "running";
         task.startedAt = task.startedAt || new Date().toISOString();
+        // 续跑从**上一轮最后记账的那一页**接着翻（task.url 由 recordBackupPage 写入），
+        // 已抓到的条目靠 data-sid / Subject ID 去重，所以重翻一页不会变成两条记录。
+        // 注意 visited 只装本轮访问过的 URL：跨轮记住它们会让续跑在第一页就
+        // 撞上"下一页已经访问过"而停住（防死循环的闸不该拦住合法的续抓）。
         let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
         const visited = new Set();
-        // 续跑时把已记账的 URL 也纳入防重复集合
         visited.add(url);
         while (true) {
           if (runToken.cancelled) { abortAll = "用户停止"; break; }
@@ -4254,6 +4260,30 @@ import {
       setOverlayStatus("正在打包备份文件...");
       const warnings = [];
       if (abortAll) warnings.push(String(abortAll));
+      // 字段对账（真机证据 2026-12-17 run-a-enrich-off）：方案存的是**一份不分媒体的字段 id 集合**，
+      // 而它常常是在别的媒体页面上建的（这一份就是在日记页勾的 30/30）。直接套到每个类别，
+      // 那个类别真正有的专属列就被静默裁掉——广播表少了 广播ID / 动态类型 / 转播来源 / 关联条目，
+      // 而这四列的数据其实抓到了（只留在 JSON 里）。所以按类别交付前逐类别重新对账：
+      // 方案像"全都要"的，把这一类别的专属列补回来；方案明显是轻量取舍的，只留正文与时间并说明。
+      const fieldAudit = {};
+      const groupFields = new Map();
+      const fieldsForGroup = (group) => {
+        if (!groupFields.has(group)) {
+          const rec = reconcileFieldsForGroup(selectedFields, group);
+          if (selectedFields && selectedFields.size) {
+            fieldAudit[group] = {
+              declared: selectedFields.size,
+              exhaustive: rec.exhaustive,
+              reconciled: rec.reconciled,
+              autoFilled: (rec.filled || []).map((g) => ({ label: g.label, ids: [...g.ids] })),
+              keptEssentials: (rec.partial || []).map((g) => ({ label: g.label, ids: [...g.ids] })),
+              omitted: (rec.omitted || []).map((g) => ({ label: g.label, ids: [...g.ids] })),
+            };
+          }
+          groupFields.set(group, rec.fields && rec.fields.size ? rec.fields : selectedFields);
+        }
+        return groupFields.get(group);
+      };
       try {
         // 分类别出文件，而不是把书/影/音/日记/广播塞进同一张表：
         // 合表会让 Notion 多出一整排永远为空的列（一本书不会有"广播正文"），
@@ -4333,7 +4363,7 @@ import {
               groupItems,
               group === "misc" ? "mixed" : group,
               "full",
-              selectedFields,
+              fieldsForGroup(group),
               selectedFormats,
               // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
               { columnLabels: (auto && auto.columnLabels) || plan.columnLabels || null }
@@ -4390,6 +4420,19 @@ import {
             entries.push({ name, data: file.content, kind: "markdown" });
           }
         }
+        // 说明与警告分开装：警告会让这次交付被判成"部分完成"，
+        // 而"补回了 4 列""解析比入库多 3 条（翻页重叠）"是**账目说明**，不是没备完。
+        const notes = [];
+        const auditLine = describeFieldAudit(fieldAudit);
+        if (auditLine) notes.push(`列按类别重新对账：${auditLine}`);
+        const countAudit = buildBackupCountAudit(tasks, manifestTotals);
+        for (const row of countAudit.storedVsParsed) {
+          if (row.unaccounted) {
+            warnings.push(`${row.dir} 有 ${row.unaccounted} 条既没进存档也没记成重复：请看 ${row.dir}/data/*.json 核对`);
+          } else {
+            notes.push(`${row.dir} 解析 ${row.parsed} 条、入库 ${row.stored} 条：差的 ${row.parsedMinusStored} 条是翻页重叠的同 ID 条目（已去重，不是丢数据）`);
+          }
+        }
         const manifest = buildBackupManifest({
           repackOnly: Boolean(repackOnly),
           profile: profileStamp(),
@@ -4404,6 +4447,7 @@ import {
           storageLevel: state.persistLevel || "full",
           errors: warnings,
           countsByDir: manifestTotals,
+          fieldAudit,
           enrichment: enrichment || null,
           dedupe: dedupeCombined,
         });
@@ -4431,6 +4475,8 @@ import {
           `${formatFetchSummary(summarizeFetchStatuses(items))}\n` +
           `压缩包：${fileName}\n内含 ${packed.files.length} 个文件，另有 MANIFEST.json / README.txt\n` +
           (fetchStatusNote(manifest.fetchStatus) ? `说明：${fetchStatusNote(manifest.fetchStatus)}\n` : "") +
+          (manifest.contentFetch && manifest.contentFetch.note ? `说明：${manifest.contentFetch.note}\n` : "") +
+          (notes.length ? `说明：\n${notes.map((w) => `· ${w}`).join("\n")}\n` : "") +
           (warnings.length ? `注意事项：\n${warnings.map((w) => `· ${w}`).join("\n")}\n` : "") +
           (incomplete ? "若有类别没跑完，再点一次「一键全量备份」会从断点继续。\n" : "") +
           (storageNotice ? `${storageNotice}\n` : "")

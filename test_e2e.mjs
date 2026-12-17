@@ -2718,7 +2718,7 @@ await test('E2E.57 一次点击跑完 11 类（3 媒体 × 3 状态 + 日记 + �
 });
 
 await test('E2E.58 zip 内部是分类别的目录树，且含 MANIFEST.json / README.txt', () => {
-  const { names, manifest } = backupZipArtifacts(sBk1);
+  const { names, manifest, readme } = backupZipArtifacts(sBk1);
   for (const dir of ['books', 'movies', 'music', 'notes', 'broadcasts']) {
     assert.ok(names.some((n) => n.includes(`/tables/`) && n.includes(`/${dir}/`)), `缺 ${dir} 的表格目录：${names.join(', ')}`);
   }
@@ -2744,7 +2744,14 @@ await test('E2E.58 zip 内部是分类别的目录树，且含 MANIFEST.json / R
     ['想读', '在读', '读过', '想看', '在看', '看过', '想听', '在听', '听过']
   );
   assert.equal(manifest.totals.fetchFailed, 1, `应识别出那条读不到的广播：${JSON.stringify(manifest.totals)}`);
-  assert.equal(manifest.incomplete, true, '有条目内容不可读时不能声称"完整备份"');
+  // 第 11 轮改口径（真机证据 2026-12-17：广播的 90 条"失败"全是原帖已删除/仅作者可见）：
+  // "读不到"分两种，只有**重跑还能补回来的**才算没备完。这一条是已删除帖子 →
+  // 必须记进 totals.unreadable 并在 README 里讲清"重跑也没用"，
+  // 而不是永远挂着"⚠ 不是完整备份"逼用户一遍遍重跑一个抓不回来的东西。
+  assert.equal(manifest.totals.unreadable, 1, `已删除的广播要单独记账：${JSON.stringify(manifest.totals)}`);
+  assert.deepEqual(manifest.totals.fetchFailedKinds, { permanent: 1, retryable: 0 }, JSON.stringify(manifest.totals.fetchFailedKinds));
+  assert.equal(manifest.incomplete, false, '唯一的失败项是"原帖已删除"，没有任何还能补的环节 → 不该再声称没备完');
+  assert.match(readme, /重跑也不会带回内容/);
   assert.deepEqual(Object.keys(manifest.totals.byMedia).sort(), ['book', 'broadcast', 'movie', 'music', 'note']);
   assert.equal(manifest.totals.byMedia.book, 6, `书 = 读过 3 条（翻页后）+ 想读 1 条 + 在读 2 条，实际 ${JSON.stringify(manifest.totals.byMedia)}`);
   assert.equal(manifest.totals.byMedia.broadcast, 11, '广播 = 第 1 页 9 条 + 第 2 页去重后新增 2 条');
@@ -3809,6 +3816,51 @@ await test('E2E.87 单类别导出也会二次筛选：筛掉的条目不进文�
     `存档里那条「读过」必须还在——导出筛选不是删除（快照里的 ID：${(singleSnapshot.items || []).map((i) => i.subjectId).join(',')}）`);
   assert.equal(singleSnapshot.items.length >= 5, true,
     `筛选不该让存档变短：${singleSnapshot.items.length} 条`);
+});
+
+
+// ============================================================
+// 第 11 轮：真机证据 2026-12-17（run-a-enrich-off.backup.zip）
+// ============================================================
+
+// 用户在日记页的字段对话框里勾过 30/30，之后跑一键备份：字段记忆的 pref 键是**不分媒体**的，
+// 于是备份对话框恢复了那份"日记口径"的选择（截图 Screenshot 2026-12-16 120255.png 里
+// 已选 30/30 就是那一份）。真机结果是广播表 26 列，静默少了
+// 广播ID / 动态类型 / 转播来源 / 关联条目 / 可见性 —— 而这五列的数据都抓到了，只在 JSON 里。
+// 这里钉的是交付层新加的"按类别重新对账"，它不依赖方案/记忆是从哪条路来的。
+await test('E2E.88 字段记忆来自别的媒体时，交付层按类别补齐专属列（真机广播少 4 列的回归）', async () => {
+  const noteMemory = JSON.stringify({
+    schemaVersion: 2,
+    savedAt: '2026-12-16T00:00:00.000Z',
+    values: [...FIELD_SCHEMA.map((f) => f.id), ...NOTE_FIELD_SCHEMA.map((f) => f.id)],
+  });
+  const run = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet', 'json'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+    seedStorage: { [getPreferenceKey('fields')]: noteMemory },
+  });
+  const { parsed, names, manifest, readme } = backupZipArtifacts(run);
+  const bcCsv = names.find((n) => /\/broadcasts\/tables\/.*\.csv$/.test(n) && !n.includes('notion'));
+  assert.ok(bcCsv, `广播 CSV 必须在包里：${names.join(', ')}`);
+  const bcHeader = zipEntryText(parsed, bcCsv).split('\r\n')[0];
+  for (const label of ['广播ID', '动态类型', '转播来源', '关联条目', '可见性']) {
+    assert.ok(bcHeader.includes(label), `广播表头缺「${label}」（真机上就是这五列被别的媒体的方案裁掉了）：${bcHeader}`);
+  }
+  const audit = manifest.fieldAudit && manifest.fieldAudit.broadcast;
+  assert.ok(audit && audit.autoFilled && audit.autoFilled.length, `补齐必须写进清单 fieldAudit：${JSON.stringify(manifest.fieldAudit)}`);
+  assert.ok(audit.exhaustive, '这份记忆覆盖了绝大多数通用列 = 全选型，才允许自动补齐');
+  // 已经表过态的那一组不该被无谓改动（否则每次备份都冒出一句"补了 6 列"的噪声）
+  assert.deepEqual((manifest.fieldAudit.note && manifest.fieldAudit.note.autoFilled) || [], [], '日记那侧方案本来就全，不该报补齐');
+  // 列不互相污染的底线仍然成立：书的表不许被塞进广播专属列
+  const bookCsv = names.find((n) => /\/books\/tables\/.*\.csv$/.test(n) && !n.includes('notion'));
+  const bookHeader = zipEntryText(parsed, bookCsv).split('\r\n')[0];
+  assert.ok(!bookHeader.includes('广播ID') && !bookHeader.includes('转播来源'), `书表被污染：${bookHeader}`);
+  assert.match(readme, /字段列/, 'README 要说明这次按类别重新对过账');
 });
 
 // ============================================================

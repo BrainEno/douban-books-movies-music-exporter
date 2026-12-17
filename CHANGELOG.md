@@ -6,6 +6,41 @@
 
 ## 第二阶段（进行中，尚未发布）
 
+### 第 11 轮：第一次拿到可核对的真机产物，按它修口径（`docs/REAL-RUN-A-20261217.md`）
+
+输入不再是"用户说现象"：Google Drive 里的 `run-a-enrich-off.backup.zip`
+（16,998,511 B / 1256 个条目 / `scriptVersion=2.4.0`）+ 4 份已导入 Notion 的 CSV + 两张截图。
+下面四条都是从包内证据倒推出来的缺陷，全部离线可验证（没有新增"请你再导一轮"的要求）。
+
+- **字段勾选按类别重新对账**（真机：广播表 26 列，缺 `广播ID / 动态类型 / 转播来源 / 关联条目 / 可见性`，
+  而同目录 JSON 里这些键都有值——列是被裁的，不是没抓到）。根因是字段记忆键 `...pref:fields`
+  **不分媒体**：在日记页勾的 30/30 被一键备份原样套给五个类别。新增
+  `groupAllowedFieldIds()` / `reconcileFieldsForGroup()`，`deliverBackup` 每个类别打包前过一次，
+  结果写进 `MANIFEST.fieldAudit`，话术统一走 `describeFieldAudit()`。
+  踩过的坑写在 `test_export_pure.mjs` K.1：条件字段组必须**两组一起**交给对账逻辑，
+  只交当前那组会让共享 id（正文/图片…）把"方案已表过态"判成假，广播专属列又被裁掉。
+- **计数口径对账**（真机：任务记 1304 条、包内 1301 行、`dedupe.mergedCount=0`，差额查无来路）。
+  新增 `buildBackupCountAudit()` → `MANIFEST.countAudit`：`parsed → stored → delivered` 三段差额分开列，
+  只有 `parsed - stored - duplicates != 0` 才算真丢数据并进 `warnings`；正常情况只写"说明"，不吓人。
+- **"抓不到"分永久与可重试**（真机：90 条广播失败全是原帖已删除/仅作者可见/空壳，
+  而旧措辞叫用户"重新运行只补这些条目"= 让人白等）。新增 `classifyFetchFailure()`、
+  `totals.unreadable`、`totals.fetchFailedKinds`、`contentFetch`（日记与广播的内容账，以前根本不在账上）；
+  **`incomplete` 判据相应收敛**为"还能补而没补"，permanent 不再把包永久钉成"不是完整备份"
+  （连带不再永久阻止存档清空、不再每轮弹恢复框）。这是有意改动既有不变量，理由与新规则已写回 `AGENTS.md`。
+- **翻页上限从"累计"改成"本轮"**（真机：广播停在 `pages=120 / 达到单任务页数上限 120`，
+  该账号约 3,140 条广播；旧判据比的是累计页数，第二轮起每轮只能多翻一页 → 永远备不完）。
+  新增 `runPages`/`runItems`（进 `restoreBackupTasks()` 白名单，续跑清零、累计保留）与
+  `maxPages`/`maxItems`（写进清单，核对不必读源码）；默认 120 页→300 页、3600 条→6000 条；
+  停止原因改成可执行的一句话。老存档没有本轮计数时**保守退回累计口径**（宁可多说没备完）。
+- 测试：`test_export_pure.mjs` 新增 K.1~K.6；`test_fetch_status.mjs` 新增 D.1~D.6；
+  `test_backup_plan.mjs` 新增 M.1~M.6（含真机那组 1304/1301/3）与 N.1~N.7，G.5 清单行快照补 4 个新字段；
+  `test_e2e.mjs` 新增 **E2E.88**（用日记页的字段记忆跑一键备份 → 广播表头必须补回那 5 列，
+  且书表不被污染），E2E.58 的 `incomplete` 断言按新口径改写并钉住 `重跑也不会带回内容` 这句话。
+  门禁：29 套件 918 项单测 / 87 项端到端全绿，`npm run lint` 通过（含两份生成文档不漂移）。
+- 文档：`README.md` 清单字段表与上限说明、`docs/PUBLISHING.md`、`AGENTS.md` 两条不变量、
+  新增 `docs/REAL-RUN-A-20261217.md`（真机审计：证实为真 / 缺陷 / **不能证明什么**）与
+  `docs/REPORT-ROUND11.md`（本轮任务书与不主张的结论）。
+
 ### 第 10 轮：收藏状态可选（抓取前 + 导出时）与谨慎去重
 
 **自查补丁（同一轮内，逐条对着代码复核后修掉的谎报）**

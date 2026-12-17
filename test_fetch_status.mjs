@@ -25,6 +25,8 @@ import {
   markEnrichmentSkipped,
   markEnrichmentRunning,
   summarizeFetchStatuses,
+  classifyFetchFailure,
+  PERMANENT_VISIBILITIES,
   fetchStatusNote,
   formatFetchSummary,
 } from './src/fetch-status.mjs';
@@ -196,6 +198,69 @@ await test('C.5 中文口径里没有裸英文状态词（Notion 列显示用）
     assert.ok(label && !/^(pending|running|completed|failed|skipped)$/.test(label), `${s} 的口径不能还是裸英文`);
   }
   assert.equal(fetchStatusLabel('垃圾'), '待补抓详情');
+});
+
+
+console.log('\n--- D. 失败分类：重抓有用的与重抓没用的 ---');
+
+// 真机证据（2026-12-17 run-a-enrich-off）：广播的 90 条"补抓失败"全部属于
+// 原帖已删除 / 仅作者本人可见 / 空壳，旧口径却写成"重新运行只补这些条目"，
+// 用户于是为一堆永远抓不回来的帖子反复重跑。这里钉住分类与措辞。
+await test('D.1 visibility 标了 deleted/empty 的失败 = permanent（重跑没用）', () => {
+  for (const v of PERMANENT_VISIBILITIES) {
+    assert.equal(classifyFetchFailure({ fetchStatus: 'failed', visibility: v, fetchError: '' }), 'permanent', v);
+  }
+});
+
+await test('D.2 豆瓣原话的错误文案也判 permanent（老存档没有 visibility 字段）', () => {
+  const texts = [
+    '该条广播没有可提取的内容（可能是已删除/仅权限可见）',
+    '内容已删除或不可见：[ 该广播仅作者本人可见 ]',
+    '内容已删除或不可见：[ 该广播已被删除 ]',
+    '内容已删除或不可见：[ 该广播已被作者删除 ]',
+  ];
+  for (const t of texts) assert.equal(classifyFetchFailure({ fetchStatus: 'failed', fetchError: t }), 'permanent', t);
+});
+
+await test('D.3 网络/风控类失败仍是 retryable：不能让增量补抓从此跳过它们', () => {
+  for (const t of ['请求超时', 'HTTP 429', '详情页结构不完整', '']) {
+    assert.equal(classifyFetchFailure({ fetchStatus: 'failed', fetchError: t }), 'retryable', t);
+  }
+});
+
+await test('D.4 非 failed 的条目不参与这本账（成功/跳过/待抓都不该被分类）', () => {
+  for (const st of ['completed', 'skipped', 'pending', 'running']) {
+    assert.equal(classifyFetchFailure({ fetchStatus: st, fetchError: '该广播已被删除', visibility: 'deleted' }), '', st);
+  }
+});
+
+await test('D.5 分桶账给出 permanent/retryable 两个数', () => {
+  const s = summarizeFetchStatuses([
+    { fetchStatus: 'failed', visibility: 'deleted', fetchError: '内容已删除或不可见：[ 该广播已被删除 ]' },
+    { fetchStatus: 'failed', fetchError: '该条广播没有可提取的内容（可能是已删除/仅权限可见）' },
+    { fetchStatus: 'failed', fetchError: '请求超时' },
+    { fetchStatus: 'completed' },
+  ]);
+  assert.deepEqual(s.failureKinds, { permanent: 2, retryable: 1 });
+  assert.equal(s.counts.failed, 3);
+  assert.ok(s.balanced, '新增分桶不能破坏"合计==总数"的不变量');
+});
+
+await test('D.6 全是 permanent 时，说明文字不许再叫用户重跑', () => {
+  const s = summarizeFetchStatuses([
+    { fetchStatus: 'failed', visibility: 'empty', fetchError: '该条广播没有可提取的内容' },
+    { fetchStatus: 'failed', visibility: 'deleted', fetchError: '内容已删除或不可见：[ 该广播已被删除 ]' },
+  ]);
+  const note = fetchStatusNote(s);
+  assert.match(note, /重抓不会带回内容/);
+  assert.doesNotMatch(note, /重新运行只补这些条目/);
+  // 混合情形要两个数都给，不能只说"失败了 3 条"
+  const mix = fetchStatusNote(summarizeFetchStatuses([
+    { fetchStatus: 'failed', visibility: 'deleted' },
+    { fetchStatus: 'failed', fetchError: '请求超时' },
+  ]));
+  assert.match(mix, /1 条是原帖已删除/);
+  assert.match(mix, /1 条可以重新运行补抓/);
 });
 
 console.log(`\n===== 抓取状态语义测试结果: ${passed} 通过, ${failed} 失败 =====`);
