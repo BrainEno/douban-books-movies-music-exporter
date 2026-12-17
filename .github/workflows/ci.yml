@@ -66,12 +66,20 @@ jobs:
       - name: 构建产物与源码一致性检查
         run: |
           npm run build
-          if ! git diff --exit-code --stat script.js; then
-            echo "错误：script.js 与 src/ 不同步，请运行 \`npm run build\` 并提交产物"
-            git diff -- script.js | head -40
+          # 三个产物都要盯：script.user.js 是安装入口、script.meta.js 是更新检查入口，
+          # 少查任何一个，"发出去的脚本"就和"仓库里的代码"不是一回事（第 12 轮 T1）。
+          if ! git diff --exit-code --stat script.js script.user.js script.meta.js; then
+            echo "错误：构建产物与 src/ 不同步，请运行 \`npm run build\` 并提交三个产物"
+            git diff -- script.js script.user.js script.meta.js | head -40
             exit 1
           fi
-          echo "验证通过：script.js 与 src/ 一致"
+          echo "验证通过：script.js / script.user.js / script.meta.js 与 src/ 一致"
+
+      - name: 更新通道门禁（已安装用户能不能收到这次修复）
+        run: |
+          # @version 三处同源、meta 头部与全文逐字节一致、updateURL/downloadURL 成对、
+          # @name+@namespace 未被改动 —— 这几条错了不会有人报错，只有用户永远停在旧版。
+          node tools/check-update-channel.mjs
 
       - name: 文档与字段表一致性检查
         run: |

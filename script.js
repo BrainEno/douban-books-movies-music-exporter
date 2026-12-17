@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.5.0
+// @version      2.6.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -19,8 +19,18 @@
 // @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
 // 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
 // 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
-// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
-// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+//
+// 第 12 轮 T1 改成「两截式」通道（ScriptCat 官方文档：只设 updateURL 而不设 downloadURL
+// 时更新源会被整个忽略，所以两条必须成对出现）：
+// updateURL 指向 script.meta.js —— **只有头部块**的几百字节产物（build.mjs 生成），
+// 管理器每 24h 拉一次也几乎不花流量，靠其中的 version 字段判断有没有新版；
+// downloadURL 指向 script.user.js —— 确认有新版之后才下载全文。
+// 域名用 raw.githubusercontent.com 而不是 github.com/…/raw/：后者每次要多一次 302，
+// 而更新检查在弱网环境下本来就容易失败，少一跳就少一次失败机会。
+// （写这段说明时注意：本仓库的构建脚本按 "// 空格 @指令 值" 的行式解析头部，
+//  注释里不要出现那种缩进形式，否则会被当成真指令 —— 已由正则收紧为只认单空格。）
+// @downloadURL  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js
+// @updateURL    https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.meta.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -40,6 +50,11 @@
 // @connect      movie.douban.com
 // @connect      music.douban.com
 // @connect      www.douban.com
+// 面板里「检查更新」要跨域拉自己仓库的头部产物，不加这两条 @connect 的话
+// GM_xmlhttpRequest 会被管理器直接拒绝（第 12 轮 T2）。
+// @connect      raw.githubusercontent.com
+// @connect      cdn.jsdelivr.net
+// @connect      github.com
 // ==/UserScript==
 
 var doubanExporter = (() => {
@@ -5751,7 +5766,7 @@ var doubanExporter = (() => {
         { name: "\u5C01\u9762", id: "cover", type: "url" },
         { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
         { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
-        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt", type: "date" },
         // 真实存在但本轮没做：书页有 `summary-rating`（评分人数），解析器还没接。
         { name: "\u8BC4\u5206\u4EBA\u6570", id: "ratingCount", available: false, reason: "\u4E66\u9875\u6709\u8BC4\u5206\u4EBA\u6570\uFF0C\u4F46\u89E3\u6790\u5668\u672C\u8F6E\u672A\u63A5\u5165\uFF1B\u4E0D\u7528\u4F30\u7B97\u503C\u4EE3\u66FF" }
       ]
@@ -5787,7 +5802,7 @@ var doubanExporter = (() => {
         { name: "\u6D77\u62A5", id: "cover", type: "url" },
         { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
         { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
-        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" },
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt", type: "date" },
         { name: "\u83B7\u5956\u8BB0\u5F55", id: "awards", available: false, reason: "\u5728 /movie/xxx/awards \u5B50\u9875\uFF0C\u9700\u8981\u53E6\u4E00\u6B21\u8BF7\u6C42\u4E0E\u65B0\u7684\u89E3\u6790\u5206\u652F" }
       ]
     },
@@ -5820,7 +5835,7 @@ var doubanExporter = (() => {
         { name: "\u5C01\u9762", id: "cover", type: "url" },
         { name: "\u8C46\u74E3\u94FE\u63A5", id: "link", type: "url", required: true },
         { name: "\u6211\u7684\u7B80\u8BC4", id: "comment" },
-        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt" }
+        { name: "\u6807\u8BB0\u65E5\u671F", id: "markedAt", type: "date" }
       ]
     },
     note: {
@@ -5968,6 +5983,19 @@ var doubanExporter = (() => {
   function toIsoDateOrEmpty(value) {
     const raw = String(value ?? "").trim();
     if (!raw) return "";
+    const m = raw.match(/(\d{4})\s*[-/.年]\s*(\d{1,2})?(?:\s*[-/.月]\s*(\d{1,2}))?/);
+    if (!m) return "";
+    const year = m[1];
+    const month = m[2] ? pad(m[2]) : "";
+    const day = m[3] ? pad(m[3]) : "";
+    if (!month) return "";
+    if (month && (Number(month) < 1 || Number(month) > 12)) return "";
+    if (day && (Number(day) < 1 || Number(day) > 31)) return "";
+    return `${year}-${month || "01"}-${day || "01"}T00:00:00.000Z`;
+  }
+  function toPlainDateOrEmpty(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
     const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
     if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
     const cn = raw.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
@@ -6047,7 +6075,7 @@ var doubanExporter = (() => {
       const title = String(item.title || item.activityLabel || "\u672A\u547D\u540D");
       const slug = safePageBase(title);
       const id = String(item.subjectId || item.broadcastId || item.link || slug).slice(-14);
-      const published = toIsoDateOrEmpty(item.publishedAt || item.dateText);
+      const published = toPlainDateOrEmpty(item.publishedAt || item.dateText);
       const front = [
         "---",
         `title: ${yaml(title)}`,
@@ -7963,6 +7991,119 @@ var doubanExporter = (() => {
     return scope.droppedOutside > 0 ? `${base}\uFF0C\u5FFD\u7565\u5BB9\u5668\u5916 ${scope.droppedOutside} \u4E2A` : base;
   }
 
+  // src/update-channel.mjs
+  var RAW_BASE = "https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/";
+  var OFFICIAL_HOSTS = ["raw.githubusercontent.com", "github.com"];
+  var JSDELIVR_BASE = "https://cdn.jsdelivr.net/gh/BrainEno/douban-books-movies-music-exporter@";
+  function readMetaDirective(headerText, directive) {
+    const block = String(headerText || "").match(/\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/);
+    if (!block) return "";
+    const esc = String(directive).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = block[1].match(new RegExp("^// " + esc + "\\s+(.+?)\\s*$", "m"));
+    return m ? m[1].trim() : "";
+  }
+  function compareVersions(a, b) {
+    const parts = (v) => String(v || "").trim().replace(/^v/i, "").split(".").map((n) => {
+      const num = parseInt(n, 10);
+      return Number.isFinite(num) ? num : 0;
+    });
+    const left = parts(a);
+    const right = parts(b);
+    const len = Math.max(left.length, right.length);
+    for (let i = 0; i < len; i += 1) {
+      const l = left[i] || 0;
+      const r = right[i] || 0;
+      if (l > r) return 1;
+      if (l < r) return -1;
+    }
+    return 0;
+  }
+  function describeInstallChannel(info) {
+    const meta = info || {};
+    const version = String(meta.version || "").trim();
+    const updateUrl = String(meta.updateUrl || "").trim();
+    const downloadUrl = String(meta.downloadUrl || "").trim();
+    if (!updateUrl && !downloadUrl) {
+      return {
+        canAutoUpdate: false,
+        kind: "manual",
+        version,
+        updateUrl: "",
+        downloadUrl: "",
+        // 与 docs/REPORT-ROUND12-PLAN.md T2 的文案对齐：先说后果，再给解法
+        label: "\u624B\u52A8\u7C98\u8D34\u5B89\u88C5\uFF08\u4E0D\u4F1A\u81EA\u52A8\u66F4\u65B0\uFF09",
+        detail: "\u8FD9\u4EFD\u662F\u65B0\u5EFA\u811A\u672C\u7C98\u8D34\u8FDB\u6765\u7684\uFF0C\u6CA1\u6709\u7ED1\u5B9A\u66F4\u65B0\u6E90\uFF0C\u4EE5\u540E\u6BCF\u6B21\u53D1\u7248\u90FD\u5F97\u518D\u7C98\u4E00\u6B21\u3002\u7528\u4E0B\u9762\u7684\u5B89\u88C5\u94FE\u63A5\u91CD\u88C5\u4E00\u6B21\u5C31\u80FD\u81EA\u52A8\u8DDF\u8FDB\uFF08\u5BFC\u51FA\u65B9\u6848\u3001\u65AD\u70B9\u5B58\u6863\u90FD\u4E0D\u4F1A\u4E22\uFF09\u3002"
+      };
+    }
+    let host = "";
+    try {
+      host = new URL(updateUrl || downloadUrl).host;
+    } catch (_) {
+      host = "";
+    }
+    const official = OFFICIAL_HOSTS.includes(host);
+    const checksMeta = /\.meta\.js(?:\?|$)/.test(updateUrl);
+    if (official) {
+      return {
+        canAutoUpdate: true,
+        kind: "official",
+        version,
+        host,
+        updateUrl,
+        downloadUrl,
+        metaChannel: checksMeta,
+        label: "\u5DF2\u7ED1\u5B9A GitHub \u66F4\u65B0\u6E90",
+        detail: checksMeta ? "\u66F4\u65B0\u68C0\u67E5\u53EA\u62C9\u51E0\u767E\u5B57\u8282\u7684\u5934\u90E8\uFF0C\u6709\u65B0\u7248\u624D\u4E0B\u8F7D\u5168\u6587\u3002" : "\u66F4\u65B0\u6E90\u6307\u5411\u5168\u6587\u4EA7\u7269\uFF08\u6BD4\u5934\u90E8\u66F4\u8D39\u6D41\u91CF\uFF0C\u4F46\u540C\u6837\u80FD\u81EA\u52A8\u66F4\u65B0\uFF09\u3002"
+      };
+    }
+    return {
+      canAutoUpdate: true,
+      kind: "third-party",
+      version,
+      host,
+      updateUrl,
+      downloadUrl,
+      metaChannel: checksMeta,
+      label: "\u7B2C\u4E09\u65B9\u6E20\u9053\uFF1A" + (host || "\u672A\u77E5\u5730\u5740"),
+      detail: "\u80FD\u81EA\u52A8\u66F4\u65B0\uFF0C\u4F46\u66F4\u65B0\u6E90\u4E0D\u5728\u4ED3\u5E93\u76F4\u94FE\u4E0A\uFF0C\u662F\u5426\u51C6\u65F6\u53D6\u51B3\u4E8E\u90A3\u4E2A\u6258\u7BA1\u5E73\u53F0\u3002"
+    };
+  }
+  function formatUpdateCheck(result) {
+    const r = result || {};
+    if (r.status === "current") {
+      return {
+        tone: "ok",
+        text: `\u5DF2\u662F\u6700\u65B0\u7248\uFF08v${r.version}\uFF09`
+      };
+    }
+    if (r.status === "ahead") {
+      return {
+        tone: "warn",
+        text: `\u7EBF\u4E0A\u6700\u65B0\u53EA\u6709 v${r.latest}\uFF0C\u4F4E\u4E8E\u5F53\u524D v${r.version}\uFF08\u672C\u5730\u6784\u5EFA\u6216\u4ED3\u5E93\u5206\u652F\u843D\u540E\uFF0C\u4E0D\u662F\u9519\u8BEF\uFF09\u3002`
+      };
+    }
+    if (r.status === "available") {
+      return {
+        tone: "new",
+        text: `\u53D1\u73B0\u65B0\u7248 v${r.latest}\uFF08\u5F53\u524D v${r.version}\uFF09\u2014\u2014 \u70B9\u300C\u5347\u7EA7\u300D\u7531\u7BA1\u7406\u5668\u5B8C\u6210\u5B89\u88C5\uFF0C\u6211\u4EEC\u4E0D\u4F1A\u81EA\u5DF1\u6539\u4EE3\u7801\u3002`,
+        downloadUrl: r.downloadUrl || ""
+      };
+    }
+    const reason = r.reason || (r.httpStatus ? `HTTP ${r.httpStatus}` : "\u672A\u77E5\u539F\u56E0");
+    return {
+      tone: "error",
+      failed: true,
+      text: `\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF08${reason}\uFF09\u2014\u2014 \u8FD9\u4E0D\u4EE3\u8868\u5DF2\u662F\u6700\u65B0\u3002\u53EF\u80FD\u662F\u7F51\u7EDC / \u88AB\u5899\uFF0C\u6362\u4E0B\u9762\u7684\u5907\u7528\u5730\u5740\u518D\u8BD5\u3002`,
+      fallbacks: r.fallbacks || []
+    };
+  }
+  function updateFallbacks() {
+    return [
+      { label: "jsDelivr \u955C\u50CF\uFF08\u56FD\u5185\u66F4\u7A33\uFF09", url: `${JSDELIVR_BASE}main/script.user.js` },
+      { label: "GitHub \u53D1\u5E03\u9875\uFF08\u60F3\u7559\u5728\u67D0\u4E00\u7248\uFF09", url: "https://github.com/BrainEno/douban-books-movies-music-exporter/releases" }
+    ];
+  }
+
   // src/fetch-scheduler.mjs
   var SCHEDULER_DEFAULTS = Object.freeze({
     // 同时处于「已发出、未返回」状态的请求数上限。
@@ -8270,7 +8411,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.5.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.6.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -8676,6 +8817,7 @@ var doubanExporter = (() => {
     `;
       document.body.appendChild(panel);
       mountDiagnosticRow(panel);
+      mountUpdateRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -9586,6 +9728,176 @@ ${storageNotice}` : message;
       line.appendChild(hint);
       line.appendChild(btn);
       foot.appendChild(line);
+    }
+    const UPDATE_META_URL = RAW_BASE + "main/script.meta.js";
+    const UPDATE_DOWNLOAD_URL = RAW_BASE + "main/script.user.js";
+    let updateCheckInFlight = false;
+    function currentInstallChannel() {
+      let script = {};
+      try {
+        script = typeof GM_info === "object" && GM_info && GM_info.script || {};
+      } catch (_) {
+        script = {};
+      }
+      return describeInstallChannel({
+        version: script.version || SCRIPT_VERSION,
+        // 管理器字段名不统一：Tampermonkey 是 updateURL，Violentmonkey 走 camelCase
+        updateUrl: script.updateURL || script.updateUrl || "",
+        downloadUrl: script.downloadURL || script.downloadUrl || ""
+      });
+    }
+    function fetchUpdateMeta(url) {
+      return new Promise((resolve, reject) => {
+        if (typeof GM_xmlhttpRequest === "function") {
+          GM_xmlhttpRequest({
+            method: "GET",
+            url,
+            timeout: 15e3,
+            anonymous: true,
+            headers: { "Cache-Control": "no-cache" },
+            onload(res) {
+              if (res && res.status >= 200 && res.status < 400 && res.responseText) {
+                resolve(res.responseText);
+              } else {
+                reject(Object.assign(new Error("HTTP " + (res && res.status || 0)), {
+                  httpStatus: res && res.status || 0
+                }));
+              }
+            },
+            onerror(err) {
+              reject(err || new Error("network error"));
+            },
+            ontimeout() {
+              reject(new Error("\u8D85\u65F6"));
+            }
+          });
+          return;
+        }
+        fetch(url, { cache: "no-store", credentials: "omit" }).then((resp) => {
+          if (!resp.ok) {
+            reject(Object.assign(new Error("HTTP " + resp.status), { httpStatus: resp.status }));
+            return;
+          }
+          return resp.text().then((text) => resolve(text));
+        }).catch((err) => reject(err));
+      });
+    }
+    function checkForScriptUpdate() {
+      const channel = currentInstallChannel();
+      const target = channel.updateUrl && /\.meta\.js/.test(channel.updateUrl) ? channel.updateUrl : UPDATE_META_URL;
+      updateCheckInFlight = true;
+      return fetchUpdateMeta(target).then((text) => {
+        const latest = readMetaDirective(text, "@version");
+        if (!latest) {
+          throw Object.assign(new Error("\u8FD4\u56DE\u5185\u5BB9\u91CC\u6CA1\u6709 @version"), {
+            reason: "\u8FD4\u56DE\u5185\u5BB9\u91CC\u6CA1\u6709 @version"
+          });
+        }
+        const cmp = compareVersions(latest, channel.version);
+        if (cmp > 0) {
+          return {
+            status: "available",
+            version: channel.version,
+            latest,
+            downloadUrl: channel.downloadUrl || UPDATE_DOWNLOAD_URL
+          };
+        }
+        if (cmp < 0) {
+          return { status: "ahead", version: channel.version, latest };
+        }
+        return { status: "current", version: channel.version, latest };
+      }).catch((err) => ({
+        status: "failed",
+        version: channel.version,
+        reason: err && (err.reason || err.message) || String(err || ""),
+        httpStatus: err && err.httpStatus || 0,
+        fallbacks: updateFallbacks()
+      })).then((result) => {
+        updateCheckInFlight = false;
+        return result;
+      });
+    }
+    function mountUpdateRow(panel) {
+      const foot = panel.querySelector("[data-dbx-diag-foot]");
+      if (!foot || foot.dataset.updateMounted) return;
+      foot.dataset.updateMounted = "1";
+      const channel = currentInstallChannel();
+      const row = document.createElement("div");
+      row.setAttribute("data-dbx-update-row", "1");
+      row.style.cssText = "margin-bottom:6px;";
+      const line = document.createElement("div");
+      line.style.cssText = "display:flex;gap:6px;align-items:center;";
+      const badge = document.createElement("span");
+      badge.setAttribute("data-dbx-update-status", "1");
+      badge.style.cssText = "flex:1;color:#666;";
+      badge.textContent = "v" + channel.version + " \xB7 " + channel.label;
+      badge.title = channel.detail;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "douban-update-check-button";
+      btn.textContent = "\u68C0\u67E5\u66F4\u65B0";
+      btn.style.cssText = "flex:none;border:1px solid #d9d9d9;background:#f7f7f7;color:#555;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;";
+      line.appendChild(badge);
+      line.appendChild(btn);
+      row.appendChild(line);
+      const resultBox = document.createElement("div");
+      resultBox.setAttribute("data-dbx-update-result", "1");
+      resultBox.style.cssText = "display:none;margin-top:5px;font-size:11px;line-height:1.5;";
+      row.appendChild(resultBox);
+      if (!channel.canAutoUpdate) {
+        const fix = document.createElement("a");
+        fix.href = UPDATE_DOWNLOAD_URL;
+        fix.target = "_blank";
+        fix.rel = "noopener";
+        fix.textContent = "\u6539\u7528\u5B98\u65B9\u94FE\u63A5\u91CD\u88C5\uFF08\u4EE5\u540E\u81EA\u52A8\u8DDF\u8FDB\uFF09";
+        fix.style.cssText = "display:inline-block;margin-top:5px;font-size:11px;color:#2b6cb0;";
+        row.appendChild(fix);
+      }
+      const render = (r) => {
+        resultBox.style.display = "block";
+        resultBox.textContent = "";
+        const text = document.createElement("span");
+        const now = /* @__PURE__ */ new Date();
+        const pad2 = (n) => n < 10 ? "0" + n : String(n);
+        text.textContent = r.text + " \uFF08" + pad2(now.getHours()) + ":" + pad2(now.getMinutes()) + "\uFF09";
+        const toneColor = { ok: "#2f7d32", new: "#2b6cb0", warn: "#b7791f", error: "#c53030" };
+        text.style.color = toneColor[r.tone] || "#666";
+        resultBox.appendChild(text);
+        if (r.downloadUrl) {
+          const go = document.createElement("a");
+          go.href = r.downloadUrl;
+          go.target = "_blank";
+          go.rel = "noopener";
+          go.textContent = " \u5347\u7EA7";
+          go.style.cssText = "color:#2b6cb0;text-decoration:underline;";
+          resultBox.appendChild(go);
+        }
+        if (r.fallbacks && r.fallbacks.length) {
+          r.fallbacks.forEach((f) => {
+            const a = document.createElement("a");
+            a.href = f.url;
+            a.target = "_blank";
+            a.rel = "noopener";
+            a.textContent = "\u5907\u7528\uFF1A" + f.label + "  ";
+            a.style.cssText = "display:inline-block;margin-top:3px;margin-right:8px;color:#2b6cb0;";
+            resultBox.appendChild(a);
+          });
+        }
+      };
+      btn.addEventListener("click", () => {
+        if (updateCheckInFlight) return;
+        updateCheckInFlight = true;
+        btn.disabled = true;
+        const prev = btn.textContent;
+        btn.textContent = "\u68C0\u67E5\u4E2D\u2026";
+        checkForScriptUpdate().then((result) => {
+          const shown = formatUpdateCheck(result);
+          render(shown);
+          btn.disabled = false;
+          btn.textContent = prev;
+        });
+      });
+      foot.appendChild(row);
     }
     function setDiagnosticNote(text) {
       try {

@@ -20,6 +20,7 @@ import {
   normalizeNotionValue,
   toNumberOrEmpty,
   toIsoDateOrEmpty,
+  toPlainDateOrEmpty,
   NOTION_TEXT_PROPERTY_LIMIT,
 } from './src/notion-builder.mjs';
 import { NOTION_SCHEMAS, notionSchemaOf, DIARY_BANNED_FIELD_IDS } from './src/notion-schema.mjs';
@@ -203,7 +204,9 @@ await test('A.3 字段值真的落到对应列（不是列名对了值串位）'
   assert.equal(at('封面'), BOOK_FULL.cover);
   assert.equal(at('豆瓣链接'), BOOK_FULL.link);
   assert.equal(at('我的简评'), '看得很慢');
-  assert.equal(at('标记日期'), '2021-04-05');
+  // 第 12 轮改断言（完整理由见下面 D.2 的注释）：真机 Notion 表里 标记日期 整列为 null，
+  // 而 CSV 侧 343/343 有值 —— 裸日期进不了 Notion 的 Date 属性。
+  assert.equal(at('标记日期'), '2021-04-05T00:00:00.000Z');
   assert.equal(at('条目ID'), '100001');
   assert.equal(at('抓取状态'), '已补详情');
 });
@@ -307,7 +310,7 @@ await test('B.4 发布时间是唯一日期列，且取的是豆瓣原始时间'
   assert.ok(csv.columns.includes('发布时间'));
   assert.ok(!csv.columns.some((c) => /标记|导入|导出时间/.test(c)), JSON.stringify(csv.columns));
   const row = cellsOf(csv.content)[1];
-  assert.equal(row[csv.columns.indexOf('发布时间')], '2023-05-06');
+  assert.equal(row[csv.columns.indexOf('发布时间')], '2023-05-06T00:00:00.000Z');
 });
 
 await test('B.5 既无正文也无其它内容的条目不产页；只有转发/图片的仍要成页', () => {
@@ -378,12 +381,39 @@ await test('D.1 数字列是真数字，抓不到时留空而不是 0', () => {
   assert.equal(row[csv.columns.indexOf('我的评分')], '');
 });
 
-await test('D.2 日期归一成可被 Notion 识别的形式（中文年月也吃）', () => {
-  assert.equal(toIsoDateOrEmpty('2023-05-06 12:34'), '2023-05-06');
-  assert.equal(toIsoDateOrEmpty('2012年8月'), '2012-08');
-  assert.equal(toIsoDateOrEmpty('1995-07-19(法国)'), '1995-07-19');
-  assert.equal(toIsoDateOrEmpty('2001'), '2001');
+// 第 12 轮：这一组断言原来**是按旧缺陷写的**（期望裸日期 2023-05-06）。改的理由有真机证据：
+// 用户导入的 Notion 书籍表里 标记日期 属性类型是 Date、343 行却全部 `date: null`
+// （Notion API 直读），而 CSV 侧该列 343/343 有值 —— 即"裸日期建得出 Date 属性、却装不进值"。
+// Notion 自己导出 CSV 写的就是 `2023-01-15T00:00:00.000Z`，所以我们改成与它的往返格式一致。
+// 这是可核对的依据，不等于"已证明 Notion 认这个格式"：真机导入回读仍要做（见 §4 待办）。
+await test('D.2 日期归一成 Notion Date 认得的形状（中文/斜杠年月也吃）', () => {
+  assert.equal(toIsoDateOrEmpty('2023-05-06 12:34'), '2023-05-06T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2012年8月'), '2012-08-01T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('1995-07-19(法国)'), '1995-07-19T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2011/3/18'), '2011-03-18T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2020.1.5'), '2020-01-05T00:00:00.000Z');
+  // 只到年份的不进 Date 列：Notion 没有"仅年份"粒度，补 01-01 等于造一个精确到日的假日期，
+  // 而年份本来就在 出版年份 / 年份 列里，不必两写。
+  assert.equal(toIsoDateOrEmpty('2001'), '');
   assert.equal(toIsoDateOrEmpty('待出版'), '');
+  assert.equal(toIsoDateOrEmpty(''), '');
+  assert.equal(toIsoDateOrEmpty('2011-13-05'), '', '越界月份不许写成假日期');
+  assert.equal(toIsoDateOrEmpty('9787544253283'), '', 'ISBN 不许被当成日期');
+});
+
+await test('D.2b 完整日期不许静默变空（真机那个缺陷的反面：宁可少一列也不能整列丢值）', () => {
+  ['2017-11-16', '2017/11/16', '2017年11月16日', '2017-11-16 08:30',
+   '2017.11.16', '2017-11-16(中国大陆)', ' 2017-11-16 '].forEach((v) => assert.ok(
+    /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/.test(toIsoDateOrEmpty(v)),
+    `完整日期被丢成空：${JSON.stringify(v)} → ${JSON.stringify(toIsoDateOrEmpty(v))}`
+  ));
+});
+
+await test('D.2c Obsidian 的 frontmatter 保持原样精度（Notion 改形状时不许顺手改它）', () => {
+  assert.equal(toPlainDateOrEmpty('2023-05-06 12:34'), '2023-05-06');
+  assert.equal(toPlainDateOrEmpty('2012年8月'), '2012-08');
+  assert.equal(toPlainDateOrEmpty('2001'), '2001');
+  assert.equal(toPlainDateOrEmpty('待出版'), '');
 });
 
 await test('D.3 非 http 链接不进 URL 列（否则 Notion 存成坏链接属性）', () => {

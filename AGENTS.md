@@ -15,10 +15,11 @@
 
 ```
 npm ci                 # 沙箱重建后 node_modules 不在快照里，先装
-npm run build          # 产出 script.js 与 script.user.js（版本真源 = package.json）
-npm run test:unit      # 29 套件（含 tools/verify-evidence 的自检）
-node test_e2e.mjs      # 端到端 86 例（jsdom 驱动真实 script.js，跑满约 6~7 分钟）
-npm run lint           # 语法 + 接线 + test/await + 两份口径文档不漂移
+npm run build          # 产出 script.js + script.user.js + script.meta.js（版本真源 = package.json）
+npm run test:unit      # 30 套件 941 项（含 tools/verify-evidence 的自检）
+node test_e2e.mjs      # 端到端 90 例（jsdom 驱动真实 script.js，跑满约 6~8 分钟）
+npm run test:update    # 更新通道：纯函数 + 真实产物自检（秒级，改头部后先跑它）
+npm run lint           # 语法 + 接线 + test/await + 更新通道门禁 + 两份口径文档不漂移
 npm run docs:notion    # 重新生成 docs/NOTION_SCHEMA.md
 npm run docs:checklist # 重新生成 docs/REAL_PAGE_CHECKLIST.md
 npm run evidence:check -- <证据目录>   # 真机证据自检
@@ -62,6 +63,18 @@ npm run evidence:check -- <证据目录>   # 真机证据自检
 - **E2E 跑的是构建产物 `script.js`，不是 `src/`。** 改完 src 必须先 `npm run build`，
   否则测试测的是旧代码（本轮就这么白跑了一次）。`build.mjs` 会把非 ASCII 转义成 `\uXXXX`，
   所以在产物里 grep 中文一定搜不到——**用 ASCII 片段或转义形式当锚点**。
+- **Notion 的 Date 列必须是 `YYYY-MM-DDT00:00:00.000Z`，Obsidian 的 `published_at` 必须保持原样精度。**
+  两个函数各管一边：`toIsoDateOrEmpty`（Notion，补到日 + 带时间形状；只到年份的交空，不造假精度）
+  与 `toPlainDateOrEmpty`（Obsidian/Dataview，`2023-05-06` / `2011-03` / `2017` 原样）。
+  真机教训：schema 里没写 `type: 'date'` + 函数名字叫 ISO 却返回裸日期，
+  结果是 Notion 建得出 Date 属性、装不进任何值——**整列静默为空**（`标记日期` 343/343 → 0）。
+  所以新增日期列时必须同时回答两件事：`type` 声明了吗？这列的下游是表格还是 Notion？
+- **脚本身份 = `@name` + `@namespace`，不许改。** ScriptCat / Tampermonkey 都按这两项认脚本：
+  改名（哪怕只在名字里嵌版本号）会让老用户**装成第二个脚本**两份同时注入，而不是升级。
+  版本只走 `@version`。`@updateURL` 必须与 `@downloadURL` 成对出现，只设前者 ScriptCat 会直接忽略更新源。
+- **"检查更新"不许自己改代码。** 管理器不提供静默替换脚本的能力；能做的只有查到新版后
+  把 `@downloadURL` 递给用户点。查不到 / 拉取失败时必须显示"检查失败 + 备用地址"，
+  **绝不允许把失败渲染成"已是最新"**（同一类静默谎）。
 - **`test()` 必须 `await`**（`node tools/check-test-await.mjs` 是硬关卡）：漏 await 的套件
   不进汇总，还会把 `&&` 链后面的套件全跳过，"全绿"变成假象。
 - **新增夹具必须在 `tests/fixtures/PROVENANCE.json` 登记来源**（合成 / 真实抓包）。
@@ -69,3 +82,8 @@ npm run evidence:check -- <证据目录>   # 真机证据自检
   没有真机证据时 `docs/REAL_PAGE_CHECKLIST.md` 的结论栏一律保持「未验证」，**不许手写"已验证"**。
 - **`docs/NOTION_SCHEMA.md` 与 `docs/REAL_PAGE_CHECKLIST.md` 是生成物**：改字段白名单或状态表后
   跑 `npm run docs:notion` / `npm run docs:checklist`，`npm run lint` 与 CI 都会检查漂移。
+- **构建产物是三件套，不是一个**：`script.js` + `script.user.js`（安装入口，逐字节同内容）
+  + `script.meta.js`（只有头部，`@updateURL` 指它）。`npm run build` 同时写出，
+  CI 对三个都做 `git diff --exit-code`；只提交 `script.js` 等于让更新通道读到旧内容。
+- **加/删测试会让 `docs/REAL_PAGE_CHECKLIST.md` 漂移**（里面写了断言总数），
+  所以每次动测试都要 `npm run docs:checklist` 再提交，否则 lint 红在下一轮才发现。

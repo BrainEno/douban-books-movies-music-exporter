@@ -157,43 +157,102 @@ Notion 专用 CSV 还会额外包含一些便于排序的列，例如：
 
 ## 安装方法
 
-### 方式 A：从脚本托管平台安装（推荐，可自动更新）
+**先选一条路：你要不要"以后自动收到修复"？** 这决定用哪种装法，差别是全在不在管理器里
+留下更新源，跟脚本本身的能力无关。
 
-**当前状态：尚未上架。** 本仓库的开发环境访问不到 GreasyFork / OpenUserJS（出网被限制），
-所以"点提交"这一步必须由脚本作者或你在浏览器里完成一次。已发布的是 GitHub 侧：
-**v2.3.0 正式版**（<https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.3.0>），
-上一版是 [v2.2.0](https://github.com/BrainEno/douban-books-movies-music-exporter/releases/tag/v2.2.0)。
+| 你的情况 | 用哪条链接 / 做法 | 以后升级 |
+| --- | --- | --- |
+| 装了 Tampermonkey / Violentmonkey / 脚本猫，想一劳永逸 | **方式 A**（点 `.user.js` 直链） | 管理器自动查（约每天一次），也可在面板点「检查更新」 |
+| 上面这些管理器，但只想先试试 | 同样用**方式 A**，用完在管理器里删掉即可 | 同上 |
+| 想留在某个版本不跟进（怕新版改行为） | **方式 A** 里的 `@v2.3.0` 固定 tag 链接 | 不会自动更新，这是刻意的 |
+| 只有浏览器、装不了管理器 | **方式 C**（粘贴新建） | **不会自动更新**，每次发版都要重贴一次 |
+| 公司网络访问 GitHub 很慢 / 超时 | **方式 B**（jsDelivr 镜像） | 自动，但镜像有小时级缓存，新版可能晚几小时到 |
 
-上架后这里会写成"在 GreasyFork 搜索「豆瓣个人资料备份」→ 点安装"。逐项字段、可直接粘贴的
-中英文描述、以及上架后要做的更新流程见 [`docs/PUBLISHING.md`](docs/PUBLISHING.md)。
+### 方式 A：从 GitHub 直链安装（推荐，可自动更新）
 
-### 方式 B：从本仓库安装
+前提：浏览器里已装好任一 Userscript 管理器（Tampermonkey / Violentmonkey / 脚本猫）。
 
-1. 浏览器先装好任意一种 Userscript 管理器：**Tampermonkey**、**Violentmonkey**（建议 Chrome / Firefox / Edge；
-   Safari 上 Violentmonkey 也可用）。
-2. **打开 `.user.js` 结尾的那条直链**（真机实测：脚本猫只认这个后缀，打开 `…/raw/main/script.js`
-   只会显示纯文本，不弹安装页；Tampermonkey 两种都能弹，所以这条差异很容易被忽略）：
-   - 跟随最新：`https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js`
-   - 固定版本（想留在某一个版本不自动跟进）：
-     `https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.3.0/script.user.js`
-3. 管理器识别到脚本头部后会弹出安装页，点「安装」。
-   - 已经装了 `script.js`（无后缀版）的用户不用重装：从下一版起头部带了
-     `@updateURL` / `@downloadURL`（都指向上面的 `.user.js`），管理器会自己升级。
-   - 老版本（≤ v2.3.0）没有更新通道，只能手动重装一次。
-   - 万一只能拿到 `script.js`：在管理器里「新建脚本 → 整段粘贴 → 保存」同样可用，
-     只是以后每次发布都要再粘一次。
-4. 仓库里 `script.js` 与 `script.user.js` 是**同一份构建产物的两个文件名**（`npm run build`
-   同时写出），内容逐字节一致，不存在"哪个更新得更慢"的问题。
+1. **复制并打开这条链接**（必须以 `.user.js` 结尾）：
 
-### 方式 C：本地开发构建
+   ```
+   https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js
+   ```
+
+2. 管理器会弹出一个安装页（**标题写着脚本名、底部有「安装」按钮**）。点「安装」。
+3. 打开任意豆瓣个人主页，右下角出现「豆瓣书影音目录导出」悬浮面板 → 装好了。
+
+> ⚠️ **链接必须以 `.user.js` 结尾**。真机实测：脚本猫打开 `…/main/script.js` 只显示纯文本、
+> 不弹安装页（Tampermonkey 两种都会弹，所以这条差异在别的管理器上看不出来）。
+> 同理，**别从 GitHub 的 `blob` 页面全选复制**（见方式 C 的坑）——那是给浏览器读的视图，不是脚本本体。
+
+想固定在某一个版本（例如刚发新版怕有回归），把链接里的 `main` 换成 tag：
+
+```
+https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/v2.3.0/script.user.js
+```
+
+**装完请确认它绑上了更新源**：面板底部那一行应该显示 `v2.6.0 · 已绑定 GitHub 更新源`。
+如果显示的是 `手动粘贴安装（不会自动更新）`，说明你走成了方式 C —— 用上面第 1 步的链接重装一次就解决了。
+
+### 方式 B：GitHub 连不稳时用 jsDelivr 镜像
+
+```
+https://cdn.jsdelivr.net/gh/BrainEno/douban-books-movies-music-exporter@main/script.user.js
+```
+
+`@main` 换成 `@v2.3.0` 可固定版本。代价：jsDelivr 的缓存是**小时级**，
+所以这条通道拿到新版通常比 GitHub raw 慢几个钟头；已安装脚本的**更新检查**仍走 `@updateURL`
+（指 GitHub raw），不受这条影响。
+
+### 方式 C：复制粘贴安装（最后手段，**不会自动更新**）
+
+只有在"打不开任何直链"或"这个浏览器不装管理器"时才用它。
+
+1. 取源码，**只用这两种方式**：
+   - 下载原始文件：<https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js>
+     → 浏览器「另存为」；
+   - 或在 GitHub 页面点右上角 **Raw** 按钮（**不要**在代码视图里 `Ctrl+A`）。
+2. 管理器里「新建脚本」→ **先删掉编辑器自带的示例内容** → 整段粘贴 → 保存。
+3. 粘贴最常见的三种出错，都会让脚本"装了但不运行"或"跑一半崩"：
+   - **头部丢了**：第一行必须是 `// ==UserScript==`，最后一行必须是 `// ==/UserScript==`；
+     少任何一行，管理器认不出权限与匹配页面，面板根本不会出现。
+   - **被截尾**：本产物约 566 KB / 12,700 行（准确数字以仓库里的 `script.user.js` 为准），
+     从网页视图复制很容易只粘到一半。粘完滚到最末行，确认它以 `})();` 收尾；
+     再确认行数对得上（管理器编辑器左下角一般显示行数）。
+     **截尾的典型表现**：保存时管理器报语法错误，或者面板干脆不出现——
+     这两种都不是"功能没做"，是内容不完整，重新取一次源文件。
+   - **带上了行号 / 折叠提示**：GitHub 代码视图复制会掺进非代码文字，导致语法错误。
+4. 保存后打开豆瓣个人主页自检：面板要出现，且底部那一行显示
+   `v2.6.0 · 手动粘贴安装（不会自动更新）` —— 面板上会直接给一条「改用官方链接重装」，点它即可。
+
+### 方式 D：本地开发构建
 
 ```bash
 npm ci
-npm run build     # 产出 script.js（校验 @version 与 package.json 一致）
+npm run build     # 产出 script.js + script.user.js + script.meta.js（校验三处版本号同源）
 npm test          # 单元 + 端到端
 ```
 
----
+### 关于自动更新的三条硬知识（改坏了没人会报错，只有用户停在旧版）
+
+1. **能不能自动更新，取决于"怎么装的"，不是取决于脚本写了什么。**
+   从 `.user.js` 链接装的会绑上 `@updateURL`；新建脚本粘贴进去的没有更新源，
+   哪怕头部带着 `@updateURL` 也一样（管理器压根不读你粘进去的这条）。
+2. **`@name` 和 `@namespace` 是脚本的身份**。改了它们（哪怕只是把版本号写进名字），
+   老用户不会升级，而是**多装一个同名脚本**，两份同时注入页面。所以本仓库有
+   `node tools/check-update-channel.mjs` 把这两项钉住，改一下就 CI 红。
+3. **发版忘升 `@version`，等于没发**：管理器只认"数字更大才算新版"。
+   同样，`@updateURL` 必须与 `@downloadURL` 成对出现，只写一条 ScriptCat 会直接忽略更新源。
+   这三处（`package.json` / `@version` / `script.meta.js`）由构建脚本与 CI 强制同源。
+
+升级与回滚：管理器里点「检查更新」，或在面板底部点「检查更新」（拉到新版会给一条可点的升级链接，
+脚本**不会**自己改自己的代码）。想退回旧版，用方式 A 的固定 tag 链接重装一次即可。
+
+历史版本与附件校验和都在 [GitHub Releases](https://github.com/BrainEno/douban-books-movies-music-exporter/releases)
+（每个 tag 都带 `script.user.js` / `script.meta.js` / `script.js` 与 sha256）。
+GreasyFork / 脚本猫商店**尚未上架**（沙箱访问不到托管平台，提交得人来做），
+上架步骤与中英描述见 [`docs/PUBLISHING.md`](docs/PUBLISHING.md)；上架后从商店安装同样会自动更新。
+
 
 ## 使用方法
 
@@ -304,6 +363,44 @@ npm test          # 单元 + 端到端
 3. 选择 **Import**
 4. 选择 `CSV`
 5. 选中导出的 `*.notion.csv`
+
+### 导入后请手动改这几列的类型（Notion 是"看内容猜类型"的）
+
+CSV 导入时 Notion 会自己猜每列是什么。猜错的列不会报错，只会让你**筛不出来 / 排不了序**，
+所以对着下表点一遍更省事（列名以 `*.notion.csv` 的表头为准）：
+
+| 列 | Notion 猜成的类型 | 建议改成 | 不改的后果 |
+| --- | --- | --- | --- |
+| `标记日期` / `观影日期` 等日期列 | Date（有时是 Text） | **Date** | 猜成 Text 时不能按年 / 时间段筛选（v2.6.0 起 `*.notion.csv` 写的是完整 ISO `2017-11-16T00:00:00.000Z`，旧版写裸日期会让 Notion 建成 Date 列却整列留空——这就是有用户遇到过的「标记日期是空的」） |
+| `我的评分` | Number 或 Text | **Number** | 猜成 Text 后无法排序与求平均 |
+| `豆瓣评分` / `评分人数` | Text | **Number** | 同上 |
+| `出版年份` / `上映年份` | Text | **Number** | 同上 |
+| `豆瓣链接` / `封面` | Text | **URL**（封面可改 **Files & media** 才能出图） | Text 里链接不能直接点 |
+| `阅读状态` / `观影状态` | Select 或 Text | **Select**（选项：想读 / 在读 / 读过，电影为 想看 / 在看 / 已看） | 不能按状态分组 |
+
+### 先导对文件：`*.notion.csv`，不是 `豆瓣书籍.csv`
+
+一键备份的每个 `tables/` 目录里同时躺着两份 CSV，它们**给不同的人用**：
+
+| 文件 | 给谁 | 差别 |
+| --- | --- | --- |
+| `豆瓣书籍.csv` / `douban-book-full-….csv` | Excel / Numbers / WPS | 列名、日期、数字都按电子表格的习惯给（日期是 `2017-11-16`） |
+| `豆瓣书籍.notion.csv` | **Notion 导入** | 列名是单一中文、日期是完整 ISO、正文类字段换成"摘要列 + 每篇一页" |
+
+**怎么知道自己导错了**：Notion 数据库的名字来自 CSV 的文件名。表名叫 `豆瓣书籍.csv`
+而不是 `豆瓣书籍.notion.csv`，就是拿错文件了——症状通常是日期列空、
+评分 / 年份列变成文本、正文列被截断。改回来重导一次即可（导错的先删掉，别混在一张表里）。
+
+### 「作者 / ISBN / 内容简介怎么是空的？」——先看这一列
+
+不是漏抓，而是**这一轮没抓详情页**。表里的 `抓取状态` 列写着
+`仅列表页（未补详情）` 的行，就是只从列表页拿到的：标题、状态、你的评分 / 简评、标记日期、链接。
+作者、出版社 / 导演 / 演员、ISBN、出版日期、豆瓣评分、内容简介、封面这些**必须进详情页**才有。
+
+要拿到它们：重跑一次并在导出方案里勾上「补全书影音详情页」
+（第 11 轮起已支持增量：上次补过的条目不重抓，只补剩下的；代价是每条约 2–4 秒）。
+不勾它，`*.notion.csv` 里那些列就是**真空**，导入后自然也是空的——
+工具宁可留空并在 `抓取状态` / `抓取错误` 里写清楚，也不会拿标题猜值填进去。
 
 导入后可在 Notion 中按以下列继续整理：
 
@@ -527,6 +624,11 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
   上万条建议改用按类别单独导出。
 - 跨域抓取依赖 `GM_xmlhttpRequest`：Tampermonkey / Violentmonkey 都支持；
   某些管理器的"严格跨域"设置需要手动放行。
+- **自动更新这条链路只做到了"离线可证明"，没有真机证明**：`script.meta.js` 的生成、头部一致性、
+  面板的版本/更新通道判定与「检查更新」三种结果，全部由 `test_update_channel.mjs`（含直接核对构建产物）
+  与 `test_e2e.mjs` E2E.89 覆盖；但**管理器实际每 24h 查一次、GitHub raw 的缓存 TTL、
+  以及从商店安装时更新源会被平台改写**这三件事发生在浏览器里，本环境访问不到，尚未真机验证。
+  面板上的更新行会在你机器上如实告诉你它读到的是什么。
 - **广播与备份的列表选择器尚未在登录后的真实豆瓣页面上验证过**：本轮开发环境无法访问 douban.com，
   列表结构是从多个开源广播导出器与 RSSHub 的记录交叉印证后构造的。
   真实页面若结构不同，脚本会报「未识别到广播列表结构」并保留存档（不会产出空文件冒充成功），
@@ -567,7 +669,11 @@ Excel / Numbers / WPS 都打不开。现在由 `test_e2e.mjs` 的 E2E.20 与 `te
 - `src/fetch-scheduler.mjs`：抓取调度器（共享限速闸门 `createRateGate`、取消令牌 `createCancellationToken`、并发池 `runPool`、进度/ETA），只负责"什么时候发请求"，不认识豆瓣 DOM
 - `src/dialog.mjs`：可访问模态框（`role=dialog` + `aria-modal`、焦点圈定与归还、ESC/遮罩策略、`createCheckboxList` 全选/反选、`createSelectionMemory` 选择记忆）
 - `src/list-scope.mjs`：列表容器限定（只在识别到的列表容器内取 subject 链接，识别失败退回全页扫描）
-- `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript
+- `build.mjs`：唯一构建入口，使用 esbuild 将源代码打包为单文件 Userscript，
+  同时写出 `script.user.js`（安装入口别名）与 `script.meta.js`（只含头部的更新检查产物）
+- `src/update-channel.mjs`：更新通道的纯逻辑（头部解析、版本比较、安装方式判定、检查结果文案）
+- `tools/check-update-channel.mjs`：更新通道门禁（版本三处同源、头部逐字节一致、
+  `@name`/`@namespace` 不许改、`@connect` 齐备），已接进 `npm run lint` 与 CI
 - `tools/lint-src.mjs`：对 src/ 与 tools/ 下所有 JS/MJS 跑 `node --check`
 - `tools/check-test-await.mjs`：检查套件里的 `test()` 调用是否都带 `await`（漏 await 会让"全绿"变成假象）
 - `tools/check-bundle-esm.mjs`：CI 侧的产物守卫入口

@@ -18,6 +18,12 @@
 | GitHub Release 附件上传 | **不可用** | `gh release create ... asset` → `Post https://uploads.github.com/... EOF`（沙箱出口只放行 github.com / api.github.com / codeload / npm / pypi） |
 | GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
 | OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
+| **自动发版流水线** | 已写进仓库，**尚未真跑过一次** | 第 12 轮新增 `.github/workflows/release.yml`：
+  推 `v*` tag → 校验 tag/`@version`/`package.json` 同源 → 全套门禁 → `gh release create` 挂产物。
+  本沙箱推不了 tag 也建不了带附件的 Release，所以"打 tag 就发版"这条要等一次真实发版来证明；
+  在它跑通之前，§4 的手动顺序仍然是可用的后备路径 |
+| 已安装用户的自动更新 | 取决于 `main` 上的产物，**不取决于 Release** | `@updateURL` 指
+  `raw.githubusercontent.com/…/main/script.meta.js`；代码合进 `main` 且 `@version` 变大即生效 |
 
 **GitHub 侧已发布完毕**（PR #11 合并 + `v2.3.0` 标签 + Release 公开，main CI
 run `49504617419` conclusion=success，证据见上表；上一版 v2.2.0 见 PR #9 / #10）。
@@ -229,19 +235,52 @@ git hash-object script.js                                                       
 **Release 附件**仍然不可用（`uploads.github.com` EOF），所以安装路径统一走 raw 链接：
 `https://github.com/BrainEno/douban-books-movies-music-exporter/raw/v2.2.0/script.js`。
 
-发新版（v2.3 起）的固定顺序：
+### 4.1 第 12 轮起：打 tag 就等于发版（`.github/workflows/release.yml`）
+
+发版只剩两条命令，其余由 workflow 做（重跑全套门禁 → 建 Release → 挂产物附件）：
 
 ```bash
-# 1) 改 package.json 的 version（唯一真源）
-# 2) 改 src/userscript-entry.js 头部 @version 为同一个号，并按需更新 @description
-# 3) 更新 CHANGELOG.md（GreasyFork 的变更日志直接粘这段）
-npm ci && npm run build && npm test && npm run lint && node tools/mutation-check.mjs
-git add -A && git commit -m "release: v2.3.0"
-git push origin <branch>        # 走 PR 合并，不直接推 main
-gh release create v2.3.0 --draft --target <branch> --title ... --notes-file ...
-# 合并后：gh release edit v2.3.0 --draft=false --target main
-# 然后到 GreasyFork「编辑脚本」粘贴新的 script.js 保存（平台侧版本 = @version）
+# PR 合并到 main 之后：
+git tag v2.6.0
+git push origin v2.6.0        # → 触发 Publish Userscript job
 ```
+
+workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
+
+1. `tag 名 == package.json version == 头部 @version` —— 不等就终止。
+   这是"发不出去最阴的一种"：版本号不动，管理器永远认为本机是最新，用户静默停在旧版。
+2. `npm run build` → `npm run lint` → `npm test`（与 CI 同一套门）。
+3. `git diff --exit-code script.js script.user.js script.meta.js` ——
+   提交里的产物必须就是这次构建出来的，否则 Release 附件与仓库代码不是同一份东西。
+4. `node tools/check-update-channel.mjs` —— 更新通道自检（见 §4.2）。
+5. `gh release create`（已存在则 `--clobber` 覆盖附件），附 `script.user.js` /
+   `script.meta.js` / `script.js` 与 sha256，notes 里写清两条安装链接。
+
+> 附件上传在**本沙箱**里做不到（`uploads.github.com` 直接 EOF，v2.2.0 那次实测过），
+> 但 workflow 跑在 GitHub 自己的 runner 上，不受这个限制。
+> **万一这一步挂了，已安装用户的自动更新不受影响**：`@updateURL` 读的是
+> `main` 分支的 raw 产物，只要代码合进 `main` 并 bump 了 `@version`，
+> 管理器就会查到新版。Release 只是"想留在某版的人"的入口。
+
+### 4.2 更新通道（两截式）与它的失效模式
+
+| 产物 | 角色 | 谁在读它 |
+| --- | --- | --- |
+| `script.meta.js` | **只有 UserScript 头部**（约 3.9 KB，全文的 1/146） | 管理器的更新检查（`@updateURL`），默认约每 24h 一次 |
+| `script.user.js` | 全文脚本，安装入口 | 用户点链接安装（`@downloadURL`）、管理器查到新版后下载 |
+| `script.js` | 与 `.user.js` 逐字节相同 | 从仓库直接看代码的人 |
+
+四条已核对过的管理器行为（来源：ScriptCat 官方文档 <https://docs.scriptcat.org/docs/dev/meta/>、
+Tampermonkey 文档；每条都写进了 `tools/check-update-channel.mjs` 或 `test_update_channel.mjs`）：
+
+- 只设 `@updateURL` 不设 `@downloadURL`，ScriptCat 会**整个忽略**更新源 → 两条必须成对。
+- 管理器按 **`@name` + `@namespace`** 认脚本：改名不是升级，而是**多装一份**、两份同时注入。
+- **只有更大的 `@version` 才触发更新**；数字不变 = 这次发版对已安装用户等于不存在。
+- 更新地址 **404 时是静默失败**的（管理器不弹错误），所以仓库必须保持 public、
+  路径与分支名不能改。这条只能靠 CI 与文档守，没有报错可依赖。
+
+**粘贴新建的脚本没有更新源**——这是用户侧最常见的误解（以为头部写了 `@updateURL` 就会自动更新）。
+所以面板底部那一行会直接告诉他属于哪一种，并给出改用官方链接重装的入口。
 
 ---
 

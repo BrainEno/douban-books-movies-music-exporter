@@ -68,7 +68,7 @@
 | 封面 | cover |  | url |
 | 豆瓣链接 | link | ✓ | url |
 | 我的简评 | comment |  | 文本 |
-| 标记日期 | markedAt |  | 文本 |
+| 标记日期 | markedAt |  | date |
 | 评分人数 | ratingCount |  | 待解析器支持 |
 
 ### 豆瓣影视
@@ -92,7 +92,7 @@
 | 海报 | cover |  | url |
 | 豆瓣链接 | link | ✓ | url |
 | 我的简评 | comment |  | 文本 |
-| 标记日期 | markedAt |  | 文本 |
+| 标记日期 | markedAt |  | date |
 | 获奖记录 | awards |  | 待解析器支持 |
 
 ### 豆瓣音乐
@@ -117,7 +117,7 @@
 | 封面 | cover |  | url |
 | 豆瓣链接 | link | ✓ | url |
 | 我的简评 | comment |  | 文本 |
-| 标记日期 | markedAt |  | 文本 |
+| 标记日期 | markedAt |  | date |
 
 ### 豆瓣日记
 

@@ -49,6 +49,9 @@ const REQUIRED_IMPORTS = {
     'dedupe',
     'notion-builder',
     'diagnostic-privacy',
+    // 第 12 轮：更新通道判定必须在入口接上——没接的话面板就没有版本号与更新状态，
+    // 用户照样能用，只是永远不会知道自己那份能不能自动更新（看不见的缺陷）。
+    'update-channel',
   ],
   'src/backup-plan.mjs': ['collection-status'],
   'src/export-builder.mjs': [
@@ -66,14 +69,17 @@ const REQUIRED_IMPORTS = {
 const BUNDLE_SYMBOLS = {
   'note-parser': 'parseNoteItems',
   'export-builder': 'buildBroadcastMarkdown',
-  'export-pure': 'effectiveSchema',
+  // 第 11 轮加的交付层助手：它们没接上，包里的审计块就只是"看起来生成了"
+  'export-pure': ['effectiveSchema', 'reconcileFieldsForGroup', 'groupAllowedFieldIds'],
+  'fetch-status-extra': null,
   'xlsx-builder': 'buildXlsx',
   'zip-builder': 'createZip',
   'docx-builder': 'buildNotesDocx',
   'state': 'createSerializedTask',
   'fetch-scheduler': 'createRateGate',
   'dialog': 'resolveFormatSelection',
-  'fetch-status': 'summarizeFetchStatuses',
+  'fetch-status': ['summarizeFetchStatuses', 'classifyFetchFailure'],
+  'backup-plan-audit': null,
   'dedupe': 'renderDedupeReport',
   'notion-builder': 'buildNotionCsv',
   'notion-schema': 'buildNotionMigrationPlan',
@@ -83,9 +89,12 @@ const BUNDLE_SYMBOLS = {
   'broadcast-flow': 'mergeBroadcastPage',
   // 一个模块只查一个符号是不够的：第 10 轮就出现过"接了 backup-plan 但没接
   // restoreBackupTasks（于是走的是内联旧逻辑）"这种半接线状态。
-  'backup-plan': ['stabilizeManifestFiles', 'restoreBackupTasks', 'backupIncludeFromStatuses'],
+  'backup-plan': ['stabilizeManifestFiles', 'restoreBackupTasks', 'backupIncludeFromStatuses',
+    // 第 11 轮的交付层审计：没接上就等于"包里的计数解释只存在于代码里"
+    'buildBackupCountAudit', 'describeFieldAudit'],
   'collection-status': ['resolveStatusSelection', 'statusesOf', 'statusLabelsOf', 'normalizeCollectionStatus'],
   'diagnostic-privacy': 'buildDiagnosticDisclosure',
+  'update-channel': ['describeInstallChannel', 'formatUpdateCheck', 'readMetaDirective', 'compareVersions'],
   'export-profile': 'resolveRunPlan',
   'profile-ui': 'createProfileUi',
   'build-guard': null, // 只在构建期使用，**不该**进产物

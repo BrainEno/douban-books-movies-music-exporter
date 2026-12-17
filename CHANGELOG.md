@@ -6,6 +6,53 @@
 
 ## 第二阶段（进行中，尚未发布）
 
+### 第 12 轮：装一次就不该再管它——更新通道、发版流水线、安装路径自检
+
+用户的原话是"每次改库都要手动重装，很麻烦"。查下来根因不在 `@updateURL` 有没有写
+（v2.4.0 起就有了），而在**用户是怎么装的**：新建脚本粘贴进去的那份没有更新源，
+永远不会自动跟进；而且面板不显示版本号，双方都不知道对方在哪一版。本轮两头都补。
+
+- **两截式更新通道**（`build.mjs` + `src/userscript-entry.js` 头部）：新增产物
+  `script.meta.js`（只有 UserScript 头部，3.9 KB ≈ 全文的 1/146），`@updateURL` 指它、
+  `@downloadURL` 指 `script.user.js`，两条都改到 `raw.githubusercontent.com`（省一次 302）。
+  管理器每 24h 的检查从此不再搬 580 KB 全文。
+- **面板底部新增版本 / 更新通道行 +「检查更新」按钮**（`src/update-channel.mjs` 纯模块 + 入口装配）：
+  显示 `v2.6.0 · 已绑定 GitHub 更新源` 或 `v2.6.0 · 手动粘贴安装（不会自动更新）`，
+  后者直接给出「改用官方链接重装」的 `.user.js` 链接。**检查失败一律报"失败 + 备用地址（jsDelivr /
+  Releases）"，代码与测试都不允许把失败渲染成"已是最新"**（`test_update_channel.mjs` D.2 钉住这句话的写法）。
+  查到新版只递升级链接给用户点，脚本不自己改自己。
+- **发版流水线**（`.github/workflows/release.yml`）：`git tag vX.Y.Z && git push --tags` →
+  校验 tag == `package.json` == `@version` → 全套门禁 → `gh release create` 挂三个产物与 sha256。
+  `ci.yml` 的产物一致性检查从只盯 `script.js` 扩到 `script.user.js` / `script.meta.js`。
+- **新门禁 `tools/check-update-channel.mjs`**（已进 `npm run lint` 与 CI）：版本三处同源、
+  meta 头部与全文逐字节一致、`@updateURL→.meta.js` / `@downloadURL→.user.js` 成对、
+  **`@name` + `@namespace` 不许改动**（改名会让老用户装成第二个脚本而不是升级）、
+  `@connect` 白名单齐备、meta 里不许混进代码。四条负例逐个试过都会红。
+- **安装文档按"会不会自动更新"重写**（README）：五种处境 → 用哪条链接的决策表；
+  粘贴安装的三种典型复制错误（丢头部、截尾部、从 blob 视图带进行号）与装完自检方法；
+  三条硬知识（能不能自动更新取决于怎么装的、脚本身份不许改、忘升 `@version` 等于没发）。
+- **Notion 章节补了两件用户真正会卡住的事**：导入后建议手动改的 6 组列类型（Notion 按内容猜类型，
+  猜错不报错、只是筛不出来）；以及「作者 / ISBN 为什么是空的」——
+  指向 `抓取状态 = 仅列表页（未补详情）` 这一列，说明那是这轮没抓详情页，不是工具漏了。
+- **修掉 `标记日期` 整列进不了 Notion 的缺陷**（连接器直读用户表发现：属性类型是 Date，
+  343 行却全部 `date: null`，而 CSV 侧该列 343/343 有值）。两层原因：
+  ① `src/notion-schema.mjs` 里三个库的 `标记日期` 根本没声明 `type: 'date'`（只有日记/广播的
+  时间列声明了），② `toIsoDateOrEmpty` 名字叫 ISO、实际返回**裸日期** `2017-11-16`，
+  甚至 `2011-03` / `2017` 这种半年值——注释里承诺的"完整 ISO 才认"从来没实现过。
+  现在：`标记日期` 声明为 date，输出改成 **Notion 自己导出 CSV 用的形状**
+  `YYYY-MM-DDT00:00:00.000Z`，并吃下 `2011/3/18`、`2011年3月18日`、`1995-07-19(法国)` 几种写法；
+  只到年份的**不进 Date 列**（补 01-01 等于造一个精确到日的假日期，年份本来另有其列）。
+  Obsidian 侧的 `published_at` 另走新函数 `toPlainDateOrEmpty`，**保持原样精度**——
+  两份交付下游不同，不许顺手统一。D.2 三条断言原本把旧缺陷写成预期，已按仓库规矩附理由改写，
+  并新增 D.2b（完整日期不许静默变空）/ D.2c（Obsidian 精度不变）；`docs/NOTION_SCHEMA.md` 重新生成。
+  ⚠️ 边界：离线只能证明"我们发出的形状与 Notion 往返格式一致"，
+  **真机导入回读仍是必须做的一步**（见 `docs/REAL-RUN-A-20261217.md` §2-7 / §4）。
+- 测试：新增 `test_update_channel.mjs`（21 项，A~D 纯函数 + E 组直接核对真实构建产物）；
+  `test_e2e.mjs` 新增 **E2E.89 / 89b / 89c**（粘贴安装、官方通道查到新版、已是最新三种现场），
+  驱动器加了 `gmInfo` 注入与 `updateRow` 快照。`tools/check-bundle-modules.mjs` 补登记
+  `update-channel` 接线，并把第 11 轮漏登的 `reconcileFieldsForGroup` / `classifyFetchFailure` /
+  `buildBackupCountAudit` / `describeFieldAudit` 一起钉上（没接上就等于只在源码里存在）。
+
 ### 第 11 轮：第一次拿到可核对的真机产物，按它修口径（`docs/REAL-RUN-A-20261217.md`）
 
 输入不再是"用户说现象"：Google Drive 里的 `run-a-enrich-off.backup.zip`

@@ -1,6 +1,6 @@
 {
   "name": "douban-books-movies-music-exporter",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": true,
   "description": "批量导出并备份豆瓣个人账户数据：书籍、电影、音乐、日记、广播、豆列；一键全量备份为单个 zip（附 MANIFEST 清单）；支持自动翻页、详情页补抓、断点续抓与 CSV / Notion / Obsidian Markdown / XLSX / DOCX / JSON 多格式导出",
   "license": "MIT",
@@ -13,9 +13,9 @@
     "url": "https://github.com/BrainEno/douban-books-movies-music-exporter/issues"
   },
   "scripts": {
-    "lint": "node --check script.js && node tools/lint-src.mjs && node tools/check-test-await.mjs && node tools/check-bundle-esm.mjs && node tools/check-bundle-modules.mjs && node tools/gen-notion-schema-doc.mjs --check && node tools/gen-real-page-checklist.mjs --check",
+    "lint": "node --check script.js && node tools/lint-src.mjs && node tools/check-test-await.mjs && node tools/check-bundle-esm.mjs && node tools/check-bundle-modules.mjs && node tools/check-update-channel.mjs && node tools/gen-notion-schema-doc.mjs --check && node tools/gen-real-page-checklist.mjs --check",
     "test": "npm run test:unit && npm run test:e2e",
-    "test:unit": "node tools/check-test-await.mjs && node tools/check-bundle-modules.mjs && node test_collection_status.mjs && node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs && node test_obsidian_export.mjs && node test_notion_schema.mjs && node test_scheduler.mjs && node test_dialog.mjs && node test_list_scope.mjs && node test_broadcast_parser.mjs && node test_time_filter.mjs && node test_broadcast_flow.mjs && node test_broadcast_export.mjs && node test_backup_plan.mjs && node test_export_profile.mjs && node test_profile_ui.mjs && node test_zip_builder.mjs && node test_docx.mjs && node test_fetch_status.mjs && node test_dedupe.mjs && node test_notion_builder.mjs && node test_diagnostic_privacy.mjs && node test_verify_evidence.mjs",
+    "test:unit": "node tools/check-test-await.mjs && node tools/check-bundle-modules.mjs && node test_collection_status.mjs && node test_export.mjs && node test_simulation.mjs && node test_notes.mjs && node test_xlsx.mjs && node test_integration.mjs && node test_yaml_frontmatter.mjs && node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs && node test_obsidian_export.mjs && node test_notion_schema.mjs && node test_scheduler.mjs && node test_dialog.mjs && node test_list_scope.mjs && node test_broadcast_parser.mjs && node test_time_filter.mjs && node test_broadcast_flow.mjs && node test_broadcast_export.mjs && node test_backup_plan.mjs && node test_export_profile.mjs && node test_profile_ui.mjs && node test_zip_builder.mjs && node test_docx.mjs && node test_fetch_status.mjs && node test_dedupe.mjs && node test_notion_builder.mjs && node test_diagnostic_privacy.mjs && node test_update_channel.mjs && node test_verify_evidence.mjs",
     "test:quick": "node test_state.mjs && node test_export_pure.mjs && node test_filename.mjs",
     "test:e2e": "node test_e2e.mjs",
     "test:state": "node test_state.mjs",
@@ -23,6 +23,7 @@
     "test:filename": "node test_filename.mjs",
     "test:scheduler": "node test_scheduler.mjs",
     "test:dialog": "node test_dialog.mjs",
+    "test:update": "node test_update_channel.mjs && node tools/check-update-channel.mjs",
     "test:scope": "node test_list_scope.mjs",
     "build": "node build.mjs",
     "test:docx": "node test_docx.mjs",
