@@ -56,7 +56,7 @@ Notion 的 CSV 导入器对这个形状的实际接受度，必须真机导入�
 | 更新通道自检 | `node tools/check-update-channel.mjs` | 通过（版本三处同源、meta 头部与全文逐字节一致、通道成对、`@name`/`@namespace` 未变动） |
 | lint | `npm run lint` | 通过（35 文件、`check-bundle-modules` 接线完整、两份生成文档不漂移） |
 | 可重现构建 | `npm run build` ×2 | `script.js` 与 `script.user.js` md5 相同（`7ac518c4…`，579,779 B），二次构建逐字节一致 |
-| GitHub CI（PR #16） | run `50027095671`（head `412f4f7`） | **test pass / 5m3s**；此前的 `50026127554`（`7cfc025`，4m45s）与 `50024824137`（`c9c16b7`）也均 success。最后一次提交只动文档，新触发的 run 结果见 PR 页面 |
+| GitHub CI（PR #16） | run `50029201498`（最终 head `401c00a`） | **test pass / 4m51s**。此前各次同样为绿：`50024824137`（`c9c16b7`）、`50026127554`（`7cfc025`，4m45s）、`50027095671`（`412f4f7`，5m3s） |
 
 **门禁自身的负例也试过**（都如期变红）：① 手改 `script.meta.js` 的 `@version`；② 改 `@name`；
 ③ 把 `@updateURL` 指回全文产物；④ 往 `script.meta.js` 尾部塞一行代码。
