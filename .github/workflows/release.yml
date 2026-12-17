@@ -1,0 +1,109 @@
+name: Publish Userscript
+
+# 第 12 轮 T3：把"发布"从人手三步（改 package.json → 改 @version → 建 Release）
+# 收敛成一次 `git tag vX.Y.Z && git push --tags`。
+#
+# 为什么值得自动化：手动发版最容易出的错恰好是**静默**的那类 ——
+# 忘了升 @version，脚本管理器就永远认为"这是最新"，用户收不到修复；
+# 或者 Release 附件传了旧构建，按 Release 装的人拿到两版前的代码。
+# 这个 workflow 在打 tag 时重跑全套门禁，并把产物附到 Release 上，
+# 让"仓库里的 main"和"能被下载到的产物"不可能对不上。
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      # tag 名必须等于 package.json 的 version：不一致就说明"打了 tag 却没 bump 版本"，
+      # 那样发出去的东西与上一个 Release 内容相同，管理器不会给任何人更新。
+      - name: 校验 tag 与 @version 同源
+        run: |
+          # 判断逻辑在 tools/check-release-tag.mjs（本地可跑、正反例都试过）：
+          # tag == package.json == 源码 @version == 两个产物的 @version。
+          # 不等就终止——"发了版却没升 @version"是最阴的失效：没有任何报错，
+          # 而已安装的用户永远停在旧版。
+          node tools/check-release-tag.mjs "${GITHUB_REF_NAME}"
+
+      - name: 构建 Userscript
+        run: npm run build
+
+      - name: 门禁（lint + 单元 + 端到端）
+        run: |
+          npm run lint
+          npm test
+
+      # 提交里的产物必须就是这次构建出来的那份，否则 Release 附件与仓库代码不是同一东西。
+      - name: 产物与源码一致性检查
+        run: |
+          git diff --exit-code --stat script.js script.user.js script.meta.js || {
+            echo "错误：构建产物与提交内容不一致，请把 npm run build 的结果一起提交"
+            exit 1
+          }
+          node tools/check-update-channel.mjs
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          sha256sum script.user.js script.meta.js script.js > SHA256SUMS.txt
+          {
+            echo "## 安装（任选一条，之后都会自动跟进新版本）"
+            echo
+            echo '- GitHub raw：<https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js>'
+            echo '- jsDelivr 镜像（国内更稳）：<https://cdn.jsdelivr.net/gh/BrainEno/douban-books-movies-music-exporter@main/script.user.js>'
+            echo
+            echo "## 本 Release 附件"
+            echo
+            echo '- `script.user.js` — 全文脚本，装它（管理器只认 .user.js 后缀）'
+            echo '- `script.meta.js` — 只含头部的更新检查产物，`@updateURL` 指向它'
+            echo '- `script.js` — 与 `script.user.js` 逐字节相同的另一文件名'
+            echo
+            echo '## 校验和（sha256）'
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > RELEASE_NOTES.md
+          # 已存在（重跑 / 补附件）就走覆盖，不存在才新建 —— 这一步必须可以安全重放。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖附件与说明"
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            gh release upload "$TAG" script.js script.user.js script.meta.js --clobber
+          else
+            gh release create "$TAG" \
+              script.js script.user.js script.meta.js \
+              --target main \
+              --verify-tag \
+              --title "$TAG" \
+              --notes-file RELEASE_NOTES.md
+          fi
+          echo "已发布 $TAG"
+
+      # 只推 tag 不够：已安装的用户是靠 main 分支的 raw 产物更新的。
+      # 如果这次发版只在 main 上合了代码而没打 tag，更新通道其实没动 —— 提醒一句。
+      - name: 发布后检查更新通道可达
+        run: |
+          echo "提醒：@updateURL 读的是 main 分支，因此下面两个地址必须能匿名取到（否则已安装用户永远收不到更新）"
+          echo "  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.meta.js"
+          echo "  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js"

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.5.0
+// @version      2.6.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -19,8 +19,18 @@
 // @version（由 build.mjs 与 package.json 强制对齐）判断是否真的有新版。
 // 注：安装链接需要 .user.js 后缀才会被脚本猫识别（见 README「安装」一节），
 // 但**更新检查**走的是已安装脚本记录的这条 URL，不受该限制影响。
-// @downloadURL  https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
-// @updateURL    https://github.com/BrainEno/douban-books-movies-music-exporter/raw/main/script.user.js
+//
+// 第 12 轮 T1 改成「两截式」通道（ScriptCat 官方文档：只设 updateURL 而不设 downloadURL
+// 时更新源会被整个忽略，所以两条必须成对出现）：
+// updateURL 指向 script.meta.js —— **只有头部块**的几百字节产物（build.mjs 生成），
+// 管理器每 24h 拉一次也几乎不花流量，靠其中的 version 字段判断有没有新版；
+// downloadURL 指向 script.user.js —— 确认有新版之后才下载全文。
+// 域名用 raw.githubusercontent.com 而不是 github.com/…/raw/：后者每次要多一次 302，
+// 而更新检查在弱网环境下本来就容易失败，少一跳就少一次失败机会。
+// （写这段说明时注意：本仓库的构建脚本按 "// 空格 @指令 值" 的行式解析头部，
+//  注释里不要出现那种缩进形式，否则会被当成真指令 —— 已由正则收紧为只认单空格。）
+// @downloadURL  https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.user.js
+// @updateURL    https://raw.githubusercontent.com/BrainEno/douban-books-movies-music-exporter/main/script.meta.js
 // @noframes
 // @match        https://www.douban.com/people/*
 // @match        https://www.douban.com/doulist/*
@@ -40,6 +50,11 @@
 // @connect      movie.douban.com
 // @connect      music.douban.com
 // @connect      www.douban.com
+// 面板里「检查更新」要跨域拉自己仓库的头部产物，不加这两条 @connect 的话
+// GM_xmlhttpRequest 会被管理器直接拒绝（第 12 轮 T2）。
+// @connect      raw.githubusercontent.com
+// @connect      cdn.jsdelivr.net
+// @connect      github.com
 // ==/UserScript==
 
 import {
@@ -202,6 +217,18 @@ import {
   describeListScope,
   LIST_CONTAINER_SELECTORS,
 } from './list-scope.mjs';
+
+// 第 12 轮 T1/T2：更新通道的判定与文案。和 list-scope / fetch-status 一样是纯模块，
+// 因为"这份安装到底会不会自动更新""检查失败该说什么"必须在 Node 里断言 ——
+// 这类文案一旦写进 DOM 装配层就没人测，而它恰恰是用户决定要不要重装的依据。
+import {
+  RAW_BASE,
+  compareVersions,
+  describeInstallChannel,
+  formatUpdateCheck,
+  readMetaDirective,
+  updateFallbacks,
+} from './update-channel.mjs';
 
 // 阶段 3+5：详情页补抓不再是"一条一条干等"，交给调度器（并发 + 限速闸门 + 取消 + 熔断）
 import {
@@ -717,6 +744,7 @@ import {
       // 换页面、切视图、抓取结束后重画控制面，这个出口都得一直在 —— 排错时最怕的就是
       // "刚才那个按钮没了"。
       mountDiagnosticRow(panel);
+      mountUpdateRow(panel);
       setupCollapsibleBox(panel, {
         bodySelector: "#douban-media-export-panel-body",
         toggleSelector: "#douban-media-export-panel-toggle",
@@ -1679,6 +1707,208 @@ import {
       line.appendChild(hint);
       line.appendChild(btn);
       foot.appendChild(line);
+    }
+
+    // ── 第 12 轮 T2：更新状态要看得见 ────────────────────────────────────
+    // 用户报"每次都要手动重装"时，我们其实无从分辨他走的是哪条安装路径：
+    // 从 .user.js 直链装的会自动跟进，新建脚本粘贴装的永远不会。
+    // 所以这一行必须自己回答"我这版是多少、能不能自动更新"，否则光靠 README 讲不清。
+    // 挂在面板外壳（[data-dbx-diag-foot]）上而不是会被重画的正文里，理由同诊断包出口。
+    const UPDATE_META_URL = RAW_BASE + 'main/script.meta.js';
+    const UPDATE_DOWNLOAD_URL = RAW_BASE + 'main/script.user.js';
+    let updateCheckInFlight = false;
+
+    function currentInstallChannel() {
+      let script = {};
+      try {
+        script = (typeof GM_info === 'object' && GM_info && GM_info.script) || {};
+      } catch (_) {
+        script = {};
+      }
+      return describeInstallChannel({
+        version: script.version || SCRIPT_VERSION,
+        // 管理器字段名不统一：Tampermonkey 是 updateURL，Violentmonkey 走 camelCase
+        updateUrl: script.updateURL || script.updateUrl || '',
+        downloadUrl: script.downloadURL || script.downloadUrl || ''
+      });
+    }
+
+    // 更新检查是一次纯读操作：不带 cookie（anonymous）、不动用户数据、失败也不影响导出。
+    // 不复用 httpGetTextRaw —— 那条会把 GitHub 的响应记成"页面样本"，污染改版检测。
+    function fetchUpdateMeta(url) {
+      return new Promise((resolve, reject) => {
+        if (typeof GM_xmlhttpRequest === 'function') {
+          GM_xmlhttpRequest({
+            method: 'GET',
+            url,
+            timeout: 15000,
+            anonymous: true,
+            headers: { 'Cache-Control': 'no-cache' },
+            onload(res) {
+              if (res && res.status >= 200 && res.status < 400 && res.responseText) {
+                resolve(res.responseText);
+              } else {
+                reject(Object.assign(new Error('HTTP ' + ((res && res.status) || 0)), {
+                  httpStatus: (res && res.status) || 0
+                }));
+              }
+            },
+            onerror(err) {
+              reject(err || new Error('network error'));
+            },
+            ontimeout() {
+              reject(new Error('\u8D85\u65F6'));
+            }
+          });
+          return;
+        }
+        fetch(url, { cache: 'no-store', credentials: 'omit' })
+          .then((resp) => {
+            if (!resp.ok) {
+              reject(Object.assign(new Error('HTTP ' + resp.status), { httpStatus: resp.status }));
+              return;
+            }
+            return resp.text().then((text) => resolve(text));
+          })
+          .catch((err) => reject(err));
+      });
+    }
+
+    function checkForScriptUpdate() {
+      const channel = currentInstallChannel();
+      const target = channel.updateUrl && /\.meta\.js/.test(channel.updateUrl)
+        ? channel.updateUrl
+        : UPDATE_META_URL;
+      updateCheckInFlight = true;
+      return fetchUpdateMeta(target)
+        .then((text) => {
+          const latest = readMetaDirective(text, '@version');
+          if (!latest) {
+            // 拉到了内容却没有 @version：多半是 CDN/代理返回了一段错误页，
+            // 这仍然算"检查失败"，不能当成"没有新版"。
+            throw Object.assign(new Error('\u8fd4\u56de\u5185\u5bb9\u91cc\u6ca1\u6709 @version'), {
+              reason: '\u8fd4\u56de\u5185\u5bb9\u91cc\u6ca1\u6709 @version'
+            });
+          }
+          const cmp = compareVersions(latest, channel.version);
+          if (cmp > 0) {
+            return {
+              status: 'available',
+              version: channel.version,
+              latest,
+              downloadUrl: channel.downloadUrl || UPDATE_DOWNLOAD_URL
+            };
+          }
+          if (cmp < 0) {
+            return { status: 'ahead', version: channel.version, latest };
+          }
+          return { status: 'current', version: channel.version, latest };
+        })
+        .catch((err) => ({
+          status: 'failed',
+          version: channel.version,
+          reason: (err && (err.reason || err.message)) || String(err || ''),
+          httpStatus: (err && err.httpStatus) || 0,
+          fallbacks: updateFallbacks()
+        }))
+        .then((result) => {
+          updateCheckInFlight = false;
+          return result;
+        });
+    }
+
+    function mountUpdateRow(panel) {
+      const foot = panel.querySelector('[data-dbx-diag-foot]');
+      if (!foot || foot.dataset.updateMounted) return;
+      foot.dataset.updateMounted = '1';
+
+      const channel = currentInstallChannel();
+      const row = document.createElement('div');
+      row.setAttribute('data-dbx-update-row', '1');
+      row.style.cssText = 'margin-bottom:6px;';
+
+      const line = document.createElement('div');
+      line.style.cssText = 'display:flex;gap:6px;align-items:center;';
+
+      const badge = document.createElement('span');
+      badge.setAttribute('data-dbx-update-status', '1');
+      badge.style.cssText = 'flex:1;color:#666;';
+      badge.textContent = 'v' + channel.version + ' \u00b7 ' + channel.label;
+      badge.title = channel.detail;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'douban-update-check-button';
+      btn.textContent = '\u68c0\u67e5\u66f4\u65b0';
+      btn.style.cssText = 'flex:none;border:1px solid #d9d9d9;background:#f7f7f7;color:#555;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;';
+      line.appendChild(badge);
+      line.appendChild(btn);
+      row.appendChild(line);
+
+      const resultBox = document.createElement('div');
+      resultBox.setAttribute('data-dbx-update-result', '1');
+      resultBox.style.cssText = 'display:none;margin-top:5px;font-size:11px;line-height:1.5;';
+      row.appendChild(resultBox);
+
+      // 手动粘贴装的这份没有更新源，所以直接把"改成能自动更新"的那条链接放到眼前。
+      if (!channel.canAutoUpdate) {
+        const fix = document.createElement('a');
+        fix.href = UPDATE_DOWNLOAD_URL;
+        fix.target = '_blank';
+        fix.rel = 'noopener';
+        fix.textContent = '\u6539\u7528\u5b98\u65b9\u94fe\u63a5\u91cd\u88c5\uff08\u4ee5\u540e\u81ea\u52a8\u8ddf\u8fdb\uff09';
+        fix.style.cssText = 'display:inline-block;margin-top:5px;font-size:11px;color:#2b6cb0;';
+        row.appendChild(fix);
+      }
+
+      const render = (r) => {
+        resultBox.style.display = 'block';
+        resultBox.textContent = '';
+        const text = document.createElement('span');
+        // 带上时刻：用户需要知道这条结论是刚查的还是几分钟前的（面板会一直开着）
+        const now = new Date();
+        const pad = (n) => (n < 10 ? '0' + n : String(n));
+        text.textContent = r.text + ' \uff08' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + '\uff09';
+        const toneColor = { ok: '#2f7d32', new: '#2b6cb0', warn: '#b7791f', error: '#c53030' };
+        text.style.color = toneColor[r.tone] || '#666';
+        resultBox.appendChild(text);
+        if (r.downloadUrl) {
+          const go = document.createElement('a');
+          go.href = r.downloadUrl;
+          go.target = '_blank';
+          go.rel = 'noopener';
+          go.textContent = ' \u5347\u7ea7';
+          go.style.cssText = 'color:#2b6cb0;text-decoration:underline;';
+          resultBox.appendChild(go);
+        }
+        if (r.fallbacks && r.fallbacks.length) {
+          r.fallbacks.forEach((f) => {
+            const a = document.createElement('a');
+            a.href = f.url;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = '\u5907\u7528\uff1a' + f.label + '  ';
+            a.style.cssText = 'display:inline-block;margin-top:3px;margin-right:8px;color:#2b6cb0;';
+            resultBox.appendChild(a);
+          });
+        }
+      };
+
+      btn.addEventListener('click', () => {
+        if (updateCheckInFlight) return;
+        updateCheckInFlight = true;
+        btn.disabled = true;
+        const prev = btn.textContent;
+        btn.textContent = '\u68c0\u67e5\u4e2d\u2026';
+        checkForScriptUpdate().then((result) => {
+          const shown = formatUpdateCheck(result);
+          render(shown);
+          btn.disabled = false;
+          btn.textContent = prev;
+        });
+      });
+
+      foot.appendChild(row);
     }
 
     function setDiagnosticNote(text) {

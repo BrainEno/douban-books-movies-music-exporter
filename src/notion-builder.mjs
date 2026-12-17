@@ -79,7 +79,43 @@ export function toNumberOrEmpty(value) {
   return Number.isFinite(n) ? n : '';
 }
 
+/**
+ * 日期列 → Notion Date 属性认得的写法。
+ *
+ * 第 12 轮真机发现的缺陷：这个函数以前返回的是 **裸日期**（`2017-11-16`）甚至
+ * **半年 / 整年**（`2011-03`、`2017`），而 Notion 把 CSV 列的 Date 属性建成之后，
+ * 这些值一个都没落进去 —— 用户表里的 `标记日期` 整列为 null（CSV 侧 343/343 有值）。
+ * 静默丢一整列比"少几个字段"严重得多：日期恰恰是最想拿来排序、筛时间段的维度。
+ *
+ * 现在统一输出 Notion **自己导出 CSV 时用的形状**：`YYYY-MM-DDT00:00:00.000Z`。
+ * 只精确到月的（豆瓣偶尔给 `2011-03`）补 01 日 —— Date 属性没有"仅月份"这一档；
+ * 只精确到年的**不进 Date 列**（交空），因为补成 01-01 等于凭空造一个精确到日的假日期，
+ * 而年份信息本来就在 `出版年份` / `年份` 列里。拿不出"年+月"的一律交空。
+ */
 export function toIsoDateOrEmpty(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  // 三种分隔符都要吃：详情页给 `2011-03-18`，豆瓣也写 `2011/3/18` 与 `2011年3月18日`
+  //（书页初版日期、影视上映日期都见过）。只认一种 = 那些条目的日期列静默变空。
+  const m = raw.match(/(\d{4})\s*[-/.年]\s*(\d{1,2})?(?:\s*[-/.月]\s*(\d{1,2}))?/);
+  if (!m) return '';
+  const year = m[1];
+  const month = m[2] ? pad(m[2]) : '';
+  const day = m[3] ? pad(m[3]) : '';
+  // 只有年份的不进 Date 列：Notion 的日期没有"仅年份"粒度，补成 01-01 就是在造一个
+  // 看起来精确到日的假日期。那一年的信息本来就在 出版年份 / 年份 列里，不必两写。
+  if (!month) return '';
+  if (month && (Number(month) < 1 || Number(month) > 12)) return '';
+  if (day && (Number(day) < 1 || Number(day) > 31)) return '';
+  return `${year}-${month || '01'}-${day || '01'}T00:00:00.000Z`;
+}
+
+/**
+ * Markdown frontmatter / Obsidian 用的日期：**保持原样精度**（`2023-05-06`、`2011-03`、`2017`）。
+ * 与 toIsoDateOrEmpty 的分工：那边服务 Notion 的 Date 属性（必须补到日、带时间形状），
+ * 这边服务文本型 YAML，写进 `T00:00:00.000Z` 会让 Obsidian 不再把它当日期。
+ */
+export function toPlainDateOrEmpty(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
   const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -208,7 +244,10 @@ export function buildDiaryPageFiles(items, options = {}) {
     const title = String(item.title || item.activityLabel || '未命名');
     const slug = safePageBase(title);
     const id = String(item.subjectId || item.broadcastId || item.link || slug).slice(-14);
-    const published = toIsoDateOrEmpty(item.publishedAt || item.dateText);
+    // 这里**不能**用 Notion 那套带 T00:00:00.000Z 的形状：Obsidian / Dataview 认的是
+    // `published_at: 2023-05-06`，加了时间后缀反而读不出日期类型。两份交付各有各的下游，
+    // 所以各用各的归一函数（第 12 轮：Notion 侧改 ISO 时特意没有顺手改这里）。
+    const published = toPlainDateOrEmpty(item.publishedAt || item.dateText);
     const front = [
       '---',
       `title: ${yaml(title)}`,

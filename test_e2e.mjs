@@ -255,6 +255,27 @@ function panelFormatLabels(w) {
   return sel ? [...sel.querySelectorAll('option')].map((o) => o.textContent.trim()) : [];
 }
 
+/**
+ * 第 12 轮 T2：面板上的"版本 + 更新通道"那一行的可见状态。
+ * 断言只看用户真正能读到的东西（文案、按钮、链接），不看内部变量。
+ */
+function updateRowSnapshot(w) {
+  const row = w.document.querySelector('[data-dbx-update-row]');
+  if (!row) return null;
+  const status = row.querySelector('[data-dbx-update-status]');
+  const result = row.querySelector('[data-dbx-update-result]');
+  const btn = row.querySelector('#douban-update-check-button');
+  return {
+    text: (status ? status.textContent : '').replace(/\s+/g, ' ').trim(),
+    title: status ? status.getAttribute('title') || '' : '',
+    result: (result ? result.textContent : '').replace(/\s+/g, ' ').trim(),
+    resultShown: Boolean(result && result.style.display !== 'none'),
+    hasCheckButton: Boolean(btn),
+    buttonDisabled: btn ? Boolean(btn.disabled) : null,
+    links: [...row.querySelectorAll('a')].map((a) => a.getAttribute('href')),
+  };
+}
+
 async function runBrowserExport({
   url,
   listHtml,
@@ -272,6 +293,7 @@ async function runBrowserExport({
   timerClampMs = null, // 把 >timerClampMs 的 setTimeout 延迟压到 1ms：让 100 篇这类大负载跑得动
   dialogPlan = [], // [{key, heading:/…/, label:/…/, uncheck:/…/, check:/…/}]：一键备份这类新增弹窗的推进步骤
   dispatchBeforeUnload = false, // 收尾时派发 beforeunload，用于验证 Blob URL 是否被可靠释放
+  gmInfo = null, // 注入 GM_info（模拟"从链接安装" vs "粘贴新建"两种安装形状）
 }) {
   const virtualConsole = new VirtualConsole(); // 静默 jsdom 的 "Not implemented: navigation" 等噪音
   const dom = new JSDOM(listHtml, {
@@ -373,6 +395,9 @@ async function runBrowserExport({
   };
   w.GM_getValue = (_k, d) => d;
   w.GM_setValue = () => {};
+  // 管理器记录的元数据：不注入就等于"粘贴新建"（没有 updateURL），
+  // 注入后等于"从 .user.js 链接安装"（有更新源）——第 12 轮的两种真实处境。
+  if (gmInfo) w.GM_info = gmInfo;
 
   try {
     w.eval(SCRIPT_SOURCE);
@@ -581,6 +606,7 @@ async function runBrowserExport({
     // 第 7 轮：方案条要在真实面板上被断言。E2E.66 那类 probe 是"现场点按钮"，
     // 而方案条是常驻的一行，收进 run 结果比塞进某个探针回调更清楚。
     profileBar: panelProfileBar(w),
+    updateRow: updateRowSnapshot(w),
     panelText: ((w.document.getElementById('douban-media-export-panel-body') || {}).textContent || '').replace(/\s+/g, ' '),
     dialogOpen: Boolean(w.document.querySelector('[role="dialog"]')),
     // 面板"导出格式"下拉的声明（P1-2：README 承诺可以只导出 Excel XLSX，需与实际选项一致）
@@ -3861,6 +3887,126 @@ await test('E2E.88 字段记忆来自别的媒体时，交付层按类别补齐�
   const bookHeader = zipEntryText(parsed, bookCsv).split('\r\n')[0];
   assert.ok(!bookHeader.includes('广播ID') && !bookHeader.includes('转播来源'), `书表被污染：${bookHeader}`);
   assert.match(readme, /字段列/, 'README 要说明这次按类别重新对过账');
+});
+
+// ============================================================
+// 第 12 轮 T2：面板上的版本 / 更新通道行 E2E.89
+//
+// 用户报"每次发布都要手动重装"，而我们能区分他走的是哪条安装路径吗？
+// 只有面板自己说清楚才行。所以这三条断言盯的是**用户能读到的文案**：
+//   ① 装了但没绑更新源 → 必须直说"不会自动更新"并给出重装链接；
+//   ② 查到新版 → 给出可点的升级链接，且不许自己改代码；
+//   ③ 检查失败 → 必须说"失败"，绝不允许显示成"已是最新"。
+// ============================================================
+
+const UPDATE_META_HOST = 'raw.githubusercontent.com';
+const UPDATE_NEW_META = [
+  '// ==UserScript==',
+  '// @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）',
+  '// @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter',
+  '// @version      9.9.9',
+  '// @grant        GM_xmlhttpRequest',
+  '// ==/UserScript==',
+].join('\n');
+const UPDATE_SAME_META = UPDATE_NEW_META.replace('9.9.9', '2.5.0');
+
+async function bootUpdateRow({ routes, gmInfo }) {
+  let clicked = false;
+  let after = null;
+  const run = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes,
+    formats: [],
+    budgetMs: 2600,
+    autoDriveModals: false,
+    gmInfo,
+    probe: (w) => {
+      const row = w.document.querySelector('[data-dbx-update-row]');
+      const btn = row && row.querySelector('#douban-update-check-button');
+      if (!clicked && btn && !btn.disabled) {
+        clicked = true;
+        btn.click();
+        return { step: 'click' };
+      }
+      if (clicked && !after) {
+        const snap = updateRowSnapshot(w);
+        if (snap && snap.resultShown && snap.result) after = snap;
+      }
+      return null;
+    },
+  });
+  return { before: run.updateRow, after, clickedFlag: clicked };
+}
+
+let sUpdPaste, sUpdOfficial, sUpdCurrent;
+try {
+  // ① 粘贴新建：GM_info 里没有 updateURL/downloadURL，且更新源拉不到（没有夹具 → onerror）
+  sUpdPaste = await bootUpdateRow({ routes: {}, gmInfo: { script: { version: '2.5.0', name: '豆瓣个人资料备份' } } });
+  // ② 从 .user.js 链接安装：绑定了官方 .meta.js，线上有 9.9.9
+  sUpdOfficial = await bootUpdateRow({
+    routes: { [`${UPDATE_META_HOST}/BrainEno`]: UPDATE_NEW_META },
+    gmInfo: {
+      script: {
+        version: '2.5.0',
+        updateURL: `https://${UPDATE_META_HOST}/BrainEno/douban-books-movies-music-exporter/main/script.meta.js`,
+        downloadURL: `https://${UPDATE_META_HOST}/BrainEno/douban-books-movies-music-exporter/main/script.user.js`,
+      },
+    },
+  });
+  // ③ 已是最新
+  sUpdCurrent = await bootUpdateRow({
+    routes: { [`${UPDATE_META_HOST}/BrainEno`]: UPDATE_SAME_META },
+    gmInfo: {
+      script: {
+        version: '2.5.0',
+        updateURL: `https://${UPDATE_META_HOST}/BrainEno/douban-books-movies-music-exporter/main/script.meta.js`,
+        downloadURL: `https://${UPDATE_META_HOST}/BrainEno/douban-books-movies-music-exporter/main/script.user.js`,
+      },
+    },
+  });
+} catch (err) {
+  assert.fail(`更新通道场景未能启动：${err && err.message}`);
+}
+
+await test('E2E.89 面板显示版本号；粘贴安装被如实标为"不会自动更新"并给出重装链接', () => {
+  const row = sUpdPaste.before;
+  assert.ok(row, '面板上必须有版本/更新通道那一行（用户判断自己要不要重装全靠它）');
+  assert.match(row.text, /v2\.5\.0/, `行首要带当前版本号，实际：${row.text}`);
+  assert.match(row.text, /粘贴|不会自动更新/, `粘贴安装要说清后果，实际：${row.text}`);
+  assert.ok(row.hasCheckButton, '要有「检查更新」入口');
+  assert.ok(
+    row.links.some((h) => /script\.user\.js$/.test(h || '')),
+    `要说"怎么变成能自动更新"，得给 .user.js 链接，实际：${JSON.stringify(row.links)}`
+  );
+  // 检查失败（这条路径没有更新源、也拉不到 meta）：不许伪装成"已是最新"
+  const after = sUpdPaste.after;
+  assert.ok(after && after.result, `点「检查更新」后要有结果文案，实际探针：${JSON.stringify(sUpdPaste.clickedFlag)}`);
+  assert.match(after.result, /检查更新失败/);
+  assert.ok(!/^已是最新/.test(after.result) && !/已是最新版/.test(after.result.replace(/不代表已是最新/g, '')),
+    `失败不能写成"已是最新"：${after.result}`);
+  assert.ok(after.links.length >= 1, `失败时要给备用地址，实际：${JSON.stringify(after.links)}`);
+});
+
+await test('E2E.89b 官方通道查到新版：给出可点的 .user.js 升级链接（不自己改代码）', () => {
+  const row = sUpdOfficial.before;
+  assert.ok(row && /GitHub/.test(row.text), `官方 raw 安装应显示已绑定 GitHub 更新源，实际：${row && row.text}`);
+  const after = sUpdOfficial.after;
+  assert.ok(after && after.result, '应有检查结果');
+  assert.match(after.result, /发现新版 v9\.9\.9/, after.result);
+  assert.match(after.result, /管理器/, '要说清"由管理器完成安装"，我们不静默替换代码');
+  assert.ok(
+    after.links.some((h) => /script\.user\.js$/.test(h || '')),
+    `升级链接必须指向 .user.js，实际：${JSON.stringify(after.links)}`
+  );
+});
+
+await test('E2E.89c 线上版本与本机一致时明确说"已是最新"（且不是靠沉默糊过去）', () => {
+  const after = sUpdCurrent.after;
+  assert.ok(after && after.result, '应有检查结果');
+  assert.match(after.result, /已是最新版/, after.result);
+  assert.ok(!sUpdCurrent.before.links.length || sUpdCurrent.before.links.every((h) => !/粘贴/.test(h || '')),
+    '已绑定更新源的安装不该再出现"改用官方链接重装"的提示');
 });
 
 // ============================================================
