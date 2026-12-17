@@ -20,6 +20,8 @@ import { TIME_FILTER_MODES } from './time-filter.mjs';
 import {
   summarizeFetchStatuses,
   summarizeDetailStatuses,
+  isDetailEnrichable,
+  classifyFetchFailure,
   fetchStatusNote,
   formatFetchSummary,
 } from './fetch-status.mjs';
@@ -80,10 +82,17 @@ const TASK_DEFS = Object.freeze(
     ]),
 );
 
-/** 翻页硬上限：豆瓣的"下一页"链接在末页偶尔会指回自己，没有这道闸就是死循环 */
-export const BACKUP_MAX_PAGES_PER_TASK = 120;
-/** 单任务条数软上限（120 页 × 每页 ~30 条 = 3600），超限也要停并写进清单 */
-export const BACKUP_MAX_ITEMS_PER_TASK = 3600;
+/**
+ * 单轮翻页上限：豆瓣的"下一页"链接在末页偶尔会指回自己，没有这道闸就是死循环。
+ *
+ * 这道闸的口径是**本轮**，不是"这个任务的整个生命周期"：真机上有人 3,140 条广播
+ * （约 157 页），旧值 120 一旦撞上，存档里的累计页数就永远 >= 上限，
+ * 之后每跑一轮只多翻一页、下一轮又立刻被上限截住——用户看到的是"广播永远备不完"。
+ * 累计页数仍然保留在 task.pages 里（清单要用），本轮增量由 pagesAtStart 扣出来。
+ */
+export const BACKUP_MAX_PAGES_PER_TASK = 300;
+/** 单任务条数软上限（同样按**本轮**算：累计条数早就越过这道线的账号不该被永久卡住） */
+export const BACKUP_MAX_ITEMS_PER_TASK = 6000;
 
 /**
  * 生成任务表。
@@ -105,6 +114,12 @@ export function buildBackupTasks(options = {}) {
     status: 'pending',
     pages: 0,
     items: 0,
+    // 本轮增量（上限判定用）：跨轮续跑时 pages/items 是累计值，拿它们比上限会把
+    // 第二次以后的每一轮都立刻截停（真机：广播永远停在 120 页）
+    runPages: 0,
+    runItems: 0,
+    maxPages: Number(options.maxPages) || BACKUP_MAX_PAGES_PER_TASK,
+    maxItems: Number(options.maxItems) || BACKUP_MAX_ITEMS_PER_TASK,
     added: 0,
     duplicates: 0,
     failedPages: 0,
@@ -144,13 +159,28 @@ export function buildBackupTaskUrl(task, people, start = 0) {
  */
 export function nextBackupPage({ task, nextHref, visitedUrls, pageItems, totalItems }) {
   const visited = new Set(visitedUrls || []);
-  const pageCount = Number(task.pages) || 0;
+  // 上限只看**本轮**翻了多少页 / 抓了多少条。老存档没有 runPages 时退回累计值，
+  // 宁可保守（照旧判 partial）也不要让一个已经跑了几百页的任务突然变成"上不封顶"。
+  const pageCount = Number.isFinite(Number(task.runPages)) && task.runPages !== undefined && task.runPages !== null
+    ? Number(task.runPages)
+    : Number(task.pages) || 0;
   const collected = Number(totalItems) || 0;
-  if (pageCount >= BACKUP_MAX_PAGES_PER_TASK) {
-    return { next: null, stop: true, reason: `达到单任务页数上限 ${BACKUP_MAX_PAGES_PER_TASK}` };
+  const itemsThisRun = task.runItems !== undefined && task.runItems !== null ? Number(task.runItems) || 0 : collected;
+  const maxPages = Number(task.maxPages) || BACKUP_MAX_PAGES_PER_TASK;
+  const maxItems = Number(task.maxItems) || BACKUP_MAX_ITEMS_PER_TASK;
+  if (pageCount >= maxPages) {
+    return {
+      next: null,
+      stop: true,
+      reason: `本轮已翻满 ${pageCount} 页（单轮上限 ${maxPages} 页），这一档可能还没备完：再点一次「一键全量备份」会从下一页接着抓，已抓到的条目不会重抓`,
+    };
   }
-  if (collected >= BACKUP_MAX_ITEMS_PER_TASK) {
-    return { next: null, stop: true, reason: `达到单任务条数上限 ${BACKUP_MAX_ITEMS_PER_TASK}` };
+  if (itemsThisRun >= maxItems) {
+    return {
+      next: null,
+      stop: true,
+      reason: `本轮已抓满 ${itemsThisRun} 条（单轮条数上限 ${maxItems}），这一档可能还没备完：再跑一次会从断点继续`,
+    };
   }
   const href = String(nextHref || '').trim();
   if (!href) return { next: null, stop: true, reason: '没有下一页链接（已到末页）' };
@@ -196,6 +226,9 @@ export function recordBackupPage(task, { url, items, added = 0, duplicates = 0, 
   task.pages = (Number(task.pages) || 0) + 1;
   const count = Array.isArray(items) ? items.length : 0;
   task.items = (Number(task.items) || 0) + count;
+  // 本轮增量（上限判定只看这个，不看累计值；见 BACKUP_MAX_PAGES_PER_TASK 的注释）
+  task.runPages = (Number(task.runPages) || 0) + 1;
+  task.runItems = (Number(task.runItems) || 0) + count;
   task.added = (Number(task.added) || 0) + Number(added || 0);
   task.duplicates = (Number(task.duplicates) || 0) + Number(duplicates || 0);
   if (error) {
@@ -231,7 +264,10 @@ export function backupTaskOutcome(task) {
   // 实际一个条目都没有（第 6 轮 E2E.61 第一次跑就撞出来了）。
   if (items === 0 && failedPages >= pages) return failedPages ? 'failed' : 'partial';
   if (failedPages > 0) return 'partial';
-  if (pages >= BACKUP_MAX_PAGES_PER_TASK || items >= BACKUP_MAX_ITEMS_PER_TASK) return 'partial';
+  // 与 nextBackupPage 同口径：只看本轮增量撞没撞上上限（撞上了=没备完，要进清单）
+  const runPages = task.runPages === undefined || task.runPages === null ? pages : Number(task.runPages) || 0;
+  const runItems = task.runItems === undefined || task.runItems === null ? items : Number(task.runItems) || 0;
+  if (runPages >= (Number(task.maxPages) || BACKUP_MAX_PAGES_PER_TASK) || runItems >= (Number(task.maxItems) || BACKUP_MAX_ITEMS_PER_TASK)) return 'partial';
   // 抓到了页面、每页都没报错、却一条条目都没有：**这是"这个状态本来就是空的"**，不是失败。
   // 第 10 轮 §一 把收藏状态做成三档以后这种组合很常见（很多人根本没有"在听"的专辑），
   // 判成 failed 会让用户去重跑一个本来就没东西的状态，也会让清单谎称"备份不完整"。
@@ -306,6 +342,10 @@ export function buildBackupManifest(input = {}) {
     fetchByMediaType[media] = { ...acc.counts, total: acc.total, successRate: acc.successRate, note: fetchStatusNote(acc) };
   }
   const undatedItems = items.filter((i) => i && !i.publishedAt && (i.media === 'broadcast' || i.media === 'note')).length;
+  // 失败里分出"重抓能补回来"与"原帖已经没了"。真机证据：totals.fetchFailed=90 全是广播的
+  // 已删除/仅作者可见条目，而清单只有这一个数字 → 用户会为一堆根本抓不回来的帖子反复重跑。
+  const failedItemsList = items.filter((i) => i && i.fetchStatus === 'failed');
+  const permanentFailures = failedItemsList.filter((i) => classifyFetchFailure(i) === 'permanent').length;
   return {
     kind: 'douban-personal-export',
     manifestVersion: 1,
@@ -326,6 +366,13 @@ export function buildBackupManifest(input = {}) {
       // 用户核对"我的书到底备了没"时不该自己去猜 books/ 是什么
       byDir: input.countsByDir || {},
       fetchFailed: failedItems,
+      // 同一批失败按"能不能靠重跑补回来"拆开：permanent 条数不是没备完，是原帖没了
+      // 抓不到内容、但**重跑也带不回来**的条数（原帖已删/仅作者可见/空壳）
+      unreadable: permanentFailures,
+      fetchFailedKinds: {
+        permanent: permanentFailures,
+        retryable: failedItemsList.length - permanentFailures,
+      },
       undated: undatedItems,
     },
     // 详情页补抓的账：五值互斥计数 + 成功率 + 一句人话说明
@@ -343,11 +390,32 @@ export function buildBackupManifest(input = {}) {
     },
     // 本轮是否根本没补详情页。写进清单是为了让"为什么这些列是空的"有权威答案，
     // 而不是半年后靠猜（任务书 §七-3）。
+    // 日记 / 广播的内容账（它们不走 subject 详情页，所以 fetchStatus 那本账里没有它们；
+    // 但 totals.fetchFailed 是把它们算进去的——真机上 90 条"失败"全是广播的原帖不可访问，
+    // 全靠这一段才能看出"这不是抓取坏了"）
+    contentFetch: (() => {
+      const rows = (input.items || []).filter((i) => i && !isDetailEnrichable(i));
+      if (!rows.length) return null;
+      const acc = summarizeFetchStatuses(rows);
+      return {
+        scope: 'content-direct',
+        counts: acc.counts,
+        total: acc.total,
+        failureKinds: acc.failureKinds,
+        topFailureReasons: acc.topReasons.map(([reason, count]) => ({ reason, count })),
+        note: fetchStatusNote(acc),
+      };
+    })(),
     enrichment: input.enrichment || null,
     dedupe: input.dedupe || null,
     // 收藏状态的两道筛选（第 10 轮 §一）：抓取时选了哪些状态、交付时又筛了哪些。
     // 没有这一段，半年后打开 zip 无法分辨"书籍 CSV 里没有在读"是**当时没勾**还是**抓漏了**。
     statusFilter: normalizeStatusFilterStamp(input.statusFilter),
+    // 字段对账：方案是在别的媒体场景下建的时，这一类别真正有的专属列有没有被补回来。
+    // 没有这一段，用户只能自己发现"广播表怎么没有广播ID"，然后怀疑脚本偷了他的数据。
+    fieldAudit: input.fieldAudit || null,
+    // 计数对账：parsed / stored / delivered 三段差额分开列，让"少掉的行去哪了"有权威答案
+    countAudit: buildBackupCountAudit(tasks, input.countsByDir || {}),
     tasks: tasks.map((t) => ({
       key: t.key,
       label: t.label,
@@ -363,6 +431,12 @@ export function buildBackupManifest(input = {}) {
       status: t.status,
       pages: Number(t.pages) || 0,
       items: Number(t.items) || 0,
+      // 累计 vs 本轮：续跑第 N 次的清单要能说明"这轮只新翻了 12 页"，
+      // 而不是让人以为 300 页是这一轮跑的
+      runPages: Number(t.runPages) || 0,
+      runItems: Number(t.runItems) || 0,
+      maxPages: Number(t.maxPages) || BACKUP_MAX_PAGES_PER_TASK,
+      maxItems: Number(t.maxItems) || BACKUP_MAX_ITEMS_PER_TASK,
       added: Number(t.added) || 0,
       duplicates: Number(t.duplicates) || 0,
       failedPages: Number(t.failedPages) || 0,
@@ -383,7 +457,10 @@ export function buildBackupManifest(input = {}) {
     // 旧写法只盯 failed/partial/skipped，于是"11 档里只备了 3 档"的清单会自称完整备份，
     // 用户拿到的 zip 少了一大截却没有任何地方说破（第 10 轮自查发现）。
     repackOnly: input.repackOnly === true,
-    incomplete: tasks.some((t) => t.status !== 'done') || failedItems > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
+    // 失败项里**只有还能靠重跑补回来的**才算"没备完"：原帖已删除 / 仅作者可见的条目
+    // 无论重跑多少次都是同一个结果，把它们算进 incomplete 等于永久挂着一条"⚠ 不是完整备份"，
+    // 用户反而看不见真正没跑完的那一档（真机 90 条广播失败全属此类）。
+    incomplete: tasks.some((t) => t.status !== 'done') || (failedItemsList.length - permanentFailures) > 0 || fetchAccounting.counts.pending > 0 || fetchAccounting.counts.running > 0,
     warnings: input.errors || [],
     files: [],
   };
@@ -527,7 +604,10 @@ export function buildBackupReadme(manifest) {
         : t.emptyConfirmed || (t.status === 'done' && !t.items)
           ? ' — 该收藏状态下没有条目（不是抓取失败）'
           : '';
-    lines.push(`  ${t.label}：${t.status}（${t.items} 条 / ${t.pages} 页）${t.error ? ` — ${t.error}` : ''}${t.stoppedBy ? ` — 停止原因：${t.stoppedBy}` : ''}${tail}`);
+    // 续跑过多轮时"累计"与"本轮"必须分开写：只报累计会让第二轮看起来又翻了几百页，
+    // 用户没法判断这次到底新抓了多少
+    const round = t.runItems && t.runItems !== t.items ? `（本轮 +${t.runItems} 条 / ${t.runPages} 页）` : '';
+    lines.push(`  ${t.label}：${t.status}（${t.items} 条 / ${t.pages} 页）${round}${t.error ? ` — ${t.error}` : ''}${t.stoppedBy ? ` — 停止原因：${t.stoppedBy}` : ''}${tail}`);
   }
   const acct = manifest.fetchStatus;
   if (acct) {
@@ -543,6 +623,22 @@ export function buildBackupReadme(manifest) {
     }
     lines.push('');
   }
+  if (manifest.contentFetch) {
+    const cf = manifest.contentFetch;
+    lines.push('内容抓取（日记 / 广播：正文来自列表页或各自的分享页，不走书影音详情页）');
+    lines.push(`  共 ${cf.total} 行：有内容 ${cf.counts.completed} / 抓不到 ${cf.counts.failed} / 其它 ${cf.counts.pending + cf.counts.running + cf.counts.skipped + cf.counts.unknown}`);
+    if (cf.failureKinds) {
+      if (cf.failureKinds.permanent) {
+        lines.push(`  其中 ${cf.failureKinds.permanent} 条是原帖已删除 / 仅作者本人可见 / 本来就是空壳：重跑也拿不回来，不必为此重抓`);
+      }
+      if (cf.failureKinds.retryable) {
+        lines.push(`  可以再抓一次的有 ${cf.failureKinds.retryable} 条（网络/风控/解析问题），详见「抓取错误」列`);
+      }
+    }
+    for (const r of cf.topFailureReasons || []) lines.push(`    · ${r.count} × ${r.reason}`);
+    if (cf.note) lines.push(`  说明：${cf.note}`);
+    lines.push('');
+  }
   if (manifest.enrichment && manifest.enrichment.enabled === false) {
     lines.push(`注意：本轮按选择**没有请求详情页**（原因：${manifest.enrichment.reason || '未勾选补抓'}）。`);
     lines.push('     所以「作者 / 出版社 / ISBN / 国家 / 评分 / 封面 / 摘要」等元数据为空是预期行为，不是抓取失败。');
@@ -554,6 +650,44 @@ export function buildBackupReadme(manifest) {
     lines.push('去重与冲突');
     lines.push(`  同 ID 合并 ${d.mergedCount} 次；同名不同 ID 保留 ${d.sameTitleGroups} 组；待人工裁定 ${d.conflicts} 项（详见 reports/dedupe-report.md）`);
     lines.push('');
+  }
+  // 计数对账（真机 2026-12-17：广播任务写着 1304 条、CSV 只有 1301 行，包内没人解释这 3 条）
+  // "读不到的内容"要单独说，而且要说清重跑没用：真机上 90 条广播全是这一类，
+  // 而旧措辞叫用户"重新运行只补这些条目"——那是让人白等一小时假承诺。
+  if (manifest.totals && manifest.totals.unreadable) {
+    lines.push(`有 ${manifest.totals.unreadable} 条抓不到内容：原帖已被删除 / 仅作者本人可见 / 帖子本来就是空壳`);
+    lines.push('     （逐条见表格的「抓取错误」与「可见性」列）。这部分不是脚本没抓好，重跑也不会带回内容；');
+    lines.push('     真要留档只能回豆瓣原页手工复制，或直接以本包 JSON 里的链接为准。');
+    lines.push('');
+  }
+  const ca = manifest.countAudit;
+  if (ca && (ca.storedVsParsed.length || ca.storedVsDelivered.length)) {
+    lines.push('计数对账');
+    for (const row of ca.rows) {
+      if (row.parsed === row.stored && !row.storedMinusDelivered) continue;
+      const bits = [`解析 ${row.parsed}`, `入库 ${row.stored}`];
+      if (row.delivered !== null) bits.push(`本次交付 ${row.delivered}`);
+      lines.push(`  ${row.dir}：${bits.join(' → ')}`);
+      if (row.parsedMinusStored) {
+        lines.push(`    解析与入库差 ${row.parsedMinusStored} 条：翻页重叠的同 ID 条目（豆瓣会把上一批末尾再给一次），已去重，不是丢数据`);
+      }
+      if (row.unaccounted) {
+        lines.push(`    ⚠ 有 ${row.unaccounted} 条既没入库也没被记成重复，请看 ${row.dir}/data/*.json 核对`);
+      }
+      if (row.storedMinusDelivered) {
+        lines.push(`    入库与交付差 ${row.storedMinusDelivered} 条：本次的同 ID 合并与收藏状态筛选（条目仍在存档里，换一种筛选可再导）`);
+      }
+    }
+    lines.push('');
+  }
+  if (manifest.fieldAudit) {
+    const text = describeFieldAudit(manifest.fieldAudit);
+    if (text) {
+      lines.push('字段列');
+      lines.push(`  导出方案是在别的媒体页面建的，列是按本次内容逐类别重新对账的：${text}`);
+      lines.push('  明细见 MANIFEST.json 的 fieldAudit；没被补回的列仍然完整存在 data/*.json 里。');
+      lines.push('');
+    }
   }
   const sf = manifest.statusFilter;
   if (manifest.repackOnly || (sf && (sf.fetch || sf.export))) {
@@ -717,6 +851,11 @@ export function restoreBackupTasks(storedTasks, options = {}) {
       status: old.status || task.status,
       pages: Number(old.pages) || 0,
       items: Number(old.items) || 0,
+      // 本轮计数一律清零：续跑要拿到一整轮的新预算（累计值照旧保留，清单要用）
+      runPages: 0,
+      runItems: 0,
+      maxPages: task.maxPages,
+      maxItems: task.maxItems,
       added: Number(old.added) || 0,
       duplicates: Number(old.duplicates) || 0,
       failedPages: Number(old.failedPages) || 0,
@@ -786,6 +925,71 @@ export const BACKUP_GROUP_DIRS = Object.freeze([
   ['note', 'notes'],
   ['broadcast', 'broadcasts'],
 ]);
+
+/**
+ * 计数对账（真机证据 2026-12-17：任务记 1304 条、包内只有 1301 行，差额没写在任何地方）。
+ *
+ * 一条广播从页面到 CSV 要过三道手，每一道都可能让数字变小，而它们**不是同一件事**：
+ *   parsed    解析到的条目数（recordBackupPage 记的 items：每页解析出多少条）
+ *   stored    真正进本地存档的条数（added：跨页重复的 data-sid 被丢掉）
+ *   delivered 本次交付 CSV 的行数（交付阶段的同 ID 合并 + 收藏状态筛选还会再减）
+ * 只看其中一个就会误判：parsed > stored 是**翻页重叠**（正常去重），
+ * stored > delivered 是**这次没要**（筛选/合并），两者都不等于"脚本弄丢了我的数据"。
+ * 所以这里把三段差额分开列出来，让 MANIFEST 能自证"少掉的行去哪了"。
+ *
+ * @param {object[]} tasks 已记账的任务表
+ * @param {Record<string,number>} countsByDir 交付时每个类别目录的行数
+ * @returns {{rows:object[], storedVsParsed:number[], storedVsDelivered:number[]}}
+ */
+export function buildBackupCountAudit(tasks = [], countsByDir = {}) {
+  const dirByMedia = new Map(BACKUP_GROUP_DIRS);
+  const acc = {};
+  for (const task of tasks || []) {
+    const media = String(task.media || (task.kind === 'note' ? 'note' : task.kind === 'broadcast' ? 'broadcast' : ''));
+    if (!media) continue;
+    const dir = dirByMedia.get(media) || media;
+    const row = acc[dir] || (acc[dir] = { dir, media, labels: [], parsed: 0, stored: 0, duplicates: 0, failedPages: 0, pages: 0 });
+    row.labels.push(task.label || task.key);
+    row.parsed += Number(task.items) || 0;
+    row.stored += Number(task.added) || 0;
+    row.duplicates += Number(task.duplicates) || 0;
+    row.failedPages += Number(task.failedPages) || 0;
+    row.pages += Number(task.pages) || 0;
+  }
+  const rows = [];
+  const storedVsParsed = [];
+  const storedVsDelivered = [];
+  for (const row of Object.values(acc)) {
+    const hasDelivered = Object.prototype.hasOwnProperty.call(countsByDir || {}, row.dir);
+    row.delivered = hasDelivered ? Number(countsByDir[row.dir]) || 0 : null;
+    row.parsedMinusStored = row.parsed - row.stored;
+    row.storedMinusDelivered = row.delivered === null ? null : row.stored - row.delivered;
+    // parsed 与 stored 的差额应当**恰好**等于去重数；对不上就是有一批条目既没入库也没被记成重复
+    row.unaccounted = row.parsed - row.stored - row.duplicates;
+    if (row.parsed !== row.stored) storedVsParsed.push(row);
+    if (row.storedMinusDelivered) storedVsDelivered.push(row);
+    rows.push(row);
+  }
+  rows.sort((a, b) => a.dir.localeCompare(b.dir));
+  return { rows, storedVsParsed, storedVsDelivered };
+}
+
+/** 字段对账结果 → 一句人话（清单、README、浮层共用，避免三处各写一套措辞） */
+export function describeFieldAudit(fieldAudit) {
+  const parts = [];
+  for (const [group, audit] of Object.entries(fieldAudit || {})) {
+    const filled = (audit.autoFilled || []).reduce((n, g) => n + (g.ids || []).length, 0);
+    const kept = (audit.keptEssentials || []).reduce((n, g) => n + (g.ids || []).length, 0);
+    const omitted = (audit.omitted || []).reduce((n, g) => n + (g.ids || []).length, 0);
+    const bits = [];
+    if (filled) bits.push(`补回 ${filled} 列`);
+    if (kept) bits.push(`保留正文/时间 ${kept} 列`);
+    if (omitted) bits.push(`按方案省略 ${omitted} 列`);
+    if (bits.length) parts.push(`${group}：${bits.join('、')}`);
+  }
+  return parts.join('；');
+}
+
 
 // ============================================================
 // 本地断点存档的可见性（第 6 轮补的闭环缺口）

@@ -36,6 +36,20 @@ npm run evidence:check -- <证据目录>   # 真机证据自检
 - **`MANIFEST.incomplete` 的判据是"有没有任务行不是 `done`"**，不是"有没有行看起来像失败"。
   第 10 轮自查就是在这里抓到谎报：撞墙/中途停止时后面的档停在 `pending`，旧判据不看它，
   于是缺了大半的包自称完整备份。加新状态时必须回头想这一位。
+  第 11 轮按真机证据补了第二半：**条目级失败要分能不能靠重跑补回来**。
+  `classifyFetchFailure()` 把 `failed` 判成 `permanent`（原帖已删/仅作者可见/空壳）或 `retryable`，
+  只有后者参与 `incomplete`；permanent 进 `totals.unreadable` 并在 README 里明说"重跑也没用"。
+  理由不是美学：真机那次 90 条"失败"全是 permanent，旧口径让包永远挂着"⚠ 不是完整备份"，
+  于是 `deliverBackup` 永远不清空存档，下一轮开始必定再弹一次续跑框——用户被劝着反复重跑
+  一个抓不回来的东西。（注意：这只解释"每轮都弹"；用户报告里"每页都弹"的成因尚未确认，别混着说。）
+- **翻页/条数上限只看"本轮"**（`task.runPages` / `task.runItems`，`pages`/`items` 仍是累计值）。
+  旧实现拿累计值比上限，于是撞上 120 页的账号之后每轮只多翻一页，"广播永远备不完"。
+  新增任何参与上限判定的字段都要同时进 `restoreBackupTasks()` 白名单并在续跑时清零。
+- **字段勾选按类别重新对账只有一个入口**：`src/export-pure.mjs` 的 `reconcileFieldsForGroup()`，
+  由 `deliverBackup` 在每个类别打包前调用。字段记忆的 pref 键（`...pref:fields`）**不分媒体**，
+  所以"在日记页勾的 30 列"会被原样套给广播——真机上就是这样丢了 `广播ID/动态类型/转播来源/关联条目`
+  这几种已经抓到的列。对话框那层的 `reconcileProfileFields()` 管不住这条路（记忆回填会绕过方案），
+  别再回到"只在 UI 里补一次"的写法。
 - **断点存档往返的字段是白名单**：`src/backup-plan.mjs` 的 `restoreBackupTasks()`。
   新增任何会影响判定的字段（例如 `emptyConfirmed`）必须显式加进白名单并补一条
   "存一遍再读一遍"的单测（R.1~R.6）——这段逻辑以前内联在油猴脚本里，所以没人发现它会丢字段。

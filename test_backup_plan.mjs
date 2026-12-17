@@ -39,6 +39,8 @@ import {
   archiveTypeLabel,
   describeArchives,
   archiveRowSummary,
+  buildBackupCountAudit,
+  describeFieldAudit,
 } from './src/backup-plan.mjs';
 import { utf8Bytes } from './src/zip-builder.mjs';
 
@@ -525,11 +527,15 @@ await test('G.5 任务行是完整快照（含 url/计数/停止原因/时间戳
   assert.ok(row.statusLabel, '清单行要有中文状态词');
   // 清单里每一行必须能被拿去核对 zip 内容：少一个字段（尤其 failedPages）
   // 就等于"这份备份声称自己完整，但没人能验证"
+  // 第 11 轮加的四位：runPages/runItems 是"本轮增量"，maxPages/maxItems 是当时生效的上限。
+  // 没有它们，续跑第 N 次的清单只有累计值，用户分不清这次到底新抓了多少、
+  // 也看不出"停在 120 页"是脚本的上限还是豆瓣真的到底了。
   assert.deepEqual(Object.keys(row).sort(), [
     'added', 'duplicates', 'error', 'failedPages', 'finishedAt', 'items', 'key', 'kind',
     'emptyConfirmed', 'label', 'media', 'mode', 'pages', 'startedAt', 'status', 'statusCode',
-    'statusLabel', 'stoppedBy', 'url',
+    'statusLabel', 'stoppedBy', 'url', 'runPages', 'runItems', 'maxPages', 'maxItems',
   ].sort());
+  assert.equal(row.maxPages, 300, '上限要写进清单：核对"这一档为什么停"不该去读源码');
 });
 
 await test('G.6 warnings 原样进清单（中断原因/类别失败都要留痕）', () => {
@@ -978,6 +984,125 @@ await test('R.6 有档没轮到（pending/running）：清单必须自称不完�
   const full = buildBackupManifest({ people: 'me', tasks: rows, items: [], repackOnly: true });
   assert.equal(full.repackOnly, true, '「直接打包上次的结果」要能在清单里查出来');
   assert.match(buildBackupReadme(full), /本轮没有抓取/, 'README 不许把 repack 写成"抓取时选择"');
+});
+
+
+console.log('\n--- M. 计数对账（真机 2026-12-17：任务 1304 条 / 包内 1301 行没人解释）---');
+
+await test('M.1 解析比入库多的部分归因到去重，且不谎称丢数据', () => {
+  const tasks = [{ media: 'broadcast', label: '广播', items: 1304, added: 1301, duplicates: 3, pages: 120 }];
+  const a = buildBackupCountAudit(tasks, { broadcasts: 1301 });
+  assert.equal(a.rows.length, 1);
+  const row = a.rows[0];
+  assert.deepEqual([row.parsed, row.stored, row.delivered], [1304, 1301, 1301]);
+  assert.equal(row.unaccounted, 0, '差额 3 条已被 duplicates 解释 = 没有来路不明的丢失');
+  assert.equal(a.storedVsParsed.length, 1, 'parsed != stored 要进对账结果');
+  assert.equal(a.storedVsDelivered.length, 0, '入库与交付一致，不该报这一项');
+});
+
+await test('M.2 来路不明的差额必须被点名（不能一句"已去重"糊过去）', () => {
+  const a = buildBackupCountAudit([{ media: 'note', label: '日记', items: 82, added: 80, duplicates: 1, pages: 4 }], { notes: 80 });
+  assert.equal(a.rows[0].unaccounted, 1, '82 = 80 入库 + 1 重复 → 还有 1 条没人解释');
+  const text = buildBackupReadme(buildBackupManifest({ tasks: [{ media: 'note', label: '日记', status: 'done', items: 82, added: 80, duplicates: 1, pages: 4 }], items: [], countsByDir: { notes: 80 } }));
+  assert.match(text, /既没入库也没被记成重复/);
+});
+
+await test('M.3 交付筛选造成的减少单独一栏：那是"这次没要"，不是"抓丢了"', () => {
+  const a = buildBackupCountAudit([{ media: 'book', label: '书籍 · 读过', items: 170, added: 170, duplicates: 0, pages: 6 }], { books: 158 });
+  assert.equal(a.rows[0].storedMinusDelivered, 12);
+  assert.equal(a.storedVsDelivered.length, 1);
+  assert.equal(a.storedVsParsed.length, 0, '解析与入库一致时不该报第一条那类差额');
+});
+
+await test('M.4 同一类别的三档任务合并成一行的账（book-wish/do/collect → books/）', () => {
+  const a = buildBackupCountAudit(
+    [
+      { media: 'book', label: '书籍 · 想读', items: 167, added: 167, duplicates: 0 },
+      { media: 'book', label: '书籍 · 在读', items: 6, added: 6, duplicates: 0 },
+      { media: 'book', label: '书籍 · 读过', items: 170, added: 170, duplicates: 0 },
+    ],
+    { books: 343 }
+  );
+  assert.equal(a.rows.length, 1);
+  assert.equal(a.rows[0].parsed, 343);
+  assert.equal(a.rows[0].delivered, 343);
+  assert.equal(a.rows[0].unaccounted, 0);
+});
+
+await test('M.5 清单带 countAudit，README 与清单同一份账（两处口径不能各写一套）', () => {
+  const m = buildBackupManifest({
+    tasks: [{ media: 'broadcast', label: '广播', status: 'partial', items: 1304, added: 1301, duplicates: 3, pages: 120 }],
+    items: [],
+    countsByDir: { broadcasts: 1301 },
+  });
+  assert.ok(m.countAudit, '清单必须有 countAudit');
+  assert.equal(m.countAudit.rows[0].parsed, 1304);
+  const text = buildBackupReadme(m);
+  assert.match(text, /计数对账/);
+  assert.match(text, /解析 1304 → 入库 1301 → 本次交付 1301/);
+  assert.match(text, /翻页重叠的同 ID 条目/);
+});
+
+await test('M.6 字段对账的话术：补了多少列、省略了多少列（清单/README/浮层共用）', () => {
+  assert.equal(
+    describeFieldAudit({ broadcast: { autoFilled: [{ ids: ['broadcastId', 'activityLabel', 'repost', 'subjectRef', 'visibility'] }] } }),
+    'broadcast：补回 5 列'
+  );
+  assert.equal(describeFieldAudit({ note: { omitted: [{ ids: ['tags', 'images'] }] } }), 'note：按方案省略 2 列');
+  assert.equal(describeFieldAudit({ book: {} }), '', '什么都没改就不该出一句话（别制造噪声）');
+});
+
+console.log('\n--- N. 单轮上限：续跑要拿到新预算（真机：广播永远停在 120 页）---');
+
+await test('N.1 上限只看本轮：累计 120 页的老存档第二次跑不会被立刻截停', () => {
+  const t = { url: 'https://www.douban.com/people/1/statuses?start=1200', pages: 120, items: 1304, runPages: 1, runItems: 11 };
+  const d = nextBackupPage({ task: t, nextHref: '?start=1210', visitedUrls: [], pageItems: [1], totalItems: 1315 });
+  assert.equal(d.stop, false, JSON.stringify(d));
+  assert.match(d.next, /start=1210/);
+});
+
+await test('N.2 本轮翻满才刹车，且停止原因写得能执行（从下一页接着抓、不重抓）', () => {
+  const t = { url: 'https://www.douban.com/people/1/statuses?start=0', pages: 300, items: 3000, runPages: 300, runItems: 3000, maxPages: 300 };
+  const d = nextBackupPage({ task: t, nextHref: '?start=3000', visitedUrls: [], pageItems: [1], totalItems: 3000 });
+  assert.equal(d.stop, true);
+  assert.match(d.reason, /本轮已翻满 300 页/);
+  assert.match(d.reason, /会从下一页接着抓/);
+  assert.doesNotMatch(d.reason, /达到单任务页数上限/, '旧文案把"上限"说成终点，用户以为已经备完了');
+});
+
+await test('N.3 条数上限同样按本轮算', () => {
+  const t = { url: 'https://www.douban.com/people/1/statuses?start=0', pages: 40, items: 6100, runPages: 5, runItems: 6000, maxItems: 6000 };
+  const d = nextBackupPage({ task: t, nextHref: '?start=6100', visitedUrls: [], pageItems: [1], totalItems: 6100 });
+  assert.equal(d.stop, true);
+  assert.match(d.reason, /条数上限/);
+});
+
+await test('N.4 记账同时累计数与本轮数（清单两个都要能报）', () => {
+  const t = { pages: 0, items: 0, added: 0, duplicates: 0, runPages: 0, runItems: 0 };
+  recordBackupPage(t, { url: 'u1', items: [1, 2, 3], added: 3 });
+  recordBackupPage(t, { url: 'u2', items: [4, 5], added: 2, duplicates: 1 });
+  assert.deepEqual([t.pages, t.items, t.runPages, t.runItems], [2, 5, 2, 5]);
+});
+
+await test('N.5 续跑恢复：累计账保留、本轮预算清零', () => {
+  const stored = [{ key: BACKUP_TASKS.BROADCASTS, status: 'partial', pages: 300, items: 3000, added: 2990, duplicates: 10, runPages: 300, runItems: 3000 }];
+  const restored = restoreBackupTasks(stored, { people: 'hapmoniym' });
+  const b = restored.find((t) => t.key === BACKUP_TASKS.BROADCASTS);
+  assert.deepEqual([b.pages, b.items, b.runPages, b.runItems], [300, 3000, 0, 0], '本轮计数不清零 = 第二轮一页都翻不动');
+  assert.equal(b.status, 'partial', '上一轮没备完的事实要留着');
+  assert.ok(b.maxPages >= BACKUP_MAX_PAGES_PER_TASK, '任务要带上生效中的上限');
+});
+
+await test('N.6 终态判定按本轮：到底（无下一页）就是 done，不受累计页数影响', () => {
+  const done = { status: 'running', pages: 400, items: 4000, runPages: 100, runItems: 1000, maxPages: 300, emptyConfirmed: false };
+  assert.equal(backupTaskOutcome(done), 'done', '本轮没撞上上限、也没失败页 → 不该被判 partial');
+  const capped = { status: 'running', pages: 400, items: 4000, runPages: 300, runItems: 1000, maxPages: 300, emptyConfirmed: false };
+  assert.equal(backupTaskOutcome(capped), 'partial', '本轮翻满上限 = 还没备完，必须进清单');
+});
+
+await test('N.7 老存档没有 runPages：保守退回累计口径（宁可多说没备完）', () => {
+  const legacy = { status: 'running', pages: BACKUP_MAX_PAGES_PER_TASK, items: 10, failedPages: 0 };
+  assert.equal(backupTaskOutcome(legacy), 'partial');
 });
 
 console.log('\n===== 一键备份逻辑测试结果: ' + passed + ' 通过, ' + failed + ' 失败 =====\n');

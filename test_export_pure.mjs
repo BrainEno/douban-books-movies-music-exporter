@@ -20,6 +20,7 @@ import {
   FIELD_SCHEMA,
   NOTE_FIELD_SCHEMA,
   NOTE_FIELD_IDS,
+  BROADCAST_FIELD_SCHEMA,
   REQUIRED_FIELD_IDS,
   getSpreadsheetHeaders,
   getNotionHeaders,
@@ -37,6 +38,8 @@ import {
   applyColumnLabels,
   COLUMN_LABEL_MAX,
   reconcileProfileFields,
+  reconcileFieldsForGroup,
+  groupAllowedFieldIds,
   CONTENT_ESSENTIAL_FIELD_IDS,
   BROADCAST_FIELD_IDS,
 } from './src/export-pure.mjs';
@@ -631,6 +634,69 @@ await test('J.5 日记/广播扩展列与媒体作用域互不影响', () => {
   assert.ok(keys.includes('bodyMarkdown') && keys.includes('publishedAt'));
   for (const k of ['director', 'medium', 'binding']) {
     assert.ok(!keys.includes(k), `日记批次不该带出 ${k}`);
+  }
+});
+
+
+// ============================================================
+// K. 方案字段按类别对账（第 11 轮：真机 2026-12-17 广播表静默少了 4 列）
+// ============================================================
+
+const GENERIC_IDS = () => new Set(FIELD_SCHEMA.map((f) => f.id));
+// 用户在日记页建的"全都要"方案：通用列 + 日记专属列，一个广播专属 id 都没有
+const NOTE_PROFILE = () => new Set([...GENERIC_IDS(), ...NOTE_FIELD_IDS]);
+
+await test('K.1 日记页建的全选型方案拿去导广播：广播专属列必须补回来', () => {
+  const r = reconcileFieldsForGroup(NOTE_PROFILE(), 'broadcast');
+  assert.equal(r.exhaustive, true, '覆盖绝大多数通用列 = 全选型方案');
+  for (const id of ['broadcastId', 'activityLabel', 'repost', 'subjectRef', 'visibility']) {
+    assert.ok(r.fields.has(id), `广播专属列 ${id} 被方案裁掉了（真机上就是这样丢了 广播ID/动态类型/转播来源/关联条目）`);
+  }
+  assert.equal(r.filled.length, 1, '要有一组补齐记录，供清单/README 说明');
+  assert.equal(r.filled[0].label, '广播专属列');
+});
+
+await test('K.2 同一份方案拿去导日记：日记组已表过态，不该重复补也不该报省略', () => {
+  const r = reconcileFieldsForGroup(NOTE_PROFILE(), 'note');
+  for (const id of NOTE_FIELD_IDS) assert.ok(r.fields.has(id), `日记专属列 ${id} 必须在`);
+  assert.deepEqual(r.filled, [], '方案里已经有这组的独有列（tags）= 表过态，不能再"自动补齐"');
+  assert.deepEqual(r.omitted, [], '没有省略就不该在提示里出现这组');
+});
+
+await test('K.3 书影音批次不引入任何日记/广播列（列不互相污染）', () => {
+  const allowed = groupAllowedFieldIds('book');
+  for (const id of [...NOTE_FIELD_IDS, ...BROADCAST_FIELD_IDS]) {
+    if (GENERIC_IDS().has(id)) continue; // bodyMarkdown 这类同名 id 由批次作用域决定
+    assert.equal(allowed.has(id), false, `通用批次不该有 ${id}`);
+  }
+  const r = reconcileFieldsForGroup(NOTE_PROFILE(), 'book');
+  assert.deepEqual(r.filled.concat(r.partial), [], '书这一组没有条件字段，不该发生补齐');
+});
+
+await test('K.4 轻量方案（只勾两三列）尊重取舍：只带回正文与时间，其余明确记为省略', () => {
+  const light = new Set([...FIELD_SCHEMA.slice(0, 2).map((f) => f.id), 'title']);
+  const r = reconcileFieldsForGroup(light, 'broadcast');
+  assert.equal(r.exhaustive, false, '只声明了几个通用列 = 刻意的轻量方案');
+  for (const id of CONTENT_ESSENTIAL_FIELD_IDS) assert.ok(r.fields.has(id), `正文/时间丢了等于没备份内容：${id}`);
+  // 正文只算一次（两组共用 id），省略按组各报一次：宁可啰嗦，不能静默
+  assert.deepEqual(r.partial.map((g) => g.label), ['日记专属列'], '共享的正文/时间只能被"例外保留"一次');
+  assert.deepEqual(r.omitted.map((g) => g.label).sort(), ['广播专属列', '日记专属列']);
+  assert.ok(!r.fields.has('broadcastId'), '轻量方案没要的 广播ID 不该被硬塞回来');
+});
+
+await test('K.5 空方案（异常数据）不得产出空字段集：退回原集合而不是导一张没有列的表', () => {
+  const r = reconcileFieldsForGroup(new Set(), 'broadcast');
+  assert.equal(r.reconciled, false);
+  assert.equal(r.fields.size, 0, '空方案本身是空集，调用方据此回退到原有选择');
+  const none = reconcileFieldsForGroup(null, 'broadcast');
+  assert.equal(none.fields, null, '没给方案 = 不做对账，交回调用方处理');
+});
+
+await test('K.6 广播表头真的会多出这些列（对账结果落到 getSpreadsheetHeaders）', () => {
+  const r = reconcileFieldsForGroup(NOTE_PROFILE(), 'broadcast');
+  const headers = getSpreadsheetHeaders(r.fields, { medias: ['broadcast'], includeBroadcastFields: true }).map((h) => h.key);
+  for (const f of BROADCAST_FIELD_SCHEMA) {
+    assert.ok(headers.includes(f.id), `表头缺 ${f.id}：对账补了字段但没进表头 = 白补`);
   }
 });
 
