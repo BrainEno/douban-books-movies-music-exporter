@@ -191,47 +191,88 @@ jobs:
       # raw 404 时管理器只会安静地不更新，用户完全看不出问题。
       - name: 发布后验证更新通道（匿名 HTTP + 逐字节哈希）
         if: env.DRY_RUN != 'true'
+        # v2.7.0 首跑（run 50120564638）就是这一步红了，但 Release 本身是好的：
+        #   ① raw ✓  ③ @version ✓  ④ main ✓  ⑤ jsDelivr 仍返回 2.6.0（缓存，只报不判）
+        #   ② script.user.js 附件 = 0019dfc4b32d63c1… 而构建 = b6537c87749c6dd9…
+        # 而 `gh api .../releases/tags/v2.7.0` 现在给的 assets[].digest 是
+        #   sha256:b6537c87749c6dd9…（与构建一致）—— 说明附件存对了，
+        #   是**发布后一秒内**去下载撞上了尚未就绪的重定向，取回了一个错误页。
+        # 所以这一版加上：重试、内容体检（开头必须是 // ==UserScript==）、
+        # 以及用本地构建文件直接比哈希（不再 grep sha256 清单，少一层模式匹配的坑），
+        # 并用 gh api 的服务端 digest 作权威交叉核对。
+        # 另：失败原因全部写成 ::error:: 注解 —— 沙箱读不到 runner 日志正文
+        # （日志存在 *.blob.core.windows.net，不在出网白名单里），注解可以走 api.github.com 取。
         run: |
           TAG="${RELEASE_TAG}"
           OWNER="${GITHUB_REPOSITORY}"
           FAIL=0
-          fetch() { # $1=url $2=输出文件
-            curl -sSL --max-time 60 -o "$2" "$1" || return 1
-            [ -s "$2" ] || return 1
+          sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+          # 匿名取回并体检：必须非空、且开头像 scripts 本体（不是 GitHub 的错误页/JSON）
+          fetch_check() { # $1=url $2=输出文件
+            local url="$1" out="$2" i
+            for i in 1 2 3 4; do
+              rm -f "$out"
+              if curl -sSL --max-time 60 -o "$out" "$url" && [ -s "$out" ] \
+                 && head -c 200 "$out" | grep -q "UserScript"; then
+                return 0
+              fi
+              echo "  ↻ 第 $i 次没取到可用内容（$( [ -f "$out" ] && wc -c < "$out" || echo 0 ) 字节），$((i*5))s 后重试"
+              sleep $((i*5))
+            done
+            return 1
           }
           echo "── ① raw 通道（已安装用户实际更新的地方，不带任何凭证）"
           for f in script.meta.js script.user.js; do
             URL="https://raw.githubusercontent.com/${OWNER}/main/${f}"
-            if fetch "$URL" "/tmp/raw-${f}"; then
-              RAW=$(sha256sum "/tmp/raw-${f}" | cut -d' ' -f1)
-              BUILD=$(grep " ${f}\$" /tmp/build-sha256.txt | cut -d' ' -f1 || echo "无")
-              if [ "$RAW" = "$BUILD" ]; then
-                echo "  ✓ ${f}：raw == 本次构建（${RAW:0:16}…）"
+            if fetch_check "$URL" "/tmp/raw-${f}"; then
+              R=$(sha_of "/tmp/raw-${f}"); B=$(sha_of "${f}")
+              if [ "$R" = "$B" ]; then
+                echo "  ✓ ${f}：raw == 本次构建（${R:0:16}…）"
               else
-                echo "  ✗ ${f}：raw=${RAW:0:16}… 本次构建=${BUILD:0:16}…（main 比 tag 新属正常，见下方说明）"
+                # main 可以比本 tag 新（正常），这里只报不判；真正的判据在 ③
+                echo "  ℹ ${f}：raw=${R:0:16}… 本次构建=${B:0:16}…（main 若已前进，属正常）"
               fi
             else
-              echo "  ✗ ${f}：匿名取不到 ${URL}"
-              FAIL=1
+              echo "::error::raw 匿名取不到 ${URL}"
+              echo "  ✗ ${f}：匿名取不到 ${URL}"; FAIL=1
             fi
           done
-          echo "── ② Release 附件（必须与本次构建逐字节相同）"
+          echo "── ② Release 附件（匿名下载，逐字节 == 本次构建）"
           for f in script.user.js script.meta.js script.js; do
-            if fetch "https://github.com/${OWNER}/releases/download/${TAG}/${f}" "/tmp/asset-${f}"; then
-              A=$(sha256sum "/tmp/asset-${f}" | cut -d' ' -f1)
-              B=$(grep " ${f}\$" /tmp/build-sha256.txt | cut -d' ' -f1 || echo "无")
+            URL="https://github.com/${OWNER}/releases/download/${TAG}/${f}"
+            if fetch_check "$URL" "/tmp/asset-${f}"; then
+              A=$(sha_of "/tmp/asset-${f}"); B=$(sha_of "${f}")
               if [ "$A" = "$B" ]; then echo "  ✓ ${f}：附件 == 构建（${A:0:16}…）"
-              else echo "  ✗ ${f}：附件=${A:0:16}… 构建=${B:0:16}…"; FAIL=1; fi
+              else echo "::error::${f} 附件与构建不符 附件=${A:0:16} 构建=${B:0:16}"; echo "  ✗ ${f}：附件=${A:0:16}… 构建=${B:0:16}…"; FAIL=1; fi
             else
+              echo "::error::Release 附件匿名取不到 ${URL}（上传竞态或路径改名）"
               echo "  ✗ ${f}：Release 附件取不到"; FAIL=1
             fi
           done
+          echo "── ②b 服务端 digest 交叉核对（GitHub 存的那份，权威）"
+          if gh api "repos/${OWNER}/releases/tags/${TAG}" --jq '.assets[] | "\(.name) \(.digest)"' > /tmp/api-digest.txt 2>/dev/null; then
+            for f in script.user.js script.meta.js script.js; do
+              API=$(grep "^${f} sha256:" /tmp/api-digest.txt | cut -d' ' -f2 | sed 's/^sha256://' || echo "")
+              B=$(sha_of "${f}")
+              if [ -z "$API" ]; then echo "::warning::服务端没有 ${f} 的 digest（附件缺失？）"; echo "  ⚠ ${f}：附件列表里没有它"; continue; fi
+              if [ "$API" = "$B" ]; then echo "  ✓ ${f}：服务端 digest == 本次构建（${API:0:16}…）"
+              else echo "::error::${f} 服务端 digest 与构建不符"; echo "  ✗ ${f}：服务端=${API:0:16}… 构建=${B:0:16}…"; FAIL=1; fi
+            done
+          else
+            echo "  ⚠ 取不到 Release 元数据（gh api 失败），跳过 ②b"
+          fi
           echo "── ③ 头部一致性（检查更新只读 meta，它必须与全文同版本）"
-          if [ -f /tmp/raw-script.meta.js ]; then
-            MV=$(grep -m1 '^// @version' /tmp/raw-script.meta.js | awk '{print $3}' || echo "取不到")
-            UV=$(grep -m1 '^// @version' /tmp/raw-script.user.js | awk '{print $3}' || echo "取不到")
-            echo "  meta=${MV} user=${UV} tag=${TAG}"
-            [ -n "$MV" ] && [ "$MV" = "$UV" ] || { echo "  ✗ 两个通道的 @version 不一致"; FAIL=1; }
+          MV=$(grep -m1 '^// @version' /tmp/raw-script.meta.js 2>/dev/null | awk '{print $3}' || echo "")
+          UV=$(grep -m1 '^// @version' /tmp/raw-script.user.js 2>/dev/null | awk '{print $3}' || echo "")
+          TV=$(grep -m1 '^// @version' script.user.js | awk '{print $3}')
+          echo "  meta=${MV:-取不到} user=${UV:-取不到} 本次构建=${TV} tag=${TAG}"
+          if [ -n "$MV" ] && [ "$MV" != "$TV" ]; then
+            echo "::error::raw 上的 meta 仍是 ${MV}，用户查更新会停在旧版"
+            FAIL=1
+          fi
+          if [ -n "$MV" ] && [ -n "$UV" ] && [ "$MV" != "$UV" ]; then
+            echo "::error::两个通道的 @version 不一致（meta=${MV} user=${UV}）"
+            FAIL=1
           fi
           echo "── ④ main 与本次发布是否同一版本（已安装用户装的是 main）"
           if [ -f /tmp/raw-script.user.js ]; then
@@ -243,13 +284,14 @@ jobs:
           fi
           # jsDelivr 有 1~12h 缓存，这里只报可达性，不作为失败条件
           echo "── ⑤ jsDelivr 镜像（国内安装路径）"
-          curl -sS --max-time 60 -o /tmp/jsd.js -w "  HTTP %{http_code}\n" \
-            "https://cdn.jsdelivr.net/gh/${OWNER}@main/script.user.js" || echo "  （取不到，稍后缓存刷新再试）"
-          if [ -f /tmp/jsd.js ]; then
-            echo "  取到 $(wc -c < /tmp/jsd.js) 字节，@version $(grep -m1 '^// @version' /tmp/jsd.js | awk '{print $3}' || echo '未知')"
+          if curl -sS --max-time 60 -o /tmp/jsd.js -w "  HTTP %{http_code}\n" \
+               "https://cdn.jsdelivr.net/gh/${OWNER}@main/script.user.js"; then
+            echo "  取到 $(wc -c < /tmp/jsd.js) 字节，@version $(grep -m1 '^// @version' /tmp/jsd.js | awk '{print $3}' || echo '未知')（缓存未刷新时仍是旧版，属预期）"
+          else
+            echo "  ⚠ 取不到，稍后缓存刷新再试"
           fi
           if [ "${FAIL:-0}" != "0" ]; then
-            echo "发布后验证未通过 —— 已安装用户可能收不到更新，请立即排查（仓库是否私有 / 路径是否改名）"
+            echo "发布后验证未通过 —— 已安装用户可能收不到更新，请立即排查（仓库是否私有 / 路径是否改名 / 附件是否真上传）"
             exit 1
           fi
           echo "发布后验证通过"

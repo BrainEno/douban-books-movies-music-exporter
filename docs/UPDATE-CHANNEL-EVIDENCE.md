@@ -127,6 +127,9 @@
 | jsDelivr `@main` 匿名可读 | ✓ 全文可取，`@version 2.6.0` | 本轮 fetch 记录（§Q6） |
 | 历史补发 | `v2.4.0` / `v2.5.0` 两个 Release 已建（无附件，理由见预检报告） | `gh release list` |
 | **流水线 dry-run 首跑** | **成功**；`发布到 GitHub Release` 与 `发布后验证更新通道` 两步按 `if: env.DRY_RUN != 'true'` 正确 **skipped** | run `50117377006`（`workflow_dispatch`，`tag=v2.6.0 dry_run=true`，跑在本轮分支 ref 上） |
+| **`v2.7.0` 正式发版**（PR #17 合并 → tag → run `50120564638`） | Release 与三个附件都正常：`gh api` 服务端 digest `script.js` == `script.user.js` = `b6537c87749c6dd9…`、`script.meta.js` = `60fed12120290a9b…`；raw `@main` 与之逐字节相同；`meta`/`user` 的 `@version` 都是 2.7.0 | run 日志（用 §二 的签名 URL 路径读到） |
+| **但"发布后验证"这一步首跑红了** | 不是发布坏了：附件刚上传完 1 秒就去匿名下载，拿到 **38 字节错误页** → 哈希不符。已加重试 + 内容体检 + 服务端 digest 交叉核对，并用 `curl`/`gh` 打桩在本机重放 4 种模式（正常 / 竞态 / meta 落后 / 附件被换） | `docs/REPORT-ROUND13.md` §5.1 |
+| jsDelivr 缓存滞后 | 发布当时仍返回 **2.6.0**（579,779 B），与文档里 1–12h 的说法一致 → 这条**只报不判**是对的 | 同上 run 日志 ⑤ |
 | 发版预检的 shell 本体 | 本机重放 **5 组**：正例 2（==main / 落后于 main）、反例 3（tag 名不合规 `exit 1`、非祖先 dry-run 只报告 `exit 0`、非祖先正式模式 `exit 1`） | 从 `.github/workflows/release.yml` 第 65–88 行**原样抽出**（`awk NR>=65 && NR<=88`）后在 `git worktree --detach` 里跑，`origin` 指向真 GitHub |
 
 > **这张表是本轮相对第 12 轮最实质的变化**：第 12 轮只能写"流水线已写好但从未跑过"，
