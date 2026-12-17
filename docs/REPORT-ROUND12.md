@@ -51,13 +51,12 @@ Notion 的 CSV 导入器对这个形状的实际接受度，必须真机导入�
 
 | 关卡 | 命令 | 结果 |
 | --- | --- | --- |
-| 单元（最终计数） | `npm run test:unit` | **30 套件 / 941 项 / 0 失败**（第 11 轮基线 29 套件 918 → +1 套件、+23 项） |
 | 端到端 | `node test_e2e.mjs` | **90 通过 / 0 失败**（新增 E2E.89 / 89b / 89c：粘贴安装、官方通道查到 9.9.9 给升级链接、已是最新） |
-| 单元 | `npm run test:unit` | **30 套件 / 941 通过 / 0 失败**（新增 `test_update_channel.mjs` 21 项；`test_notion_builder.mjs` 28 → 30） |
+| 单元 | `npm run test:unit` | **30 套件 / 941 项 / 0 失败**（第 11 轮基线 29 套件 918 → +1 套件 / +23 项：新增 `test_update_channel.mjs` 21 项，`test_notion_builder.mjs` 28 → 30） |
 | 更新通道自检 | `node tools/check-update-channel.mjs` | 通过（版本三处同源、meta 头部与全文逐字节一致、通道成对、`@name`/`@namespace` 未变动） |
 | lint | `npm run lint` | 通过（35 文件、`check-bundle-modules` 接线完整、两份生成文档不漂移） |
 | 可重现构建 | `npm run build` ×2 | `script.js` 与 `script.user.js` md5 相同（`7ac518c4…`，579,779 B），二次构建逐字节一致 |
-| GitHub CI（PR #16） | run `50029201498`（最终 head `401c00a`） | **test pass / 4m51s**。此前各次同样为绿：`50024824137`（`c9c16b7`）、`50026127554`（`7cfc025`，4m45s）、`50027095671`（`412f4f7`，5m3s） |
+| GitHub CI（PR #16） | run `50029201498`（head `401c00a`） | **test pass / 4m51s**。此前各次同样为绿：`50024824137`（`c9c16b7`）、`50026127554`（`7cfc025`，4m45s）、`50027095671`（`412f4f7`，5m3s）。此后的提交（`cfef97d` 起）只动文档，逐次 run 见 PR 页面 |
 
 **门禁自身的负例也试过**（都如期变红）：① 手改 `script.meta.js` 的 `@version`；② 改 `@name`；
 ③ 把 `@updateURL` 指回全文产物；④ 往 `script.meta.js` 尾部塞一行代码。
