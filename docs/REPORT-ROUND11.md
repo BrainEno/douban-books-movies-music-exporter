@@ -79,6 +79,7 @@ Google Drive 里的 `run-a-enrich-off.backup.zip`（16,998,511 B / 1256 个条�
 | 静态门 | `npm run lint` | 通过：`lint-src` 33 文件、`check-test-await` 30 套件 998 处顶层 `test()` 全部 await、无 ESM 残留、接线完整、`NOTION_SCHEMA.md` 与 `REAL_PAGE_CHECKLIST.md` 与字段表一致 |
 | 单测 | `npm run test:unit` | **29 套件 / 918 通过 / 0 失败**（第 10 轮基线 893 → 本轮 +25 项） |
 | 端到端 | `node test_e2e.mjs`（跑的是构建产物） | **87 通过 / 0 失败**（新增 E2E.88；E2E.58 按新 `incomplete` 口径改写） |
+| CI | GitHub Actions `CI` 的 `test` job | `50006209628` / `50006419110` / `50006427837` 三次均 **success**（4m48s ~ 4m53s） |
 
 过程里被门禁抓到的一次自伤：`BACKUP_GROUP_DIRS` 在编辑时被误删了 `['broadcast','broadcasts']` 一行，
 `test_backup_plan.mjs` A.6「类别目录名覆盖所有任务的 media」与四条端到端立刻变红——
