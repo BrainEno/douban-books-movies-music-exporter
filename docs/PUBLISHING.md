@@ -296,6 +296,10 @@ workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
    `gh release create` 返回后一秒内去匿名下载附件，会拿到一个 38 字节的错误页 → 哈希自然不符。
    现在重试 4 次（5/10/15s 退避）+ 取回内容必须过 `head -c 200 | grep -q UserScript` 体检，
    失败原因一律写成 `::error::` 注解。完整经过见 `docs/REPORT-ROUND13.md` §5.1。
+   ⚠️ 第二个坑（同一步，run `50124370305`）：②b 的服务端 digest 交叉核对**因为步骤缺
+   `GH_TOKEN` 而静默跳过**——`gh` 在 Actions 里必须有 token，而我用 `2>/dev/null` 把报错吞了。
+   一个"跳过也算通过"的核对等于没有核对，现在这步带 `env: GH_TOKEN` 且跳过会写 `::warning::` 注解。
+   **匿名性没有被牺牲**：判定用户能否更新的 ①②④⑤ 全程不带凭证。
 7. **怎么在沙箱里读到 runner 日志**（第 13 轮踩出来的路径）：日志正文放在
    `*.blob.core.windows.net`，沙箱 `gh run view --log` 直接 EOF；
    但 `gh api repos/<owner>/<repo>/actions/jobs/<jobId>/logs` 的**报错文本里带签名 URL**，
