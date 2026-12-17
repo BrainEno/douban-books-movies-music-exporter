@@ -80,52 +80,165 @@ export function toNumberOrEmpty(value) {
 }
 
 /**
- * 日期列 → Notion Date 属性认得的写法。
+ * 从任意页面文本里抽出一个**真实存在的日历日期**。
  *
- * 第 12 轮真机发现的缺陷：这个函数以前返回的是 **裸日期**（`2017-11-16`）甚至
- * **半年 / 整年**（`2011-03`、`2017`），而 Notion 把 CSV 列的 Date 属性建成之后，
- * 这些值一个都没落进去 —— 用户表里的 `标记日期` 整列为 null（CSV 侧 343/343 有值）。
- * 静默丢一整列比"少几个字段"严重得多：日期恰恰是最想拿来排序、筛时间段的维度。
+ * 第 13 轮重写。上一版只做数值范围检查（月 1~12、日 1~31），于是四个真问题：
+ *   ① `2024-02-31` / `2023-02-29` / `2024-04-31` 全被当成合法日期写进 CSV ——
+ *      这些天不存在，Notion 的 Date 属性收进去要么整列丢弃要么错位，
+ *      比留空更糟：用户以为备份到了，其实是个假日期。
+ *   ② `978-7-02-004258-1`（带连字符的 ISBN）被解析成 **`4258-01-01`** ——
+ *      从一串数字里掐出四位当"年"、后面两位当"月"，凭空造出一个公元 4258 年。
+ *   ③ `12345-6-7` 取到长数字的尾巴 `2345` 当年份，同一类问题。
+ *   ④ `0001-01-01` / `3025-05-05` 这种荒谬年份照收。
  *
- * 现在统一输出 Notion **自己导出 CSV 时用的形状**：`YYYY-MM-DDT00:00:00.000Z`。
- * 只精确到月的（豆瓣偶尔给 `2011-03`）补 01 日 —— Date 属性没有"仅月份"这一档；
- * 只精确到年的**不进 Date 列**（交空），因为补成 01-01 等于凭空造一个精确到日的假日期，
- * 而年份信息本来就在 `出版年份` / `年份` 列里。拿不出"年+月"的一律交空。
+ * 现在的规则（每一条都有对应单测）：
+ *   · 分隔符三种：`-` `/` `.` 与中文 `年` `月`（`2011-03-18`、`2011/3/18`、`2011年3月18日`）；
+ *   · 候选必须是**独立的四位数字**：前后都不许紧邻数字（挡掉 ISBN / 长编号的尾巴）；
+ *   · 年份必须在 [1000, 2100]（古籍初版到将来几年，够用且能挡掉 `4258` 之外的绝大多数噪声；
+ *     上限不用"当前年份"是为了不让测试结果随时间漂移）；
+ *   · 日期必须**真实存在**：按月取天数，二月按闰年规则（4 年一闰、百年不闰、四百年再闰）；
+ *   · 一个候选不合法就**继续往后找**（豆瓣的上映日期一格常写成
+ *     `2010-09-10(威尼斯电影节)\n2011-03-18(中国大陆)`，前一个不合法时后一个仍应拿到）；
+ *     多个候选并存时取**最精确、最靠左**的（先要精确到日，再要精确到月）；
+ *   · 精度原样交出去：`day` / `month` / `year` 三档，由调用方决定怎么落地。
+ *
+ * 时区：这里**不构造 Date 对象**，纯字符串与整数运算 —— `new Date('2011-03-18')` 会被按 UTC
+ * 解析而 `new Date('2011/03/18')` 按本地时区解析，差一天；把日期交给运行时去猜正是这类 bug 的来源。
+ *
+ * @returns {{year:number, month:number|null, day:number|null,
+ *            precision:'day'|'month'|'year', dayRejected:boolean}|null}
+ *   `dayRejected=true` 表示串里出现过"年-月-日"但那个日子在真实日历上不存在。
  */
-export function toIsoDateOrEmpty(value) {
+export function extractCalendarDate(value) {
   const raw = String(value ?? '').trim();
-  if (!raw) return '';
-  // 三种分隔符都要吃：详情页给 `2011-03-18`，豆瓣也写 `2011/3/18` 与 `2011年3月18日`
-  //（书页初版日期、影视上映日期都见过）。只认一种 = 那些条目的日期列静默变空。
-  const m = raw.match(/(\d{4})\s*[-/.年]\s*(\d{1,2})?(?:\s*[-/.月]\s*(\d{1,2}))?/);
-  if (!m) return '';
-  const year = m[1];
-  const month = m[2] ? pad(m[2]) : '';
-  const day = m[3] ? pad(m[3]) : '';
-  // 只有年份的不进 Date 列：Notion 的日期没有"仅年份"粒度，补成 01-01 就是在造一个
-  // 看起来精确到日的假日期。那一年的信息本来就在 出版年份 / 年份 列里，不必两写。
-  if (!month) return '';
-  if (month && (Number(month) < 1 || Number(month) > 12)) return '';
-  if (day && (Number(day) < 1 || Number(day) > 31)) return '';
-  return `${year}-${month || '01'}-${day || '01'}T00:00:00.000Z`;
+  if (!raw) return null;
+  const hasDigit = (ch) => ch !== undefined && ch !== '' && ch >= '0' && ch <= '9';
+
+  // 候选按"越精确越优先"收集：一个字段里常写着多个日期
+  // （`2010-09-10(威尼斯电影节)` 换行 `2011-03-18(中国大陆)`），
+  // 也可能先出现只到月份的串；取最精确、最靠左的那个才不辜负原始数据。
+  let bestMonth = null;   // 年+月（日非法或本来没有日）
+  let bestYear = null;    // 只有独立年份
+
+  const re = /(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月]\s*(\d{1,2}))?/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    // 候选前后不许紧邻数字：否则 ISBN / 长编号里的片段会被当成"年-月"
+    if (hasDigit(raw[m.index - 1])) continue;
+    if (hasDigit(raw[m.index + m[0].length])) continue;
+
+    const year = Number(m[1]);
+    if (year < MIN_DATE_YEAR || year > MAX_DATE_YEAR) continue;
+    const month = Number(m[2]);
+    if (month < 1 || month > 12) continue;
+    if (m[3] === undefined) {
+      if (!bestMonth) bestMonth = { year, month, day: null, precision: 'month', dayRejected: false };
+      continue;
+    }
+    const day = Number(m[3]);
+    if (day >= 1 && day <= daysInMonth(year, month)) {
+      return { year, month, day, precision: 'day', dayRejected: false };
+    }
+    // 日子不存在（2024-02-31）：降一级记成"年月"，并标出"曾经有个非法日"，
+    // 让 Notion 那侧干脆留空、Obsidian 那侧至少保住月份
+    if (!bestMonth) bestMonth = { year, month, day: null, precision: 'month', dayRejected: true };
+  }
+
+  if (bestMonth) return bestMonth;
+
+  const yre = /\d{4}/g;
+  let y;
+  while ((y = yre.exec(raw)) !== null) {
+    if (hasDigit(raw[y.index - 1]) || hasDigit(raw[y.index + 4])) continue;
+    const year = Number(y[0]);
+    if (year < MIN_DATE_YEAR || year > MAX_DATE_YEAR) continue;
+    bestYear = year;
+    break;
+  }
+  return bestYear === null ? null : { year: bestYear, month: null, day: null, precision: 'year', dayRejected: false };
+}
+
+export const MIN_DATE_YEAR = 1000;
+export const MAX_DATE_YEAR = 2100;
+
+/** 闰年：4 年一闰，百年不闰，四百年再闰（不用 Date，避免任何时区/解析差异） */
+export function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** 该年该月有多少天（month 从 1 起） */
+export function daysInMonth(year, month) {
+  if (month < 1 || month > 12) return 0;
+  return month === 2 && isLeapYear(year) ? 29 : MONTH_DAYS[month - 1];
 }
 
 /**
- * Markdown frontmatter / Obsidian 用的日期：**保持原样精度**（`2023-05-06`、`2011-03`、`2017`）。
- * 与 toIsoDateOrEmpty 的分工：那边服务 Notion 的 Date 属性（必须补到日、带时间形状），
- * 这边服务文本型 YAML，写进 `T00:00:00.000Z` 会让 Obsidian 不再把它当日期。
+ * 日期列 → Notion Date 属性认得的写法。
+ *
+ * 第 12 轮真机发现的缺陷：这个函数以前返回的是**裸日期**（`2017-11-16`），
+ * Notion 把 CSV 列建成 Date 属性后一个值都没落进去（用户表 `标记日期` 整列 null，
+ * 而 CSV 侧 343/343 有值）。第 13 轮又发现它会给不存在的日期与 ISBN 造出假日期。
+ *
+ * 现在：统一输出 Notion **自己导出 CSV 时用的形状** `YYYY-MM-DDT00:00:00.000Z`
+ * （`Z` 不是时区声明，而是那个形状的一部分；Notion 的日期属性本身不带时刻，
+ * 用它的导出形状才能保证往返一致）。三条落地规则：
+ *   · 精确到日 → 原样；
+ *   · 只到月份（豆瓣偶尔给 `2011-03`）→ **补 01 日**，这是刻意的精度补全：
+ *     Date 属性没有"仅月份"这一档，宁可落到该月第一天也不整列留空，
+ *     补全行为由 `extractCalendarDate().precision` 显式暴露并有单测钉住；
+ *   · 只到年份 / 不合法 / 无法识别 → **交空**。不把 `2017` 补成 `2017-01-01`，
+ *     那是造一个精确到日的假日期；年份信息本来就在 `出版年份` / `年份` 列里。
+ *
+ * 已知的精度取舍（不是疏漏）：源串里的时刻（`2023-05-06 12:34`）会被丢弃。
+ * Notion 的日期属性默认不含时间，带上时间戳反而会让工作区时区把日期挪到前一天/后一天
+ * （`23:30` 在 UTC+8 与 UTC-5 下不是同一天）。完整原文仍留在 `.md` 页面与按类别导出的表格里。
+ */
+export function toIsoDateOrEmpty(value) {
+  const parsed = extractCalendarDate(value);
+  if (!parsed || parsed.precision === 'year' || parsed.month === null) return '';
+  // 那个日子本来不存在（2024-02-31）→ 不许降级补成"该月 01 日"，那是另一个假日期
+  if (parsed.dayRejected) return '';
+  return `${parsed.year}-${pad(parsed.month)}-${pad(parsed.day || 1)}T00:00:00.000Z`;
+}
+
+/**
+ * Markdown frontmatter / Obsidian 用的日期：**保持原样精度，且行为与第 12 轮一致**。
+ *
+ * 与 toIsoDateOrEmpty 的分工（第 12 轮刻意拆开的两个下游）：
+ *   · Notion 要 Date 属性认得的完整 ISO 形状，且不合法必须留空（否则整列被丢）；
+ *   · Obsidian 的 frontmatter 是文本型属性，写 `T00:00:00.000Z` 会让 Dataview
+ *     不再把它当日期，所以这里只归一形状、按原始精度落（日 / 年月 / 年）。
+ * 第 13 轮的口径：这里**不做真实日历否决**——`2024-02-31` 这种形状合法但日子不存在的串
+ * 原样保留（用户看得见、也能改），因为 Markdown 侧把一格变空才是丢数据；
+ * 但它绝不进 Notion 的 Date 列（见 toIsoDateOrEmpty）。
+ * 唯一的收紧：认不出日期形状的串一律交空，**不再从 ISBN / 长编号里掐四位当年份**
+ * （旧实现会把 `978-7-02-004258-1` 写成 `4258-01`，那是造值）。
  */
 export function toPlainDateOrEmpty(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
-  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
-  const cn = raw.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
-  if (cn) return `${cn[1]}-${pad(cn[2])}-${pad(cn[3])}`;
-  const ym = raw.match(/(\d{4})\s*[年.\-/]\s*(\d{1,2})/);
-  if (ym) return `${ym[1]}-${pad(ym[2])}`;
-  const y = raw.match(/(\d{4})/);
-  return y ? y[1] : '';
+  // 以标准日期形状开头的（含 `1995-07-19(法国)`）按原精度照录，与旧实现完全一致
+  const shape = raw.match(/^(\d{4})[-/年](\d{1,2})(?:[-/月](\d{1,2}))?\s*日?/);
+  if (shape) {
+    const year = Number(shape[1]);
+    const month = Number(shape[2]);
+    const day = shape[3] === undefined ? null : Number(shape[3]);
+    if (year >= MIN_DATE_YEAR && year <= MAX_DATE_YEAR) {
+      if (month >= 1 && month <= 12 && (day === null || (day >= 1 && day <= 31))) {
+        return day === null ? `${year}-${pad(month)}` : `${year}-${pad(month)}-${pad(day)}`;
+      }
+      // 月份越界（`2024-13-01`）时保住年份，而不是把已经有值的一格清空：
+      // Markdown 侧是文本，精度降级看得见；清空才是丢数据。Notion 侧同一个值仍然留空。
+      return String(year);
+    }
+  }
+  const parsed = extractCalendarDate(raw);
+  if (!parsed) return '';
+  if (parsed.precision === 'day') return `${parsed.year}-${pad(parsed.month)}-${pad(parsed.day)}`;
+  if (parsed.precision === 'month') return `${parsed.year}-${pad(parsed.month)}`;
+  return String(parsed.year);
 }
 
 function pad(v) {

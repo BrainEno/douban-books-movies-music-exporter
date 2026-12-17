@@ -19,17 +19,29 @@
 | GreasyFork 上架 | **不能由本环境提交** | `curl -sS -o /dev/null -w '%{http_code}' https://greasyfork.org/` → `000`；`update.greasyfork.org` 同样 `000` |
 | OpenUserJS 上架 | **不能由本环境提交** | 同上，`openuserjs.org` → `000` |
 | 安装链接必须带 `.user.js` 后缀 | **真机实测结论**（v2.3.0 轮用户报告 §9 第 6 条） | 脚本猫打开不带 `.user.js` 后缀的 raw 地址只显示纯文本、不弹安装页；Tampermonkey 两种都能弹。因此仓库同时产出 `script.user.js`（与 `script.js` 逐字节同内容），README 与 `@downloadURL` 一律指向它。原始报告文件不在仓库内，这条是把结论抄进仓库（README 的引用指向本行） |
-| **自动发版流水线** | 已写进仓库，**尚未真跑过一次** | 第 12 轮新增 `.github/workflows/release.yml`：
-  推 `v*` tag → 校验 tag/`@version`/`package.json` 同源 → 全套门禁 → `gh release create` 挂产物。
-  本沙箱推不了 tag 也建不了带附件的 Release，所以"打 tag 就发版"这条要等一次真实发版来证明；
-  在它跑通之前，§4 的手动顺序仍然是可用的后备路径 |
+| **自动发版流水线** | **已真跑过一次并通过**（第 13 轮） | 推 tag `v2.6.0` → run `50114175995`
+  （`gh run view --job 154518820093`）：10 步全绿、5m0s，含「校验 tag 与 @version 同源」
+  （该门禁自写下以来第一次真执行）与「产物与源码一致性检查」。
+  Release 附件 `script.js` / `script.user.js` / `script.meta.js` 已挂上，
+  `gh api .../releases/tags/v2.6.0` 的 `assets[].digest` 与本机从该 tag commit 重建的结果**逐字节一致**
+  （`c1e207786b7e…` / `c1e207786b7e…` / `62a044ee0052…`） |
+| 已发布状态（第 13 轮之后） | tag 与 Release 齐到 **v2.6.0**，`Latest` = v2.6.0 | `gh release list`：
+  v2.2.0 / v2.3.0 / **v2.4.0** / **v2.5.0** / **v2.6.0**。v2.4.0 与 v2.5.0 是补记锚点，
+  标题写明「请勿安装旧版」且**不带附件**（该 commit 的产物已逐字节提交在仓库里，用 tag 的 raw 地址取即可，
+  哈希见 `docs/RELEASE-PREFLIGHT-20261217.md` §3） |
+| raw / jsDelivr 的**匿名**可达性 | 本轮实测可取（文本层） | 第 13 轮用平台侧的匿名抓取核到：
+  `raw/…/main/script.meta.js`（`@version 2.6.0`、两条 URL 成对、三个 `@connect` 齐备）、
+  `cdn.jsdelivr.net/gh/…@main/script.user.js`（全文、同版本）、`raw/…/v2.6.0/script.user.js` 均可读；
+  同时 **`raw/…/v2.3.0/script.user.js` 取不到**——那个 tag 里根本没有 `script.user.js`
+  （`git ls-tree v2.3.0 -- script.user.js` 为空），README 的固定版本链接因此改成 v2.6.0 |
 | 已安装用户的自动更新 | 取决于 `main` 上的产物，**不取决于 Release** | `@updateURL` 指
   `raw.githubusercontent.com/…/main/script.meta.js`；代码合进 `main` 且 `@version` 变大即生效 |
 
 **GitHub 侧已发布完毕**（PR #11 合并 + `v2.3.0` 标签 + Release 公开，main CI
 run `49504617419` conclusion=success，证据见上表；上一版 v2.2.0 见 PR #9 / #10）。
-`raw/v2.3.0/script.js` 的跳转终点 `raw.githubusercontent.com` 不在本环境出网白名单里
-（`SSL_ERROR_SYSCALL`，与 v2.2.0 时相同），所以链接本身只能由上表的 API blob 一致性来证明。
+本沙箱的 `curl https://raw.githubusercontent.com/…` 仍然直接 `SSL_ERROR_SYSCALL`（出口白名单不含该域），
+但**平台侧的匿名抓取可以取到**——所以第 13 轮的链接核对不再只靠 API blob 一致性推定，
+而是真的按 URL 取回过内容（见上表「匿名可达性」一行；逐字节哈希比对仍由发版流水线在 runner 上做）。
 剩下的只有脚本托管平台：GreasyFork / OpenUserJS 的出网在本环境返回 `000`，且 GreasyFork 没有
 公开提交 API，所以「点提交」这一步必须由你在浏览器里做一次（第 2 节给了逐项字段与可直接粘贴的文案）。
 
@@ -246,8 +258,22 @@ git tag v2.6.0
 git push origin v2.6.0        # → 触发 Publish Userscript job
 ```
 
+第 13 轮起还能**不打 tag 就预演整条链路**（`workflow_dispatch` + `dry_run`，默认 true）：
+
+```bash
+gh workflow run "Publish Userscript" --ref <分支或 main> -f tag=v2.7.0 -f dry_run=true
+```
+
+除了最后两步（创建/覆盖 Release、发布后验证）之外全都真跑：构建、lint、单元、端到端、
+产物一致性、祖先预检、三个产物的 sha256。这样"流水线到底通不通"第一次成了可回答的问题——
+以前只能靠真发一次版来测，而 v2.4.0 之后根本没发过。
+
 workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
 
+0. **发版预检**（第 13 轮新增）—— tag 名必须形如 `vX.Y.Z`；tag 的 commit 必须是 `main` 的祖先，
+   否则终止。要拦的是"Release 上是 A 版、raw 上是 B 版"：产物从 tag 的 commit 构建，
+   而已安装用户读的是 `main` 的 raw。若 tag 落后于 main 只提示不拦（那是正常的历史锚点）。
+   本机用真 git 数据跑过正例与三种反例，见 `docs/RELEASE-PREFLIGHT-20261217.md` §2。
 1. `node tools/check-release-tag.mjs <tag>` —— tag == `package.json` == 源码 `@version`
    == 两个产物的 `@version`，不等就终止。这是"发不出去最阴的一种"：版本号不动，
    管理器永远认为本机是最新，用户静默停在旧版。判断写成独立脚本而不是塞在 workflow 的
@@ -257,8 +283,14 @@ workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
 3. `git diff --exit-code script.js script.user.js script.meta.js` ——
    提交里的产物必须就是这次构建出来的，否则 Release 附件与仓库代码不是同一份东西。
 4. `node tools/check-update-channel.mjs` —— 更新通道自检（见 §4.2）。
-5. `gh release create`（已存在则 `--clobber` 覆盖附件），附 `script.user.js` /
+5. `gh release create`（已存在则 `gh release edit` + `--clobber` 覆盖附件），附 `script.user.js` /
    `script.meta.js` / `script.js` 与 sha256，notes 里写清两条安装链接。
+   第 13 轮去掉了 `--target main`：tag 已存在时用 `--verify-tag` 把 Release 定在 tag 的 commit 上，
+   写死 `--target` 反而是"页面显示的 commit ≠ 构建用的源码"的来源。
+6. **发布后验证**（第 13 轮新增，取代原来只会 echo 提醒的最后一步）—— 不带任何凭证取
+   `raw/…/main/script.meta.js` 与 `script.user.js`、取 Release 附件，逐字节比 sha256，
+   再比两个通道的 `@version` 是否一致；jsDelivr 只报可达性（缓存 1–12h，不作为失败条件）。
+   取不到就判失败——**仓库一旦转私有，只有用户那边会静默失败**。
 
 > 附件上传在**本沙箱**里做不到（`uploads.github.com` 直接 EOF，v2.2.0 那次实测过），
 > 但 workflow 跑在 GitHub 自己的 runner 上，不受这个限制。

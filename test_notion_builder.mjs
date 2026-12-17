@@ -21,6 +21,9 @@ import {
   toNumberOrEmpty,
   toIsoDateOrEmpty,
   toPlainDateOrEmpty,
+  extractCalendarDate,
+  isLeapYear,
+  daysInMonth,
   NOTION_TEXT_PROPERTY_LIMIT,
 } from './src/notion-builder.mjs';
 import { NOTION_SCHEMAS, notionSchemaOf, DIARY_BANNED_FIELD_IDS } from './src/notion-schema.mjs';
@@ -519,6 +522,111 @@ await test('E.4 同一批条目重复生成结果一致（幂等，§七-3 可�
   const a = buildNotionCsv('book', [BOOK_FULL, BOOK_LIST_ONLY]).content;
   const b = buildNotionCsv('book', [BOOK_FULL, BOOK_LIST_ONLY]).content;
   assert.equal(a, b);
+});
+
+console.log('\n--- F. 真实日历校验与精度（第 13 轮）---');
+
+await test('F.1 不存在的日期不许进 Notion 的 Date 属性（补成 01 日是造第二个假日期）', () => {
+  ['2024-02-31', '2023-02-29', '2024-04-31', '2024-06-31', '2024-00-10', '2024-1-32', '2024-13-01']
+    .forEach((v) => assert.equal(toIsoDateOrEmpty(v), '', `非法日期被写进了 Notion：${v}`));
+});
+
+await test('F.2 闰年规则正确（4 年一闰、百年不闰、四百年再闰）', () => {
+  assert.equal(toIsoDateOrEmpty('2024-02-29'), '2024-02-29T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2020-02-29'), '2020-02-29T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2000-02-29'), '2000-02-29T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('1900-02-29'), '', '1900 不是闰年');
+  assert.equal(toIsoDateOrEmpty('2100-02-29'), '', '2100 不是闰年');
+  assert.equal(toIsoDateOrEmpty('2023-02-28'), '2023-02-28T00:00:00.000Z');
+  assert.equal(isLeapYear(2024) && !isLeapYear(1900) && isLeapYear(2000), true);
+  assert.equal(daysInMonth(2024, 2), 29);
+  assert.equal(daysInMonth(2023, 2), 28);
+  assert.equal(daysInMonth(2024, 4), 30);
+  assert.equal(daysInMonth(2024, 12), 31);
+});
+
+await test('F.3 长数字里的四位片段不许被当成"年"（带连字符的 ISBN 会被解析成公元 4258 年）', () => {
+  assert.equal(toIsoDateOrEmpty('978-7-02-004258-1'), '', 'ISBN 被当成日期：' + toIsoDateOrEmpty('978-7-02-004258-1'));
+  assert.equal(toIsoDateOrEmpty('12345-6-7'), '');
+  assert.equal(toIsoDateOrEmpty('9787544253283'), '');
+  assert.equal(toIsoDateOrEmpty('ISSN 1000-0054'), '');
+  assert.equal(toIsoDateOrEmpty('第2011期'), '');
+});
+
+await test('F.4 年份区间守卫（1000~2100）', () => {
+  assert.equal(toIsoDateOrEmpty('0001-01-01'), '');
+  assert.equal(toIsoDateOrEmpty('3025-05-05'), '');
+  assert.equal(toIsoDateOrEmpty('1500-01-01'), '1500-01-01T00:00:00.000Z', '古籍初版日期要留得住');
+});
+
+await test('F.5 一格多个日期时取"最精确、最靠左"的那个', () => {
+  assert.equal(toIsoDateOrEmpty('2010-09-10(威尼斯电影节)\n2011-03-18(中国大陆)'),
+    '2010-09-10T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty('2011-03 与 2011-06-20'), '2011-06-20T00:00:00.000Z',
+    '先出现只到月的串时，不许放弃后面精确到日的那个');
+  assert.equal(toIsoDateOrEmpty('2023-02-30 应为 2023-03-01'), '2023-03-01T00:00:00.000Z',
+    '前面那个日期不存在时应该继续往后找');
+});
+
+await test('F.6 精度补全是显式的（precision / dayRejected 可查，不是隐式行为）', () => {
+  assert.deepEqual(extractCalendarDate('2011-03'),
+    { year: 2011, month: 3, day: null, precision: 'month', dayRejected: false });
+  assert.deepEqual(extractCalendarDate('2024-02-31'),
+    { year: 2024, month: 2, day: null, precision: 'month', dayRejected: true });
+  assert.deepEqual(extractCalendarDate('2011-03-18'),
+    { year: 2011, month: 3, day: 18, precision: 'day', dayRejected: false });
+  assert.deepEqual(extractCalendarDate('2017'),
+    { year: 2017, month: null, day: null, precision: 'year', dayRejected: false });
+  assert.equal(extractCalendarDate('待出版'), null);
+  assert.equal(extractCalendarDate(''), null);
+});
+
+await test('F.7 输出的非空值必须是能被解析回同一个年月的合法 UTC 时刻（防形状漂移）', () => {
+  const samples = ['2011-03-18', '2011/3/18', '2011年3月18日', '1995-07-19(法国)', '2011-03', '2024-02-29'];
+  samples.forEach((v) => {
+    const iso = toIsoDateOrEmpty(v);
+    assert.ok(iso, `样本不该变空：${v}`);
+    const t = Date.parse(iso);
+    assert.ok(!Number.isNaN(t), `Date.parse 不认我们的输出：${iso}`);
+    const d = new Date(t);
+    const p = extractCalendarDate(v);
+    assert.equal(d.getUTCFullYear(), p.year);
+    assert.equal(d.getUTCMonth() + 1, p.month);
+    assert.equal(d.getUTCDate(), p.day || 1, 'UTC 读回的日子必须与我们的补全一致（不能有 8 小时偏移）');
+  });
+});
+
+await test('F.8 Obsidian 侧不回归：合法日期的归一结果与第 12 轮完全一致', () => {
+  // 这一条是"不许因为修 Notion 而把 Markdown 那边改坏"的直接防线
+  assert.equal(toPlainDateOrEmpty('2023-05-06 12:34'), '2023-05-06');
+  assert.equal(toPlainDateOrEmpty('2012年8月'), '2012-08');
+  assert.equal(toPlainDateOrEmpty('1995-07-19(法国)'), '1995-07-19');
+  assert.equal(toPlainDateOrEmpty('2001'), '2001');
+  assert.equal(toPlainDateOrEmpty('2011-03-18'), '2011-03-18');
+});
+
+await test('F.9 Obsidian 侧口径：形状合法就照录（不把有值的一格变空），认不出的一律交空', () => {
+  // 日子不存在但形状合法 → Markdown 侧原样留着（用户看得见也能改），Notion 侧才否决
+  assert.equal(toPlainDateOrEmpty('2024-02-31'), '2024-02-31');
+  assert.equal(toIsoDateOrEmpty('2024-02-31'), '', '同一个值在 Notion 侧必须留空');
+  // 收紧的那一类：旧实现会从 ISBN 里掐四位当"年-月"，那是造值
+  assert.equal(toPlainDateOrEmpty('2024-13-01'), '2024', '月份越界时保住年份，不把有值的一格变空');
+  assert.equal(toIsoDateOrEmpty('2024-13-01'), '', '同一个值在 Notion 侧仍然留空');
+  assert.equal(toPlainDateOrEmpty('978-7-02-004258-1'), '', 'ISBN 不许再被写成 4258-01');
+  assert.equal(toPlainDateOrEmpty('待出版'), '');
+  assert.equal(toPlainDateOrEmpty(''), '');
+});
+
+await test('F.10 走真实列：markedAt 非法时该列为空，其余列不受牵连', () => {
+  const bad = buildNotionCsv('book', [{ ...BOOK_FULL, markedAt: '2024-02-31' }]);
+  const header = bad.content.split('\r\n')[0];
+  const idx = bad.columns.indexOf('标记日期');
+  const row = bad.content.split('\r\n')[1];
+  const cells = row.match(/"[^"]*"/g);
+  assert.equal(cells[idx].replace(/^"|"$/g, ''), '', `非法日期被写进 CSV 列：${row.slice(0, 80)}`);
+  // 同一行的其它列照常（标题、链接、状态）
+  assert.ok(row.includes('活着'), '不该因为一个日期非法就丢掉整行：' + row.slice(0, 120));
+  assert.ok(header.includes('标记日期'));
 });
 
 console.log(`\n===== Notion 交付层测试结果: ${passed} 通过, ${failed} 失败 =====`);
