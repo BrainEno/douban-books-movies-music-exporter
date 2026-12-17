@@ -288,9 +288,19 @@ workflow 做的事，按顺序（**每一关都可能把发布挡下来**）：
    第 13 轮去掉了 `--target main`：tag 已存在时用 `--verify-tag` 把 Release 定在 tag 的 commit 上，
    写死 `--target` 反而是"页面显示的 commit ≠ 构建用的源码"的来源。
 6. **发布后验证**（第 13 轮新增，取代原来只会 echo 提醒的最后一步）—— 不带任何凭证取
-   `raw/…/main/script.meta.js` 与 `script.user.js`、取 Release 附件，逐字节比 sha256，
-   再比两个通道的 `@version` 是否一致；jsDelivr 只报可达性（缓存 1–12h，不作为失败条件）。
-   取不到就判失败——**仓库一旦转私有，只有用户那边会静默失败**。
+   `raw/…/main/script.meta.js` 与 `script.user.js`、匿名下载 Release 附件，逐字节比 sha256，
+   再用 `gh api` 的 `assets[].digest`（服务端权威）交叉核对，比两个通道的 `@version`；
+   jsDelivr 只报可达性（缓存 1–12h，不作为失败条件）。取不到就判失败——
+   **仓库一旦转私有，只有用户那边会静默失败**。
+   ⚠️ `v2.7.0` 首跑（run `50120564638`）这一步是**红的**，而发布本身没问题：
+   `gh release create` 返回后一秒内去匿名下载附件，会拿到一个 38 字节的错误页 → 哈希自然不符。
+   现在重试 4 次（5/10/15s 退避）+ 取回内容必须过 `head -c 200 | grep -q UserScript` 体检，
+   失败原因一律写成 `::error::` 注解。完整经过见 `docs/REPORT-ROUND13.md` §5.1。
+7. **怎么在沙箱里读到 runner 日志**（第 13 轮踩出来的路径）：日志正文放在
+   `*.blob.core.windows.net`，沙箱 `gh run view --log` 直接 EOF；
+   但 `gh api repos/<owner>/<repo>/actions/jobs/<jobId>/logs` 的**报错文本里带签名 URL**，
+   把那个 URL 交给能出公网的抓取工具即可读到全文。`gh api .../check-runs/<id>/annotations`
+   则只给 `Process completed with exit code 1.` —— 所以判据必须自己写成注解。
 
 > 附件上传在**本沙箱**里做不到（`uploads.github.com` 直接 EOF，v2.2.0 那次实测过），
 > 但 workflow 跑在 GitHub 自己的 runner 上，不受这个限制。
