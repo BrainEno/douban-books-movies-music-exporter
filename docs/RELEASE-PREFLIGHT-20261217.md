@@ -122,3 +122,19 @@ README 第 12 轮的写法容易读成后者，本轮一并改掉。
 - 旧用户从 `github.com/.../raw/...`（302 那条）迁到 `raw.githubusercontent.com` 的
   实际跟随情况：取决于管理器是否接受 updateURL 变更，属真机项
 - jsDelivr 的缓存延迟（1–12h）：只能事后抽查，不能预先证明
+
+---
+
+## 8. 本文写完之后发生的事（补记）
+
+- **流水线首跑**：推 `v2.6.0` tag → run `50114175995`，10 步全绿 / 5m0s，
+  Release 附件 `assets[].digest` 与本机从 `b4c76e1` 重建的结果逐字节一致。
+  第 12 轮 §9.3 的 TODO-8（"流水线从未真跑"）关闭。
+- **dry-run 首跑**：run `50117377006`（`workflow_dispatch`，`tag=v2.6.0 dry_run=true`，本轮分支 ref）
+  → success，且 `发布到 GitHub Release` / `发布后验证更新通道` 两步正确 `skipped`。
+- §6 清单第 3–4 条（匿名取 raw）由平台侧抓取工具做掉了：`raw/…/main/script.meta.js` 与
+  `cdn.jsdelivr.net/gh/…@main/script.user.js` 均可读，`@version 2.6.0`；
+  顺带发现 **`raw/…/v2.3.0/script.user.js` 取不到**（该 tag 树里没有这个文件）→ README 的固定版本链接已改。
+  第 5 条（Release 附件 == 构建）由流水线在 runner 上核对；沙箱 `curl` 到 raw 仍是 `SSL_ERROR_SYSCALL`，
+  `gh run view --log` 也取不到日志正文（`results-receiver.actions.githubusercontent.com` 直接 EOF）——
+  这两条限制要写进环境说明，别让人以为流水线日志可以本地复查。

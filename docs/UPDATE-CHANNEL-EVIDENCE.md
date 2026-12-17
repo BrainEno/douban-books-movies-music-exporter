@@ -126,6 +126,8 @@
 | raw `@main` 匿名可读 | ✓ `@version 2.6.0`，两条 URL 成对 | 本轮 fetch 记录（§Q6） |
 | jsDelivr `@main` 匿名可读 | ✓ 全文可取，`@version 2.6.0` | 本轮 fetch 记录（§Q6） |
 | 历史补发 | `v2.4.0` / `v2.5.0` 两个 Release 已建（无附件，理由见预检报告） | `gh release list` |
+| **流水线 dry-run 首跑** | **成功**；`发布到 GitHub Release` 与 `发布后验证更新通道` 两步按 `if: env.DRY_RUN != 'true'` 正确 **skipped** | run `50117377006`（`workflow_dispatch`，`tag=v2.6.0 dry_run=true`，跑在本轮分支 ref 上） |
+| 发版预检的 shell 本体 | 本机重放 **5 组**：正例 2（==main / 落后于 main）、反例 3（tag 名不合规 `exit 1`、非祖先 dry-run 只报告 `exit 0`、非祖先正式模式 `exit 1`） | 从 `.github/workflows/release.yml` 第 65–88 行**原样抽出**（`awk NR>=65 && NR<=88`）后在 `git worktree --detach` 里跑，`origin` 指向真 GitHub |
 
 > **这张表是本轮相对第 12 轮最实质的变化**：第 12 轮只能写"流水线已写好但从未跑过"，
 > 本轮它跑过一次并且产物可核对。仍然剩下的只有 🟨 那一条链：管理器在用户机器上的实际行为。

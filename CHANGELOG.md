@@ -79,6 +79,18 @@
 - README 修一条**真实死链**：固定版本示例写的是 `raw/…/v2.3.0/script.user.js`，而 `script.user.js`
   是第 12 轮才产出的文件（`git ls-tree v2.3.0 -- script.user.js` 为空 → 该地址 404，本轮匿名抓取实测取不到）。
   改成 `v2.6.0`，并加一句"别用 v2.4.0 以前的 tag 固定版本"。
+- dry-run 首跑通过：run `50117377006`（`workflow_dispatch` + `dry_run=true`）全绿，
+  `发布到 GitHub Release` 与 `发布后验证更新通道` 两步按 `if` 条件正确 skipped → 新加的输入参数不是摆设。
+  预检的内联 shell（`.github/workflows/release.yml` 第 65–88 行）另在本机重放 5 组：
+  2 正例 + 3 反例（`v2.6` 名字不合规 `exit 1`；非祖先在 dry-run 只报告 `exit 0`、在正式模式 `exit 1`）。
+  ⚠️ 顺手纠一个自己记错的点：**没有** `tools/check-release-preflight.mjs` 这个文件，
+  预检就是 workflow 里的内联 shell（`ls tools/` 只有 `check-release-tag.mjs`）——
+  "门禁到底在不在"必须按文件原文核对，这是第 12 轮同类的教训。
+- 跨版本对照实验：同一批畸形样本分别喂给旧构建（`b4c76e1` = v2.6.0，用 `git worktree` 检出后直接 import 它的 `src/`）与新构建（HEAD = v2.7.0）：
+  **四种媒体的列名哈希完全一致**（升级后不必重建 Notion 数据库），变的内容只有日期格；
+  旧版把 ISBN `978-7-02-004258-1` 写成 Notion `4258-01-01T00:00:00.000Z` / Obsidian `4258-01`
+  （**一个公元 4258 年的假日期**），新版两格都留空。详见 `docs/REPORT-ROUND13.md` §2。
+- 新增 `docs/REPORT-ROUND13.md`：本轮全部真实环境验证的汇总报告。
 - 新增 `docs/UPDATE-CHANNEL-EVIDENCE.md`：把"自动更新能不能成"拆成九问，每条标
   🟩 源码/单元已验证 / 🟦 官方文档确认 / 🟨 只能真机验证，并列出沙箱做不到的四项。
   第 12 轮把这三类混在一起写，本轮分开——**🟨 一律写"未验证"，不许由前两级推出来**。
