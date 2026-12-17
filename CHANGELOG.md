@@ -47,6 +47,9 @@
   并新增 D.2b（完整日期不许静默变空）/ D.2c（Obsidian 精度不变）；`docs/NOTION_SCHEMA.md` 重新生成。
   ⚠️ 边界：离线只能证明"我们发出的形状与 Notion 往返格式一致"，
   **真机导入回读仍是必须做的一步**（见 `docs/REAL-RUN-A-20261217.md` §2-7 / §4）。
+- 门禁（本机 2.6.0 重建后）：**30 套件 941 项单测 / 端到端 90 项 / 0 失败**，`npm run lint` 通过，
+  `npm run build` 两次逐字节一致（`script.js` == `script.user.js`，md5 `7ac518c4…`，579,779 B）。
+  CI 侧 PR #16 的 `test` job 在 head `c9c16b7` / `7cfc025` / `412f4f7` 上均 pass。
 - 测试：新增 `test_update_channel.mjs`（21 项，A~D 纯函数 + E 组直接核对真实构建产物）；
   `test_e2e.mjs` 新增 **E2E.89 / 89b / 89c**（粘贴安装、官方通道查到新版、已是最新三种现场），
   驱动器加了 `gmInfo` 注入与 `updateRow` 快照。`tools/check-bundle-modules.mjs` 补登记
