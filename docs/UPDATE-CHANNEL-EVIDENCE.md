@@ -131,6 +131,7 @@
 | **但"发布后验证"这一步首跑红了** | 不是发布坏了：附件刚上传完 1 秒就去匿名下载，拿到 **38 字节错误页** → 哈希不符。已加重试 + 内容体检 + 服务端 digest 交叉核对，并用 `curl`/`gh` 打桩在本机重放 4 种模式（正常 / 竞态 / meta 落后 / 附件被换） | `docs/REPORT-ROUND13.md` §5.1 |
 | **修好后的重跑** run `50124370305` | 11 步全绿：② 三个附件匿名下载全部 == 构建；③ `meta=user=2.7.0`；④ `main` == Release。首次走通「Release 已存在 → `gh release edit` + `upload --clobber`」这条路 | run 日志 |
 | 重跑同时抓到：②b 因缺 `GH_TOKEN` **静默跳过** | 已补 env 并把跳过改成 `::warning::` 注解（`api.github.com` 可读，不依赖日志正文） | `docs/REPORT-ROUND13.md` §5.2 |
+| **最终派发** run `50127064244`（`--ref main`） | 11 步全绿，①②②b③④⑤ **六个子检查全部真执行并通过**（服务端 digest == 构建 ×3）；check-run 注解只剩 Node 20 弃用警告 | run 日志 + `gh api .../check-runs/<id>/annotations` |
 | jsDelivr 缓存滞后（**实测到区间**） | 发布 18:05:10Z 当时仍返回 **2.6.0**（579,779 B），18:23 已返回 **2.7.0**（581,874 B）→ 本仓库观测滞后 5–18 分钟；仍**只报不判** | 两次 run 日志 ⑤ |
 | `--clobber` 重传后服务端 digest 不变 | `b6537c87749c6dd9…` / `60fed12120290a9b…` 与首跑完全相同 → 同一源码两次构建逐字节一致（构建可复现，真环境版） | `gh api .../releases/tags/v2.7.0` |
 | 发版预检的 shell 本体 | 本机重放 **5 组**：正例 2（==main / 落后于 main）、反例 3（tag 名不合规 `exit 1`、非祖先 dry-run 只报告 `exit 0`、非祖先正式模式 `exit 1`） | 从 `.github/workflows/release.yml` 第 65–88 行**原样抽出**（`awk NR>=65 && NR<=88`）后在 `git worktree --detach` 里跑，`origin` 指向真 GitHub |
