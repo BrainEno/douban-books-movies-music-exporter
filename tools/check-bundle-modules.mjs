@@ -70,7 +70,10 @@ const BUNDLE_SYMBOLS = {
   'note-parser': 'parseNoteItems',
   'export-builder': 'buildBroadcastMarkdown',
   // 第 11 轮加的交付层助手：它们没接上，包里的审计块就只是"看起来生成了"
-  'export-pure': ['effectiveSchema', 'reconcileFieldsForGroup', 'groupAllowedFieldIds'],
+  'export-pure': ['effectiveSchema', 'reconcileFieldsForGroup', 'groupAllowedFieldIds',
+    // 第 14 轮 P1：抓取点的日期归一。它一旦被断线，esbuild 就把整个函数 tree-shake 掉
+    // （本机实测：去掉调用点 → 产物里 0 次；接回来 → 2 次），所以查符号名等于查接线。
+    'normalizeMarkedAtText'],
   'fetch-status-extra': null,
   'xlsx-builder': 'buildXlsx',
   'zip-builder': 'createZip',
@@ -83,7 +86,7 @@ const BUNDLE_SYMBOLS = {
   'dedupe': 'renderDedupeReport',
   'notion-builder': 'buildNotionCsv',
   'notion-schema': 'buildNotionMigrationPlan',
-  'list-scope': 'pickListScope',
+  'list-scope': ['pickListScope', 'findItemContainer'],
   'time-filter': 'decideStopPaging',
   'broadcast-parser': 'parseBroadcastItems',
   'broadcast-flow': 'mergeBroadcastPage',

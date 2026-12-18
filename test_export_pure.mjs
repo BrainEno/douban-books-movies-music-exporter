@@ -10,12 +10,16 @@
 //   P1-12 风控熔断信号            → isBlockedError
 
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { toIsoDateOrEmpty } from './src/notion-builder.mjs';
 
 import {
   resolveItemMediaType,
   isNoteItem,
   withMediaTypeAliases,
   toCellText,
+  normalizeMarkedAtText,
   getFieldValue,
   FIELD_SCHEMA,
   NOTE_FIELD_SCHEMA,
@@ -698,6 +702,86 @@ await test('K.6 广播表头真的会多出这些列（对账结果落到 getSpr
   for (const f of BROADCAST_FIELD_SCHEMA) {
     assert.ok(headers.includes(f.id), `表头缺 ${f.id}：对账补了字段但没进表头 = 白补`);
   }
+});
+
+// ============================================================
+// L. 抓取点的日期形状归一（第 14 轮 P1）
+//
+// 用户交付文件里影视 914 条、音乐 544 条的 `标记日期` 全是 `2017/11/16`（码点 0x2f，
+// 不是显示层欺骗的那种连字符——本轮重新用码点核过），根因是列表页解析里那句
+//   normalizeText(dateClone.textContent).replaceAll("-", "/")
+// 而 Notion 只认 ISO 8601，于是那一列整列变空（docs/REPORT-ROUND13.md §3/§4）。
+// v2.7.0 是在 Notion 导出层补救；本轮把**抓取点**改对，顺带让 CSV / XLSX / Obsidian /
+// JSON 存档也拿到同一种形状。
+// ============================================================
+
+await test('L.1 豆瓣本来就写的连字符：一字不动', () => {
+  assert.equal(normalizeMarkedAtText('2017-11-16'), '2017-11-16');
+  assert.equal(normalizeMarkedAtText('2024-10-09 00:40:05'), '2024-10-09 00:40:05');
+});
+
+await test('L.2 斜杠形状（旧存档 / 旧页面写法）归一成 ISO 日期', () => {
+  // 这就是用户那批文件里的真实形状
+  assert.equal(normalizeMarkedAtText('2017/11/16'), '2017-11-16');
+  assert.equal(normalizeMarkedAtText('2024/10/09 00:40:05'), '2024-10-09 00:40:05');
+  // 单位数月补零，否则 Notion / Date.parse 两边形状不一致
+  assert.equal(normalizeMarkedAtText('2017/4/3'), '2017-04-03');
+});
+
+await test('L.3 只到月就停在只到月：补 01 是交付层的事，不是抓取层的事', () => {
+  assert.equal(normalizeMarkedAtText('2017/11'), '2017-11');
+  assert.equal(normalizeMarkedAtText('2011/3'), '2011-03');
+});
+
+await test('L.4 不是日期的斜杠一律不碰（归一函数不能变成猜测器）', () => {
+  assert.equal(normalizeMarkedAtText('A/B 版'), 'A/B 版');
+  assert.equal(normalizeMarkedAtText('C++/CLI 2017'), 'C++/CLI 2017');
+  assert.equal(normalizeMarkedAtText('2017/11/16 (标记 2023/11/05 想看)'), '2017-11-16 (标记 2023-11-05 想看)');
+});
+
+await test('L.5 非日期文本与 ISBN 原样返回（合法性判定留给 extractCalendarDate）', () => {
+  assert.equal(normalizeMarkedAtText('待出版'), '待出版');
+  assert.equal(normalizeMarkedAtText('978-7-02-004258-1'), '978-7-02-004258-1');
+  assert.equal(normalizeMarkedAtText(''), '');
+  assert.equal(normalizeMarkedAtText(null), '');
+  assert.equal(normalizeMarkedAtText(undefined), '');
+  assert.equal(normalizeMarkedAtText('   '), '');
+});
+
+await test('L.6 幂等：抓一次和重放旧存档再归一，结果必须相同', () => {
+  for (const raw of ['2017/11/16', '2017-11-16', '2024-10-09 00:40:05', '2017/11', '待出版', '2017/11/16 (标记 2023/11/05 想看)']) {
+    const once = normalizeMarkedAtText(raw);
+    assert.equal(normalizeMarkedAtText(once), once, `${raw} 归一两次结果不同`);
+  }
+});
+
+await test('L.7 与 Notion 交付层的契约：抓取点归一后必须可导入，且不新增丢值', () => {
+  // 归一后的标准形状 → Notion 认
+  assert.equal(toIsoDateOrEmpty(normalizeMarkedAtText('2017/11/16')), '2017-11-16T00:00:00.000Z');
+  assert.equal(toIsoDateOrEmpty(normalizeMarkedAtText('2017/11')), '2017-11-01T00:00:00.000Z');
+  // 抓取点不该把「Notion 会拒的值」变成它能收的值——不存在的日子仍由交付层拦
+  assert.equal(toIsoDateOrEmpty(normalizeMarkedAtText('2024/02/31')), '');
+  assert.equal(toIsoDateOrEmpty(normalizeMarkedAtText('待出版')), '');
+});
+
+await test('L.8 断线守卫：产物里那句 replaceAll("-", "/") 不许回到 markedAt 上', () => {
+  // 读构建产物而不是源码：源码改了没重新构建，用户拿到的还是旧行为
+  const bundle = fs.readFileSync(path.join(process.cwd(), 'script.js'), 'utf-8');
+  const lines = bundle.split('\n').filter((l) => l.includes('markedAt ='));
+  assert.ok(lines.length >= 1, `产物里找不到 markedAt 赋值行（${lines.length}）`);
+  for (const line of lines) {
+    // 宽松到「任何 replaceAll 都不许出现在 markedAt 赋值行上」：上一版这里写的是
+    // 只匹配 `"-"`→`"/"` 的正则，结果变异测试（把旧行为塞回去）照样绿灯——
+    // 因为引号交替组写错了（`(|')` 匹配不到 `"`）。宁可粗一点，别再靠正则的边角。
+    assert.ok(
+      !/\.replaceAll\(/.test(line),
+      `markedAt 赋值行又出现了 replaceAll（形状转换应在 normalizeMarkedAtText 内完成）：${line.trim().slice(0, 140)}`,
+    );
+  }
+  assert.ok(
+    bundle.includes('normalizeMarkedAtText(dateClone.textContent)'),
+    '列表页解析没有接上 normalizeMarkedAtText（半接线：代码写了但没调用）',
+  );
 });
 
 // ============================================================

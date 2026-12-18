@@ -4009,6 +4009,108 @@ await test('E2E.89c 线上版本与本机一致时明确说"已是最新"（且�
     '已绑定更新源的安装不该再出现"改用官方链接重装"的提示');
 });
 
+await test('E2E.90 列表页日期一路到 Notion CSV 都是 ISO：抓取点不许把 `-` 换成 `/`（第 14 轮 P1）', () => {
+  // 夹具里写的是豆瓣列表页的真实形状（连字符）。旧实现在 parseCurrentPageItems 里多做了一步
+  // `.replaceAll("-", "/")`（大概是照顾 Excel），于是存档、CSV、Notion 全链路都拿到
+  // `2019/06/21` 这种 Notion 直接拒收的形状 —— 用户交付文件里影视 914 条 / 音乐 544 条
+  // 标记日期整列变空，根子就在这一步（docs/REPORT-ROUND13.md §3、§4；本轮见 §9）。
+  const items = jsonItemsOf(sRolesMovie);
+  const it = items.find((x) => String(x.subjectId) === '300001');
+  assert.ok(it, `JSON 里应有夹具条目 300001，实际：${items.map((x) => x.subjectId).join(', ')}`);
+  assert.equal(it.markedAt, '2019-06-21', `存档里的标记日期应保持连字符形状，实际：${JSON.stringify(it.markedAt)}`);
+  // 同一个容器走错的连带后果（第 14 轮 P1b）：简评和我的评分也读不到。
+  // 夹具里 .comment 与 .date 内嵌的 rating5-t 都在 li 之外，所以这两项曾经是静默变空的。
+  assert.equal(it.comment, '神作', `简评应随条目容器一起拿回来，实际：${JSON.stringify(it.comment)}`);
+  assert.equal(String(it.myRating), '5', `评分（来自 .date 里的 rating5-t）应拿回来，实际：${JSON.stringify(it.myRating)}`);
+
+  const notion = notionDeliverable(sRolesMovie);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0];
+  const di = header.indexOf('标记日期');
+  const ii = header.indexOf('条目ID');
+  assert.ok(di >= 0 && ii >= 0, `Notion 表头应含「标记日期」「条目ID」，实际：${header.join(' | ')}`);
+  const row = rows.slice(1).find((r) => String(r[ii]) === '300001');
+  assert.ok(row, `Notion 行里应找到 300001，实际：${rows.slice(1).map((r) => r[ii]).join(', ')}`);
+  assert.equal(
+    row[di],
+    '2019-06-21T00:00:00.000Z',
+    `Notion 的标记日期必须是可导入的 ISO（v2.7.0 那套归一仍然生效），实际：${JSON.stringify(row[di])}`,
+  );
+});
+
+await test('E2E.90b 音乐列表页同样：JSON 存档与 Notion 列同一个日期，不再各写一套', () => {
+  const items = jsonItemsOf(sRolesMusic);
+  const it = items.find((x) => String(x.subjectId) === '600001');
+  assert.ok(it, 'JSON 里应有夹具条目 600001');
+  assert.equal(it.markedAt, '2018-04-04', `实际：${JSON.stringify(it.markedAt)}`);
+  const notion = notionDeliverable(sRolesMusic);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0];
+  const di = header.indexOf('标记日期');
+  const ii = header.indexOf('条目ID');
+  const row = rows.slice(1).find((r) => String(r[ii]) === '600001');
+  assert.ok(row, 'Notion 行里应找到 600001');
+  assert.equal(row[di], '2018-04-04T00:00:00.000Z', `实际：${JSON.stringify(row[di])}`);
+});
+
+// 场景 24b：同一页两条条目，且**只有列表页**（不补详情）——第 14 轮 P1b 的回归防线。
+// 条目容器一旦找错（例如停在 ul.title 里的 li），相邻条目的 .date 就会互相串，
+// 或两条都变空；而"变空"在只补详情的那条路径上会被详情值盖掉，所以必须用不补详情的场景才看得见。
+let sTwoRows;
+try {
+  sTwoRows = await runBrowserExport({
+    url: MOVIE_ROLES_URL,
+    listHtml: loadFixture('movie-roles-list-two.html'),
+    routes: { '/subject/300001/': loadFixture('movie-detail-300001.html') },
+    formats: ['json', 'spreadsheet', 'notion'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+  });
+} catch (e) {
+  sTwoRows = sTwoRows || null;
+}
+
+await test('E2E.90c 同页两条各自的容器：日期/简评/评分不许串到邻条（容器限定的唯一证据）', () => {
+  assert.ok(sTwoRows, '场景 24b 应跑起来');
+  const items = jsonItemsOf(sTwoRows);
+  const a = items.find((x) => String(x.subjectId) === '300001');
+  const b = items.find((x) => String(x.subjectId) === '300002');
+  assert.ok(a && b, `两条都应在存档里，实际 subjectId：${items.map((x) => x.subjectId).join(', ')}`);
+  // 甲：详情补抓过（fetchStatus completed），乙：只有列表页 —— 但列表级字段两条都必须有
+  assert.equal(a.markedAt, '2019-06-21', `甲的标记日期实际：${JSON.stringify(a.markedAt)}`);
+  assert.equal(b.markedAt, '2020-11-11', `乙的标记日期实际（串到甲就是容器上跳了）：${JSON.stringify(b.markedAt)}`);
+  // 评分来自各自 .date 里内嵌的 ratingN-t（class），不是从日期串里抠数字
+  assert.equal(String(a.myRating), '5', `甲的评分实际：${JSON.stringify(a.myRating)}`);
+  assert.equal(String(b.myRating), '3', `乙的评分实际（读成 5 就是串到邻条）：${JSON.stringify(b.myRating)}`);
+  for (const it of [a, b]) {
+    assert.ok(!/^\d{4}$/.test(String(it.myRating)), `评分绝不该是年份形状：${it.myRating}`);
+  }
+  // 简评：夹具里只有甲写了 .comment，乙必须是空 —— 这证明容器没有上跳到 grid-view
+  assert.equal(a.comment, '神作', `实际：${JSON.stringify(a.comment)}`);
+  assert.ok(!b.comment, `乙不该拿到甲的简评，实际：${JSON.stringify(b.comment)}`);
+  // 摘要：豆瓣列表页的 div.abstract 在存档里叫 intro（`.intro` 优先，`.abstract` 兜底）
+  assert.ok(String(a.intro).includes('2001'), `甲的摘要实际：${JSON.stringify(a.intro)}`);
+  assert.ok(String(b.intro).includes('1988'), `乙的摘要实际（串了就说明容器上跳/下漏了）：${JSON.stringify(b.intro)}`);
+
+  const notion = notionDeliverable(sTwoRows);
+  const rows = parseCsvRows(notion.csv);
+  const header = rows[0];
+  const di = header.indexOf('标记日期');
+  const ii = header.indexOf('条目ID');
+  assert.ok(di >= 0 && ii >= 0, `表头应含「标记日期」「条目ID」，实际：${header.join(' | ')}`);
+  const cell = (id, idx) => {
+    const r = rows.slice(1).find((x) => String(x[ii]) === id);
+    return r ? r[idx] : null;
+  };
+  assert.equal(cell('300001', di), '2019-06-21T00:00:00.000Z', `实际：${JSON.stringify(cell('300001', di))}`);
+  assert.equal(cell('300002', di), '2020-11-11T00:00:00.000Z', `实际：${JSON.stringify(cell('300002', di))}`);
+  const ri = header.indexOf('我的评分');
+  if (ri >= 0) {
+    assert.equal(String(cell('300001', ri)), '5', `Notion 甲的评分实际：${JSON.stringify(cell('300001', ri))}`);
+    assert.equal(String(cell('300002', ri)), '3', `Notion 乙的评分实际：${JSON.stringify(cell('300002', ri))}`);
+  }
+});
+
 // ============================================================
 // 汇总
 // ============================================================

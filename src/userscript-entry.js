@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.7.0
+// @version      2.8.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -180,6 +180,8 @@ import {
 // 过去这个文件里还留着一份从 esbuild 产物回粘出来的副本（FIELD_SCHEMA2 / buildObsidianMd2 …），
 // 字段对话框读的是那份、CSV/XLSX 生成读的是这份，两者已经漂移。现在对话框与导出层共用同一 schema。
 import {
+  // 第 14 轮 P1：列表页 .date 的形状归一（旧实现随后把 `-` 换成 `/`，见函数注释）
+  normalizeMarkedAtText,
   FIELD_SCHEMA,
   NOTE_FIELD_SCHEMA,
   validateSelectedFields,
@@ -214,6 +216,7 @@ import {
 // 阶段 3 / P1-16：列表容器限定 —— 把侧栏推荐、页脚、评论里的 subject 链接挡在导出之外
 import {
   pickListScope,
+  findItemContainer,
   describeListScope,
   LIST_CONTAINER_SELECTORS,
 } from './list-scope.mjs';
@@ -1361,14 +1364,11 @@ import {
           anchor.textContent || anchor.getAttribute("title")
         );
         if (!title) return;
-        let container = anchor;
-        while (container && container !== doc.body) {
-          if (container.matches && (container.matches(".item") || container.matches("li") || container.matches(".grid-view > div") || container.matches(".article > div") || container.matches(".doulist-item") || container.matches(".subject-item"))) {
-            break;
-          }
-          container = container.parentElement;
-        }
-        const node = container || anchor;
+        // 第 14 轮 P1b：旧代码在这里「命中任意选择器就 break」，而选择器里有 li——
+        // 豆瓣书/影/音列表是 div.item > div.info > ul.title > li > a，于是停在 li，
+        // 而 .date（标记日期 + 评分）和 .comment（简评）是 ul.title 的兄弟，读不到。
+        // 现在交给 findItemContainer：优先就近的条目级强容器，li 只作兜底。
+        const node = findItemContainer(anchor, doc) || anchor;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -1394,7 +1394,9 @@ import {
             item.myRating = ratingMatch ? ratingMatch[1] : "";
             ratingSpan.remove();
           }
-          item.markedAt = normalizeText(dateClone.textContent).replaceAll("-", "/");
+          // 第 14 轮 P1：旧实现在这里把 `-` 换成 `/`（照顾 Excel），结果 Notion 整列拒收。
+          // 抓取点只统一形状、不判断合法性——判断仍由导出层的 extractCalendarDate 负责。
+          item.markedAt = normalizeMarkedAtText(dateClone.textContent);
         }
         const commentEl = qs(".comment", node) || qs(".doulist-subject-comment", node);
         if (commentEl) {

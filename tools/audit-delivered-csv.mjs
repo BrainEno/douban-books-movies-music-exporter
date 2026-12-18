@@ -11,7 +11,8 @@
 //      没补详情（只备列表页）/ 补抓失败 / 源站本来就没有 / 导出映射错。
 //      前三类不是 bug，第四类才是；混在一起说成"数据丢了"就会去改不该改的东西。
 //
-// 用法：node tools/audit-delivered-csv.mjs <a.notion.csv> [b.notion.csv ...] [--json]
+// 用法：node tools/audit-delivered-csv.mjs <a.notion.csv|a.md> [...] [--json]
+// （.md 走 Obsidian frontmatter 那套判据：裸日期才是对的，斜杠日期与离谱年份才是 bug）
 // 退出码：0 = 只报告；1 = 发现 date 列里全是不可导入的形状（真 bug，值得拦一下）
 // ============================================================
 
@@ -73,6 +74,80 @@ export function classifyEmptyCause(row, statusIdx) {
   if (ENRICH_SKIP.test(status)) return '只备列表页（未补详情）';
   if (ENRICH_DONE.test(status)) return '已补详情仍为空 → 源站没有 或 映射错';
   return `其它状态：${status}`;
+}
+
+// ── Obsidian 交付：.md 的 frontmatter 日期同样会"看着有值其实没用" ─────────────
+//
+// Obsidian / Dataview 认的是 `published_at: 2023-05-06`（裸日期），
+// 不需要也不能带 Notion 那套 `T00:00:00.000Z`。所以这里的判据与 CSV 不同：
+//   bare_date / year_month / year_only → 正常（后两种是第 13 轮定下的"精度降级"）
+//   slash_date                          → Dataview 不会把它当日期
+//   年份超出 [1000, 2100]                → 假日期。第 13 轮实测到旧实现把
+//                                          ISBN `978-7-02-004258-1` 写成 `4258-01`，
+//                                          导入后是一个公元 4258 年的"标记时间"
+export const PLAUSIBLE_YEAR_RANGE = [1000, 2100];
+
+/** 读 YAML frontmatter 的顶层 `key: value`（只到这里需要的程度，不实现 YAML） */
+export function parseFrontmatter(text) {
+  const clean = String(text ?? '').replace(/^\uFEFF/, '');
+  if (!clean.startsWith('---')) return { fields: [], hasFrontmatter: false };
+  const end = clean.indexOf('\n---', 3);
+  if (end < 0) return { fields: [], hasFrontmatter: true, unterminated: true };
+  const block = clean.slice(clean.indexOf('\n') + 1, end);
+  const fields = [];
+  for (const line of block.split('\n')) {
+    if (!line.trim() || /^\s/.test(line) || line.trimStart().startsWith('#')) continue; // 缩进行属于嵌套结构
+    const m = line.match(/^([^:]+):[ \t]*(.*)$/);
+    if (!m) continue;
+    let value = m[2].trim();
+    if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2)
+      || (value.startsWith("'") && value.endsWith("'") && value.length >= 2)) {
+      value = value.slice(1, -1);
+    }
+    fields.push({ key: m[1].trim(), value });
+  }
+  return { fields, hasFrontmatter: true };
+}
+
+const DATEISH_KEY = /(_at$|date|时间|日期|year$)/i;
+
+/** 挑出年份离谱的值（`4258-01` 那一类）：形状像日期，但根本不是一个可能的日子 */
+export function findSuspiciousDate(value) {
+  const v = String(value ?? '').trim();
+  const m = v.match(/^(\d{3,4})(?:[-\/]\d{1,2})?(?:[-\/]\d{1,2})?/);
+  if (!m) return '';
+  const year = Number(m[1]);
+  if (!Number.isFinite(year)) return '';
+  if (year < PLAUSIBLE_YEAR_RANGE[0] || year > PLAUSIBLE_YEAR_RANGE[1]) {
+    return `年份 ${year} 超出合理区间 ${PLAUSIBLE_YEAR_RANGE.join('–')}`;
+  }
+  return '';
+}
+
+export function auditMarkdownText(text, file = '<inline>') {
+  const { fields, hasFrontmatter, unterminated } = parseFrontmatter(text);
+  const keys = {};
+  for (const { key, value } of fields) {
+    if (!DATEISH_KEY.test(key)) continue;
+    const shape = classifyDateShape(value);
+    const entry = keys[key] || (keys[key] = { key, shapes: {}, samples: [], suspicious: [] });
+    entry.shapes[shape] = (entry.shapes[shape] || 0) + 1;
+    if (shape !== 'empty' && entry.samples.length < 3) entry.samples.push(value.slice(0, 40));
+    const why = shape === 'empty' ? '' : findSuspiciousDate(value);
+    if (why && entry.suspicious.length < 3) entry.suspicious.push({ value, why });
+  }
+  return {
+    kind: 'markdown',
+    file,
+    hasFrontmatter: Boolean(hasFrontmatter),
+    unterminated: Boolean(unterminated),
+    fieldCount: fields.length,
+    dateKeys: Object.values(keys),
+  };
+}
+
+export function auditMarkdownFile(file) {
+  return auditMarkdownText(fs.readFileSync(file, 'utf8'), file);
 }
 
 // 文件名 → 媒体类型（决定该看哪份 schema）
@@ -170,7 +245,10 @@ function main() {
     console.error('用法：node tools/audit-delivered-csv.mjs <a.notion.csv> [...] [--json]');
     process.exit(2);
   }
-  const results = args.map((f) => auditFile(f));
+  const csvFiles = args.filter((f) => !/\.md$/i.test(f));
+  const mdFiles = args.filter((f) => /\.md$/i.test(f));
+  const results = csvFiles.map((f) => auditFile(f));
+  const mdResults = mdFiles.map((f) => auditMarkdownFile(f));
   if (asJson) { console.log(JSON.stringify(results, null, 2)); return results; }
   let bad = 0;
   results.forEach((r) => {
@@ -197,9 +275,27 @@ function main() {
       Object.entries(v).forEach(([cause, n]) => console.log(`      ${cause}: ${n}`));
     });
   });
-  console.log(bad ? `\n结论：${bad} 处 Date 列的形状/存在性问题（这就是「标记日期是空的」的直接原因）` : '\n结论：所有 Date 列形状均可导入');
+  if (asJson && mdResults.length) { console.log(JSON.stringify(mdResults, null, 2)); }
+  mdResults.forEach((r) => {
+    console.log(`\n===== ${r.file}（Markdown，frontmatter ${r.fieldCount} 个字段）=====`);
+    if (!r.hasFrontmatter) { console.log('  · 没有 frontmatter（可能是正文页而非条目页），跳过'); return; }
+    if (r.unterminated) { console.log('  ✗ frontmatter 没有闭合的 --- ——这个文件的元数据不可信'); bad += 1; return; }
+    if (!r.dateKeys.length) { console.log('  · 没有日期类字段'); return; }
+    r.dateKeys.forEach((k) => {
+      const shapeText = Object.entries(k.shapes).map(([a, b]) => `${a}=${b}`).join(' ');
+      const badShape = (k.shapes.slash_date || 0) > 0;
+      const verdict = badShape
+        ? '✗ 出现斜杠日期：Obsidian / Dataview 不会把它当日期'
+        : (k.suspicious.length ? '✗ 形状对但年份离谱（见下）' : '✓ 形状可用');
+      console.log(`  ${k.key}：${shapeText} → ${verdict}`);
+      if (badShape || k.suspicious.length) bad += 1;
+      if (k.samples.length) console.log(`      样例：${k.samples.join(' | ')}`);
+      k.suspicious.forEach((x) => console.log(`      ⚠ ${x.value} —— ${x.why}`));
+    });
+  });
+  console.log(bad ? `\n结论：${bad} 处 Date 列/字段的形状或取值问题（这就是「标记日期是空的」的直接原因）` : '\n结论：所有日期形状均可用');
   if (bad) process.exitCode = 1;
-  return results;
+  return mdResults.length ? results.concat(mdResults) : results;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) main();

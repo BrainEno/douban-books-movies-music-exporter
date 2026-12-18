@@ -20,7 +20,7 @@ const NODE_TYPE_TEXT = 3;
 // normalizeText 在 export-pure.mjs 里有一份完全相同的实现（产物里表现为
 // normalizeText / normalizeText2 两份），现在统一从那里导入并再导出，
 // 保持 `import { normalizeText } from './note-parser.mjs'` 的既有调用方不破。
-import { normalizeText } from './export-pure.mjs';
+import { normalizeText, normalizeMarkedAtText } from './export-pure.mjs';
 
 export { normalizeText };
 
@@ -527,10 +527,11 @@ export function parseNoteItems(doc, mode) {
         node,
       ) || qs('time[datetime]', node);
     if (dateEl) {
-      markedAt =
-        normalizeText(
-          dateEl.getAttribute('datetime') || dateEl.textContent || '',
-        );
+      // 第 14 轮 P1：与书影音列表页共用同一个归一（datetime 属性本来是 ISO，
+      // 但豆瓣某些视图只给文本，历史上出现过 `2023/05/06` 这种斜杠形状）。
+      markedAt = normalizeMarkedAtText(
+        dateEl.getAttribute('datetime') || dateEl.textContent || '',
+      );
     }
 
     let summary = '';

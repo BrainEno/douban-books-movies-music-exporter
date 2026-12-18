@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { JSDOM } from 'jsdom';
-import { pickListScope, describeListScope, LIST_CONTAINER_SELECTORS, SUBJECT_ANCHOR_SELECTOR } from './src/list-scope.mjs';
+import { pickListScope, describeListScope, LIST_CONTAINER_SELECTORS, SUBJECT_ANCHOR_SELECTOR, findItemContainer, ITEM_CONTAINER_SELECTOR } from './src/list-scope.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -210,6 +210,107 @@ await test('D.2 限定成功且没有忽略任何链接时，不出现"忽略"�
 await test('D.3 describeListScope 接收 null 不崩', () => {
   assert.equal(typeof describeListScope(null), 'string');
   assert.equal(typeof describeListScope(undefined), 'string');
+});
+
+
+// ============================================================
+// E. findItemContainer：从锚点往上找「这一条」的范围（第 14 轮 P1b）
+//
+// 旧实现的 while 循环「命中任意选择器就 break」，而选择器里含 li。
+// 豆瓣书/影/音列表是 div.item > div.info > ul.title > li > a，
+// 于是停在 li —— 而 .date（标记日期+评分）与 .comment（简评）是 ul.title 的兄弟，
+// 读不到，字段静默变空。这个洞是 E2E.90 逼出来的，不是猜的。
+// ============================================================
+
+const ANCHOR = (doc, text) => Array.from(doc.querySelectorAll('a')).find((a) => (a.textContent || '').includes(text));
+
+await test('E.1 真实列表结构：标题锚点该拿到 div.item，而不是 ul.title 里的 li', () => {
+  const doc = docFile('movie-roles-list.html');
+  const a = ANCHOR(doc, '千与千寻');
+  assert.ok(a, '前置：夹具里有标题锚点');
+  const c = findItemContainer(a, doc);
+  assert.equal(c.tagName, 'DIV');
+  assert.ok(c.classList.contains('item'), `应是 div.item，实际 class=${c.className}`);
+  // 这三样全在 li 之外 —— 旧实现一个都读不到
+  assert.ok(c.querySelector('.date'), '容器里必须有 .date（标记日期 / 评分）');
+  assert.ok(c.querySelector('.comment'), '容器里必须有 .comment（简评）');
+  assert.ok(c.querySelector('.abstract'), '容器里必须有 .abstract');
+});
+
+await test('E.2 用夹具逐条核对：两条各自的 .date 不串（就近优先，不越拿越大）', () => {
+  const doc = docFile('backup-movie-p1.html');
+  const dates = Array.from(doc.querySelectorAll('.item')).map((n) => {
+    const a = n.querySelector('ul.title li a') || n.querySelector('a[href*="/subject/"]');
+    const c = findItemContainer(a, doc);
+    return c.querySelector('.date')?.textContent.trim() || '';
+  });
+  assert.deepEqual(dates, ['2019-06-21', '2020-11-11'], `每条应只看见自己的日期，实际：${JSON.stringify(dates)}`);
+});
+
+await test('E.3 整条就是一个 li 的结构（doulist 风格）：仍然退回那个 li，行为不变', () => {
+  const doc = docOf('<ul class="doulist-ul"><li class="note"><a href="https://movie.douban.com/subject/300002/">片名</a><span class="date">2020-01-01</span></li></ul>');
+  const a = ANCHOR(doc, '片名');
+  const c = findItemContainer(a, doc);
+  assert.equal(c, a.closest('li'), '没有强容器时应落在最近的 li 上');
+  assert.ok(c.querySelector('.date'), '该 li 里本就有 .date');
+});
+
+await test('E.4 li 里嵌着自己的 div（如标签行）：不得把那个内层 div 当条目容器', () => {
+  const doc = docOf('<ul><li><div class="tags"><a href="https://book.douban.com/subject/300003/">书名</a></div><span class="date">2021-03-04</span></li></ul>');
+  const a = ANCHOR(doc, '书名');
+  const c = findItemContainer(a, doc);
+  assert.ok(c.querySelector('.date'), `应落在 li（能看到兄弟 .date），实际 class=${c.className}`);
+});
+
+await test('E.5 锚点裸着没有任何容器：返回锚点本身（绝不上跳到整页）', () => {
+  const doc = docOf('<div id="wrapper"><a href="https://music.douban.com/subject/300004/">专辑</a></div>');
+  const a = ANCHOR(doc, '专辑');
+  assert.equal(findItemContainer(a, doc), a);
+});
+
+await test('E.6 强容器有多层时取最近的：外层 wrapper 不得盖掉本条', () => {
+  const html = '<div class="grid-view"><div class="wrap"><div class="item"><a href="https://movie.douban.com/subject/300005/">甲</a><div class="date">2022-01-01</div></div><div class="item"><a href="https://movie.douban.com/subject/300006/">乙</a><div class="date">2022-02-02</div></div></div></div>';
+  const doc = docOf(html);
+  const c = findItemContainer(ANCHOR(doc, '甲'), doc);
+  assert.ok(c.classList.contains('item'), '应停在第一个 div.item');
+  assert.match(c.querySelector('.date').textContent, /2022-01-01/);
+  assert.ok(!c.textContent.includes('2022-02-02'), '不得把下一条的日期算进来');
+});
+
+await test('E.9 强容器其实是「包着两条」的外壳时宁可退回窄容器（不串日期）', () => {
+  const html = [
+    '<div class="grid-view"><div class="item"><ul>',
+    '<li><a href="https://movie.douban.com/subject/700001/">甲</a><div class="date">2020-01-01</div></li>',
+    '<li><a href="https://movie.douban.com/subject/700002/">乙</a><div class="date">2020-02-02</div></li>',
+    '</ul></div></div>',
+  ].join('');
+  const doc = docOf(html);
+  const a = ANCHOR(doc, '甲');
+  const c = findItemContainer(a, doc);
+  assert.equal(c.tagName, 'LI', `外壳含两个 subject 时不该用它，应停在 li，实际 ${c.tagName}.${c.className}`);
+  assert.match(c.querySelector('.date').textContent, /2020-01-01/, '只能看见自己那条的日期');
+  assert.ok(!c.textContent.includes('2020-02-02'), '不得把邻条的日期算进来');
+});
+
+await test('E.10 正常条目（封面 + 标题指向同一 subject）不受影响，仍取 div.item', () => {
+  const html = '<div class="grid-view"><div class="item"><div class="pic"><a href="https://book.douban.com/subject/700003/"><img/></a></div><div class="info"><ul class="title"><li><a href="https://book.douban.com/subject/700003/">书</a></li></ul><div class="date">2021-05-05</div></div></div></div>';
+  const doc = docOf(html);
+  const c = findItemContainer(ANCHOR(doc, '书'), doc);
+  assert.ok(c.classList.contains('item'), `同一 subject 出现两次不算「多条」，应取 div.item，实际 ${c.tagName}.${c.className}`);
+  assert.match(c.querySelector('.date').textContent, /2021-05-05/);
+});
+
+await test('E.7 入参异常不崩（null / 没有 matches 的伪元素）', () => {
+  assert.equal(findItemContainer(null), null);
+  const fake = { matches: null };
+  assert.equal(findItemContainer(fake), fake);
+});
+
+await test('E.8 导出的选择器串就是这些（防止有人悄悄加 li 进强容器）', () => {
+  assert.ok(!/\bli\b/.test(ITEM_CONTAINER_SELECTOR), `强容器列表里不该出现 li：${ITEM_CONTAINER_SELECTOR}`);
+  for (const sel of ['.item', '.doulist-item', '.subject-item', '.grid-view > div', '.article > div']) {
+    assert.ok(ITEM_CONTAINER_SELECTOR.includes(sel), `缺少 ${sel}`);
+  }
 });
 
 console.log(`\n===== 列表容器限定测试结果: ${passed} 通过, ${failed} 失败 =====\n`);

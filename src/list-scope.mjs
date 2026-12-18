@@ -32,6 +32,16 @@ export const LIST_CONTAINER_SELECTORS = Object.freeze([
 ]);
 
 export const SUBJECT_ANCHOR_SELECTOR = 'a[href*="/subject/"]';
+/** 条目级容器（强）：命中即认为找到了「这一条」的范围 */
+export const ITEM_CONTAINER_SELECTOR = [
+  '.item',
+  '.doulist-item',
+  '.subject-item',
+  '.grid-view > div',
+  '.article > div',
+].join(', ');
+
+
 
 function uniqueElements(list) {
   const seen = new Set();
@@ -135,4 +145,57 @@ export function describeListScope(scope) {
   }
   const base = `\u5217\u8868\u5bb9\u5668\uff1a${scope.selector}\uff0c\u6761\u76ee\u94fe\u63a5 ${scope.anchors.length} \u4e2a`;
   return scope.droppedOutside > 0 ? `${base}\uff0c\u5ffd\u7565\u5bb9\u5668\u5916 ${scope.droppedOutside} \u4e2a` : base;
+}
+
+/** 这个容器里出现了几个不同的 subject —— >1 说明它是包着多条的外壳，不是条目本身 */
+function countDistinctSubjects(node) {
+  if (!node || !node.querySelectorAll) return 0;
+  const ids = new Set();
+  for (const a of node.querySelectorAll(SUBJECT_ANCHOR_SELECTOR)) {
+    const m = String(a.getAttribute('href') || '').match(/subject\/(\d+)/);
+    if (m) ids.add(m[1]);
+  }
+  return ids.size;
+}
+
+/**
+ * 从条目锚点往上找「这一条的容器」——决定 `.date` / `.comment` / `.abstract` 能不能读到。
+ *
+ * 为什么要单独抽出来（第 14 轮 P1b，E2E.90 把它抓出来的）：
+ * 旧实现是一个 while 循环，命中**任意**选择器就立刻 break，选择器里包含 `li`。
+ * 于是豆瓣书籍/影视列表这种
+ *   div.item > div.info > ul.title > li > a
+ * 结构会从 `li` 就停下——而 `.date`（标记日期 + 我的评分）与 `.comment`（简评）
+ * 是 `ul.title` 的**兄弟**，不在 `li` 里面。后果是这些字段静默变空：
+ * 用户看到的不是「抓错了」，而是「这一列怎么没东西」。
+ *
+ * 规则（就近优先，不越拿越大）：
+ *   1. 往上找**最近的**强容器（`.item` / `.doulist-item` / `.subject-item` /
+ *      `.grid-view > div` / `.article > div`），找到就用；
+ *   2. 一个都没有才退回最近的 `li`（doulist 之类的整条就是一个 li 的结构）；
+ *   3. 连 `li` 都没有（锚点直接裸在容器里）就返回锚点自己 —— 与旧行为一致，
+ *      绝不为了「多拿一点」跳到别的外层而把相邻条目串成一个。
+ *
+ * @param {Element|null} anchor
+ * @param {{body?: Element|null}} doc
+ * @returns {Element|null}
+ */
+export function findItemContainer(anchor, doc = (anchor && anchor.ownerDocument) || null) {
+  if (!anchor || !anchor.matches) return anchor || null;
+  const body = doc && doc.body ? doc.body : null;
+  let nearestLi = null;
+  let cur = anchor;
+  while (cur && cur !== body) {
+    if (cur.matches) {
+      if (cur.matches(ITEM_CONTAINER_SELECTOR)) {
+        // 规则 1：就近的强容器 —— 但它必须「只装这一条」。若里面出现了两个不同的
+        // subject，说明这是个包着多条的外壳，宁可退回窄容器：
+        // **拿错相邻条目的日期比留空更难发现**（空列至少看得见）。
+        if (countDistinctSubjects(cur) <= 1) return cur;
+      }
+      if (!nearestLi && cur.matches('li')) nearestLi = cur; // 规则 2 的候选，继续往上找
+    }
+    cur = cur.parentElement;
+  }
+  return nearestLi || anchor;
 }
