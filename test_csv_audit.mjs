@@ -19,6 +19,11 @@ import {
   classifyEmptyCause,
   detectMedia,
   auditFile,
+  parseFrontmatter,
+  auditMarkdownText,
+  auditMarkdownFile,
+  findSuspiciousDate,
+  PLAUSIBLE_YEAR_RANGE,
 } from './tools/audit-delivered-csv.mjs';
 
 let passed = 0;
@@ -183,6 +188,72 @@ await test('D.2 同一批真实值过一遍新解析器后全部变成可导入�
     });
   });
   assert.ok(checked > 100, `真实数据核对条数太少，等于没测：${checked}`);
+});
+
+// ============================================================
+// E. Obsidian frontmatter（.md 交付）—— 判据与 Notion CSV 不同
+// ============================================================
+
+await test('E.1 frontmatter 只取顶层键，缩进的嵌套结构不误当字段', () => {
+  const { fields } = parseFrontmatter([
+    '---',
+    'title: 一篇日记',
+    'published_at: 2023-05-06',
+    'tags:',
+    '  - 读后',
+    '  published_at: 1999-01-01',
+    '---',
+    '',
+    '正文 published_at: 不该被读',
+  ].join('\n'));
+  assert.deepEqual(fields.map((f) => f.key), ['title', 'published_at', 'tags'],
+    `顶层字段不对：${JSON.stringify(fields)}`);
+  assert.equal(fields[1].value, '2023-05-06');
+});
+
+await test('E.2 引号与空值都能读出来', () => {
+  const { fields } = parseFrontmatter('---\na: "2023-05-06"\nb: \'2023-05-07\'\nc: ""\n---\n');
+  assert.deepEqual(fields.map((f) => f.value), ['2023-05-06', '2023-05-07', '']);
+});
+
+await test('E.3 Obsidian 要的是裸日期：bare_date 正常，斜杠日期才判错', () => {
+  const r = auditMarkdownText(['---', 'published_at: 2023-05-06', 'marked_at: 2017/11/16', '---', '正文'].join('\n'));
+  const byKey = Object.fromEntries(r.dateKeys.map((k) => [k.key, k.shapes]));
+  assert.equal(byKey.published_at.bare_date, 1, JSON.stringify(byKey));
+  // 上面那行 marked_at 源码里是真斜杠（0x2f）：显示层会把它印成连字符，别被骗
+  assert.equal(byKey.marked_at.slash_date, 1, `斜杠形状应单独成类：${JSON.stringify(byKey.marked_at)}`);
+});
+
+await test('E.4 第 13 轮那个假日期（ISBN 变成 4258-01）现在会被点名', () => {
+  const r = auditMarkdownText('---\npublished_at: 4258-01\n---\n');
+  assert.equal(r.dateKeys.length, 1);
+  assert.equal(r.dateKeys[0].shapes.year_month, 1, '形状仍是 year_month（分类器不该猜意图）');
+  assert.equal(r.dateKeys[0].suspicious.length, 1, '但必须被标成可疑');
+  assert.match(r.dateKeys[0].suspicious[0].why, /4258/);
+  assert.equal(findSuspiciousDate('2023-05-06'), '', '正常年份不该被误报');
+  assert.equal(findSuspiciousDate('待出版'), '', '非日期文本不该被硬判');
+});
+
+await test('E.5 可疑年份的区间与导出层同源（两处不许各定一套）', () => {
+  assert.equal(PLAUSIBLE_YEAR_RANGE[0], nb.MIN_DATE_YEAR);
+  assert.equal(PLAUSIBLE_YEAR_RANGE[1], nb.MAX_DATE_YEAR);
+});
+
+await test('E.6 没有 frontmatter / 没闭合：如实说，不崩也不假装读完', () => {
+  const none = auditMarkdownText('这就是一篇正文');
+  assert.equal(none.hasFrontmatter, false);
+  assert.deepEqual(none.dateKeys, []);
+  const broken = auditMarkdownText('---\npublished_at: 2023-05-06\n');
+  assert.equal(broken.hasFrontmatter, true);
+  assert.equal(broken.unterminated, true, '缺闭合 --- 必须标出来');
+});
+
+await test('E.7 文件入口能用（写盘再读回，CLI 走的就是这条路）', () => {
+  const p = write('obsidian-page.md', '---\ntitle: 三体\npublished_at: 2022-01-03\n---\n\n正文\n');
+  const r = auditMarkdownFile(p);
+  assert.equal(r.kind, 'markdown');
+  assert.equal(r.dateKeys[0].key, 'published_at');
+  assert.equal(r.dateKeys[0].shapes.bare_date, 1);
 });
 
 console.log(`\n===== 交付 CSV 自检工具测试结果: ${passed} 通过, ${failed} 失败 =====`);

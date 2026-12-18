@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!--
+  合成夹具：电影「看过」列表页，**同一页两条条目**（第 14 轮 P1b 的容器限定证据）。
+  结构与 movie-roles-list.html 完全同构（grid-view > div.item > pic/info > ul.title>li>a + abstract/date/comment），
+  刻意做成「甲有简评 + rating5、乙无简评 + rating3」：
+  条目容器只要找错（停在 ul.title 里的 li，或上跳到 grid-view），这两条的日期 / 评分 / 简评就会变空或互相串。
+-->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>我看过的电影</title></head>
+<body>
+<div id="wrapper">
+  <div id="content">
+    <h1>我看过的电影</h1>
+    <div class="grid-view">
+      <div class="item">
+        <div class="pic"><a href="https://movie.douban.com/subject/300001/"><img src="https://img3.doubanio.com/sp/300001.jpg"/></a></div>
+        <div class="info">
+          <ul class="title"><li><a href="https://movie.douban.com/subject/300001/">千与千寻</a></li></ul>
+          <div class="abstract">宫崎骏 / 柊瑠美 / 2001 / 日本</div>
+          <div class="date"><span class="rating5-t"></span>2019-06-21</div>
+          <div class="comment">神作</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="pic"><a href="https://movie.douban.com/subject/300002/"><img src="https://img3.doubanio.com/sp/300002.jpg"/></a></div>
+        <div class="info">
+          <ul class="title"><li><a href="https://movie.douban.com/subject/300002/">龙猫</a></li></ul>
+          <div class="abstract">宫崎骏 / 日高范子 / 1988 / 日本</div>
+          <div class="date"><span class="rating3-t"></span>2020-11-11</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

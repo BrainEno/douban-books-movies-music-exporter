@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.7.0
+// @version      2.8.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -85,6 +85,14 @@ var doubanExporter = (() => {
   }
   function normalizeText(text) {
     return String(text || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function normalizeMarkedAtText(value) {
+    const text = normalizeText(value);
+    if (!text) return "";
+    return text.replace(/(\d{4})\/(\d{1,2})(?:\/(\d{1,2}))?/g, (_match, year, month, day) => {
+      const mm = String(month).padStart(2, "0");
+      return day ? `${year}-${mm}-${String(day).padStart(2, "0")}` : `${year}-${mm}`;
+    });
   }
   var NOTE_MEDIA = "note";
   function resolveItemMediaType(item) {
@@ -939,7 +947,7 @@ var doubanExporter = (() => {
         node
       ) || qs("time[datetime]", node);
       if (dateEl) {
-        markedAt = normalizeText(
+        markedAt = normalizeMarkedAtText(
           dateEl.getAttribute("datetime") || dateEl.textContent || ""
         );
       }
@@ -7968,6 +7976,13 @@ var doubanExporter = (() => {
     "div.items"
   ]);
   var SUBJECT_ANCHOR_SELECTOR = 'a[href*="/subject/"]';
+  var ITEM_CONTAINER_SELECTOR = [
+    ".item",
+    ".doulist-item",
+    ".subject-item",
+    ".grid-view > div",
+    ".article > div"
+  ].join(", ");
   function uniqueElements(list) {
     const seen = /* @__PURE__ */ new Set();
     const out = [];
@@ -8038,6 +8053,31 @@ var doubanExporter = (() => {
     }
     const base = `\u5217\u8868\u5BB9\u5668\uFF1A${scope.selector}\uFF0C\u6761\u76EE\u94FE\u63A5 ${scope.anchors.length} \u4E2A`;
     return scope.droppedOutside > 0 ? `${base}\uFF0C\u5FFD\u7565\u5BB9\u5668\u5916 ${scope.droppedOutside} \u4E2A` : base;
+  }
+  function countDistinctSubjects(node) {
+    if (!node || !node.querySelectorAll) return 0;
+    const ids = /* @__PURE__ */ new Set();
+    for (const a of node.querySelectorAll(SUBJECT_ANCHOR_SELECTOR)) {
+      const m = String(a.getAttribute("href") || "").match(/subject\/(\d+)/);
+      if (m) ids.add(m[1]);
+    }
+    return ids.size;
+  }
+  function findItemContainer(anchor, doc = anchor && anchor.ownerDocument || null) {
+    if (!anchor || !anchor.matches) return anchor || null;
+    const body = doc && doc.body ? doc.body : null;
+    let nearestLi = null;
+    let cur = anchor;
+    while (cur && cur !== body) {
+      if (cur.matches) {
+        if (cur.matches(ITEM_CONTAINER_SELECTOR)) {
+          if (countDistinctSubjects(cur) <= 1) return cur;
+        }
+        if (!nearestLi && cur.matches("li")) nearestLi = cur;
+      }
+      cur = cur.parentElement;
+    }
+    return nearestLi || anchor;
   }
 
   // src/update-channel.mjs
@@ -8460,7 +8500,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.7.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.8.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -9449,14 +9489,7 @@ ${storageNotice}` : message;
           anchor.textContent || anchor.getAttribute("title")
         );
         if (!title) return;
-        let container = anchor;
-        while (container && container !== doc.body) {
-          if (container.matches && (container.matches(".item") || container.matches("li") || container.matches(".grid-view > div") || container.matches(".article > div") || container.matches(".doulist-item") || container.matches(".subject-item"))) {
-            break;
-          }
-          container = container.parentElement;
-        }
-        const node = container || anchor;
+        const node = findItemContainer(anchor, doc) || anchor;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -9482,7 +9515,7 @@ ${storageNotice}` : message;
             item.myRating = ratingMatch ? ratingMatch[1] : "";
             ratingSpan.remove();
           }
-          item.markedAt = normalizeText(dateClone.textContent).replaceAll("-", "/");
+          item.markedAt = normalizeMarkedAtText(dateClone.textContent);
         }
         const commentEl = qs(".comment", node) || qs(".doulist-subject-comment", node);
         if (commentEl) {
