@@ -171,17 +171,30 @@ U9 值得单独说一句：**测试写绿了不代表它在守门**。第 14 轮
 
 ## 5. 守卫：每条断言都被变异测试逼出来
 
-变异检验登记在 `tools/mutation-check.mjs`（`node tools/mutation-check.mjs`），本轮新增 7 条：
+变异检验登记在 `tools/mutation-check.mjs`（`node tools/mutation-check.mjs`），本轮新增 9 条：
 
 | id | 模拟的缺陷 | 期望变红 | 结果 |
 | --- | --- | --- | --- |
-| M29 | 字段候选不再按媒体过滤 | `test_export_pure` M.1/M.2/M.3/M.9 | 待填 |
-| M30 | 关掉补抓时不再点名会整列为空的列 | `test_backup_plan` O.4 | 待填 |
-| M31 | 对话框没接上按类别候选（纯函数对、UI 错） | E2E.25 | 待填 |
-| M32 | 预览确认的范围没被下一轮消费 | E2E.96 | 待填 |
-| M33 | 待用范围没有时效 | E2E.96b | 待填 |
-| M34 | 快捷范围条没进对话框 | E2E.98 | 待填 |
-| M35 | 补抓不是默认开 | E2E.95 | 待填 |
+| M29 | 字段候选不再按媒体过滤 | `test_export_pure` M.1/M.2/M.3/M.9 | ✅ 抓住（M.1 M.2 M.3 M.9 同时红） |
+| M30 | 关掉补抓时不再点名会整列为空的列 | `test_backup_plan` O.4 | ✅ 抓住（O.4） |
+| M31 | 对话框没接上按类别候选（纯函数对、UI 错） | E2E.25 | ✅ 抓住（E2E.25 + E2E.25b） |
+| M32 | 预览确认的范围没被下一轮消费 | E2E.96 | ✅ 抓住（E2E.96 + E2E.96b） |
+| M33 | 待用范围没有时效 | E2E.96b | ✅ 抓住（只有 E2E.96b 红，正是要守的那条） |
+| M34 | 快捷范围条没进对话框 | E2E.98 | ✅ 抓住（E2E.98） |
+| M35 | 补抓不是默认开 | E2E.95 | ✅ 抓住（E2E.95） |
+| M36 | 装配层没把类别标签交给方案 UI | E2E.99 | ✅ 抓住（E2E.99） |
+| M37 | 摘要退回只写「N 个类别」 | `test_export_profile` I.8 | ✅ 抓住（I.8） |
+
+本机实测：`node tools/mutation-check.mjs --fast` → **共 24 条变异：24 条被测试抓住，0 条逃逸**；
+M31–M36 逐条单跑（`--only=Mxx`，每条重建产物再跑全套 E2E）→ **6 条全部被预期断言抓住，0 逃逸**。
+
+### 5.1 黄金哈希是怎么来的（不是抄来的）
+
+`test_export_pure` N.1 的六个哈希是用当前代码跑 `effectiveSchema()` 实测得到的
+（`book 18c20ad83d13750b / movie 0c5af4ef661d8068 / music e4e931f403a678e3 /
+note=broadcast 50a6660447be2f8b / 全量 63c66c94a6bc8f64`），
+再用 `git worktree` 检出 `e10788a`（v2.8.0）跑同一份对照，逐类别确认一致后才写进测试。
+**先验证"没变"，再把结论钉成守卫**——顺序反了就会写出一张谁都无法证伪的表。
 
 M31–M35 都要重建产物再跑 E2E，因为它们的价值正是"只有真实 bundle 能发现"——
 纯函数单测对这类断线全绿。
@@ -192,18 +205,42 @@ M31–M35 都要重建产物再跑 E2E，因为它们的价值正是"只有真�
 
 | 项 | 命令 | 结果 |
 | --- | --- | --- |
-| 纯逻辑 + 单元 | `npm run test:unit` | 待填 |
-| 端到端 | `node test_e2e.mjs` | 待填 |
-| lint / 产物接线 | `npm run lint` | 0 问题 |
-| 产物一致 | `sha256sum script.js script.user.js` | 待填 |
-| 表头不变 | `test_export_pure` N.1 + e10788a 对照 | 见 §1.4 |
+| 环境 | `node -v` / `npm -v` | v22.22.3 / 10.9.8 |
+| 构建 | `npm run build` | script.js 590.47 KB；script.meta.js 3.88 KB（全文的 1/152） |
+| 单元与纯逻辑 | `npm run test:unit` | **1022 通过 / 0 失败**（32 个套件） |
+| 端到端 | `node test_e2e.mjs` | **101 通过 / 0 失败**（含本轮新增 E2E.25b/94/95/96/96b/97/98/99） |
+| lint 与产物接线 | `npm run lint` | lint-src 37 文件 0 不通过；接线声明 27 项、产物符号 26 项、DOM 标记 5 项全在 |
+| 产物一致 | `cmp script.js script.user.js` | **逐字节一致** |
+| 产物哈希 | `sha256sum` | `script.js` = `script.user.js` = `fd602b0a6123b67314422cb49ee92442fb12522c0e36bd22ab6eeba69eb42455`<br>`script.meta.js` = `0437d99748d0ca078085366593493079b58d92343a57cc9ccef146c23479d3cd` |
+| 版本同源 | `package.json` / 源码 / 三个产物 | 全部 **2.9.0** |
+| 变异检验 | `node tools/mutation-check.mjs --fast` + 逐条单跑慢速项 | 24 快 + 6 慢，**0 逃逸** |
+| 表头不变 | `test_export_pure` N.1 + `e10788a` worktree 对照 | 见 §1.4 |
+
+`npm run release:check` 在打 tag 之前必然报「tag 名不合规：(空)」——这是设计如此
+（它要求 tag ↔ package.json ↔ `@version` 四处同源），tag 推上去后由 CI 再跑一次。
+
+### 6.1 断言规模的变化
+
+新增测试条数（`git show e10788a:<文件> | grep -c "await test("` 与当前逐个对照，实测）：
+
+| 套件 | v2.8.0 | 现在 | 新增 |
+| --- | --- | --- | --- |
+| `test_export_pure.mjs` | 71 | **83** | +12（M.1–M.9 按类别候选、N.1–N.3 表头黄金哈希） |
+| `test_backup_plan.mjs` | 96 | **107** | +11（O.1–O.7 `describeBackupPlan`、P.1–P.4 `scopeLabelMap`） |
+| `test_export_profile.mjs` | 63 | **72** | +9（I.1–I.9 `describeScope`） |
+| `test_e2e.mjs` | 93 | **101** | +8（25b/94/95/96/96b/97/98/99） |
+
+`tools/check-test-await.mjs` 扫到 32 个套件、1116 处顶层 `test()` 调用；
+`docs/REAL_PAGE_CHECKLIST.md` 由 `npm run docs:checklist` 从字段表与 E2E 场景重新生成，
+清单里的断言总数从上一轮的 3533 涨到 **3632**。
+这个数字**只代表"自检覆盖变宽"**，不等于真机验证——清单里未验证项仍逐条写着「未验证」。
 
 ---
 
 ## 7. 改了什么 / 没改什么
 
 **改了**：字段对话框的候选集合与列名（仅展示层）、范围对话框的交互（快捷范围 + 实时摘要 + 警告）、
-补抓默认值、面板新增预览按钮、方案摘要的类别写法、`tools/` 两处守卫清单、测试 21 条新增断言。
+补抓默认值、面板新增预览按钮、方案摘要的类别写法、`tools/` 两处守卫清单（产物符号 + DOM 标记）、测试新增 40 条（单测 +32、E2E +8，见 §6.1）。
 
 **没改**：任何交付文件的表头与内容（`script.js` 产物的列序见 §1.4）、存档格式、
 `collectFieldOptions()` 权限全集、`effectiveSchema()` 裁列口径、
