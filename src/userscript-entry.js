@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.8.0
+// @version      2.9.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -113,6 +113,9 @@ import {
   backupTaskDefinitions,
   buildBackupCountAudit,
   describeFieldAudit,
+  describeBackupPlan,
+  scopeLabelMap,
+  detailOnlyShortLabels,
   defaultBackupInclude,
   backupIncludeFromStatuses,
   backupTasksByMedia,
@@ -144,6 +147,7 @@ import {
   isDefaultLike,
   DEFAULT_PROFILE_ID,
   PROFILE_SCHEMA_VERSION,
+  describeScope,
 } from './export-profile.mjs';
 import { createProfileUi } from './profile-ui.mjs';
 // 第二阶段（任务书 §一/§四/§五）：抓取状态语义、去重合并、Notion 分库交付各自成模块。
@@ -182,6 +186,9 @@ import {
 import {
   // 第 14 轮 P1：列表页 .date 的形状归一（旧实现随后把 `-` 换成 `/`，见函数注释）
   normalizeMarkedAtText,
+  // 第 15 轮 · 体验：字段对话框按类别出候选（真源在 export-pure.mjs，装配层不再自己判断）
+  mediaFieldPlan,
+  SUBJECT_MEDIA,
   FIELD_SCHEMA,
   NOTE_FIELD_SCHEMA,
   validateSelectedFields,
@@ -988,6 +995,10 @@ import {
                 style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px;border-radius:6px;cursor:pointer;font-weight:600;">
           \u5F00\u59CB\u4E00\u952E\u5168\u91CF\u5907\u4EFD
         </button>
+        <button id="douban-backup-preview-button"
+                style="width:100%;margin-top:8px;border:1px solid #2c7be5;background:#fff;color:#2c7be5;padding:8px;border-radius:6px;cursor:pointer;font-size:12px;">
+          先看一眼会导出什么 · 可调整范围
+        </button>
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
@@ -1009,7 +1020,7 @@ import {
       };
       backupRange?.addEventListener("change", syncBackupRange);
       syncBackupRange();
-      qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
+      const startBackup = () => {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/`);
         url.searchParams.set("start", "0");
         applyExportParams(url, {
@@ -1025,6 +1036,27 @@ import {
           to: qs("#douban-backup-to", panelBody)?.value
         });
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      };
+      // 主按钮保持"一键"：直接开跑，不多问一步（老用户的手感不能动）
+      qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
+        takePendingBackupScope(); // 上一次预览没跑成，不能让旧范围悄悄生效
+        startBackup();
+      });
+      // 第 15 轮 · 透明度：先看一眼要导出什么，可以直接开跑，也可以进去改范围
+      qs("#douban-backup-preview-button", panelBody)?.addEventListener("click", async () => {
+        const result = await promptBackupPreview(people, {
+          timeLabel: backupRange?.selectedOptions?.[0]?.textContent || "",
+        });
+        if (!result || result.action === "cancel") return;
+        if (result.action === "go") {
+          savePendingBackupScope(result.scope);
+          startBackup();
+          return;
+        }
+        const scope = await promptBackupScope(people);
+        if (!scope) return; // 范围对话框里点了取消：什么都不发生
+        savePendingBackupScope(scope);
+        startBackup();
       });
       [
         ["book", "collect"],
@@ -2935,6 +2967,36 @@ import {
 
       return downloads;
     }
+    const SUBJECT_MEDIA_CN = { book: "\u4e66\u7c4d", movie: "\u7535\u5f71", music: "\u97f3\u4e50" };
+
+    /**
+     * 字段对话框**该展示哪些勾选**（第 15 轮 · 用户体验）。
+     *
+     * 与 collectFieldOptions 的分工是刻意的，别合并：
+     *   · collectFieldOptions = 「这一批允许出现哪些列」——权限全集，导出层与方案对账都读它；
+     *   · 本函数 = 「对话框默认列出哪些勾选」——纯展示层，把这一类别永远不会出值的列收起来。
+     * 若把过滤做到权限层，用户方案里存过的列会被 reconcile 静默裁掉，
+     * 正是第 5 / 6 轮那个「对话框里没有 ⇒ 永远勾不上 ⇒ 列被悄悄吃掉」的坑。
+     * 所以：被收起的列仍然算 allowed，且界面上可以一键展开。
+     */
+    /** 各类别"默认列出 / 自动收起"的列数，供范围摘要与预览框共用 */
+    function dialogColumnCounts() {
+      const out = {};
+      for (const media of SUBJECT_MEDIA) {
+        const plan = collectFieldDialogPlan(media);
+        out[media] = { shown: plan.shown.length, hidden: plan.hidden.length };
+      }
+      return out;
+    }
+
+    function collectFieldDialogPlan(selectedMedia) {
+      if (!SUBJECT_MEDIA.includes(selectedMedia)) {
+        return { shown: collectFieldOptions(selectedMedia), hidden: [] };
+      }
+      const plan = mediaFieldPlan(selectedMedia);
+      return { shown: plan.shown, hidden: plan.hidden };
+    }
+
     function collectFieldOptions(selectedMedia) {
       const options = FIELD_SCHEMA.map((f) => ({
         key: f.id,
@@ -3063,6 +3125,7 @@ import {
         logger: (kind, detail) => console.warn(`[\u8C46\u74E3\u5907\u4EFD] profile-${kind}: ${detail}`),
       });
       profileUiHandle = createProfileUi({
+        scopeLabels: scopeLabelMap,
         document,
         store,
         fieldOptions: profileFieldUniverse,
@@ -3198,9 +3261,14 @@ import {
     }
     function promptFieldSelection(selectedMedia) {
       return new Promise((resolve) => {
-        const options = collectFieldOptions(selectedMedia);
-        const allIds = options.map((o) => o.key);
-        const requiredIds = options.filter((o) => o.required).map((o) => o.key);
+        const universe = collectFieldOptions(selectedMedia);
+        const dialogPlan = collectFieldDialogPlan(selectedMedia);
+        const options = dialogPlan.shown;
+        const hiddenOptions = dialogPlan.hidden;
+        // 权限全集仍然是 universe（含被收起的列）：记忆与方案对账都按全集算，
+        // 否则"隐藏"就变成"删掉"，用户方案里存过的列会被静默裁掉。
+        const allIds = universe.map((o) => o.key);
+        const requiredIds = universe.filter((o) => o.required).map((o) => o.key);
         const memory = createSelectionMemory(prefStorage(), {
           key: FIELD_PREF_KEY,
           schemaVersion: FIELD_PREF_VERSION,
@@ -3228,19 +3296,47 @@ import {
               + (fillNote ? `\uff08${fillNote}\uff09` : "");
           }
         }
-        const group = createCheckboxList(document, {
-          options,
-          // 无记忆也无方案时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
-          checked: initialChecked,
+        // 上一次/方案里已经勾了被收起的列 → 自动展开，绝不出现"勾了但看不见、取消不掉"
+        let expanded = hiddenOptions.some((h) => initialChecked && initialChecked.has(h.key));
+        const listBox = document.createElement("div");
+        listBox.setAttribute("data-dbx-field-list", "1");
+        let group = null;
+        const currentOptions = () => (expanded ? options.concat(hiddenOptions) : options);
+        const renderList = () => {
+          group && group.container && group.container.remove();
+          group = createCheckboxList(document, {
+            options: currentOptions(),
+            // 无记忆也无方案时 null → 组件默认全选（保持旧行为：第一次导出就是全列）
+            checked: initialChecked,
+          });
+          group.container.setAttribute("data-dbx-field-expanded", expanded ? "1" : "0");
+          listBox.appendChild(group.container);
+          toggleLabel.textContent = expanded
+            ? `收起这一类别用不到的 ${hiddenOptions.length} 列`
+            : `\u663E\u793A\u88AB\u81EA\u52A8\u6536\u8D77\u7684 ${hiddenOptions.length} \u5217\uff08\u5176\u5B83\u7C7B\u522B\u624D\u4F1A\u6709\u503C\uff09`;
+        };
+        const toggleLabel = document.createElement("button");
+        toggleLabel.type = "button";
+        toggleLabel.style.cssText = "border:1px solid #ccc;background:#fff;color:#2c7be5;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;margin:0 0 8px 0;";
+        toggleLabel.setAttribute("data-dbx-field-toggle", "1");
+        toggleLabel.addEventListener("click", () => {
+          // 展开前把当前勾选固化下来，避免"重新渲染=重新全选"抹掉用户已经改过的选择
+          initialChecked = new Set(group.selectedValues());
+          expanded = !expanded;
+          renderList();
         });
+        renderList();
         const notice = document.createElement("p");
         notice.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
-        notice.textContent = noticeText;
+        notice.textContent = hiddenOptions.length
+          ? `${noticeText} 本次是${SUBJECT_MEDIA_CN[selectedMedia] || selectedMedia}\u5bfc\u51fa\uff0c\u5df2\u81ea\u52a8\u6536\u8d77 ${hiddenOptions.length} \u4e2a\u8fd9\u4e00\u7c7b\u522b\u4e0d\u4f1a\u51fa\u73b0\u7684\u5b57\u6bb5\uff08\u5bfc\u51fa\u5217\u540d\u4e0e\u4ee5\u524d\u4e00\u81f4\uff0c\u4e0d\u5f71\u54cd\u5df2\u5bfc\u5165\u7684 Notion \u5e93\uff09\u3002`
+          : noticeText;
+        notice.setAttribute("data-dbx-field-notice", "1");
         openDialog(document, {
           title: "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5B57\u6BB5",
           description:
             "\u53D6\u6D88\u52FE\u9009\u4E0D\u9700\u8981\u7684\u5B57\u6BB5\uFF0C\u53EF\u8BA9\u5BFC\u51FA\u7684 CSV \u66F4\u7B80\u6D01\u3002\u5E26 \u201C\u5FC5\u9700\u201D \u6807\u8BB0\u7684\u5B57\u6BB5\uFF08\u5982\u6807\u9898/Name\uFF09\u4E0D\u53EF\u53D6\u6D88\uFF0C\u5426\u5219 Notion \u5BFC\u5165\u4F1A\u7F3A\u5C11\u5173\u952E\u5217\u3002",
-          contentNodes: [notice, group.container],
+          contentNodes: [notice, toggleLabel, listBox],
           actions: [
             { value: "cancel", label: "\u53D6\u6D88\u5BFC\u51FA", kind: "secondary" },
             { value: "ok", label: "\u786E\u8BA4\u5BFC\u51FA", kind: "primary" },
@@ -3897,6 +3993,39 @@ import {
           list.container.setAttribute("data-dbx-scope-media", group.media);
           sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
         }
+        // 快捷范围（第 15 轮 · 用户："我只想导出音乐和日记"）：
+        // 逐项取消 9 个复选框太累，但也不许做成"只能全有或全无"。
+        const PRESETS = [
+          { label: "\u5168\u90e8", pick: null },
+          { label: "\u53ea\u8981\u4e66\u5f71\u97f3", pick: (k) => /^(book|movie|music)-/.test(k) },
+          { label: "\u53ea\u8981\u97f3\u4e50", pick: (k) => /^music-/.test(k) },
+          { label: "\u53ea\u8981\u65e5\u8bb0 + \u5e7f\u64ad", pick: (k) => /^(notes|broadcasts)$/.test(k) },
+        ];
+        const presetBar = document.createElement("div");
+        presetBar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0 0;";
+        presetBar.setAttribute("data-dbx-scope-presets", "1");
+        for (const preset2 of PRESETS) {
+          const btnP = document.createElement("button");
+          btnP.type = "button";
+          btnP.style.cssText = "border:1px solid #ccc;background:#fff;color:#2c7be5;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer;";
+          btnP.textContent = preset2.label;
+          btnP.addEventListener("click", () => {
+            for (const section of sections) {
+              const keys = section.tasks
+                .map((t) => t.key)
+                .filter((key) => !preset2.pick || preset2.pick(key));
+              section.list.setAll(false);
+              section.list.apply(keys);
+              // setAll/apply 不派发 change：不补这一刀，分组工具条上的「已选 N/M」
+              // 会停在旧数字，用户点完快捷范围看到的还是 9/9（自相矛盾）。
+              for (const input of section.list.inputs) {
+                input.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            }
+            renderSummary();
+          });
+          presetBar.appendChild(btnP);
+        }
         const summary = document.createElement("p");
         summary.style.cssText = "margin:12px 0 0 0;font-size:12px;color:#666;line-height:1.6;white-space:pre-line;";
         summary.setAttribute("data-dbx-scope-summary", "1");
@@ -3912,7 +4041,10 @@ import {
           }
           return { statuses, include };
         };
-        const MEDIA_CN = { book: "书籍", movie: "电影", music: "音乐" };
+        const MEDIA_CN = { book: "\u4e66\u7c4d", movie: "\u7535\u5f71", music: "\u97f3\u4e50" };
+        // 补抓开关在下面才创建，这里先占位：renderSummary 会在创建之前被调用一次，
+        // 直接引用 const 会踩暂时性死区（TDZ）报错，整个对话框就打不开了。
+        let enrichInput = null;
         const renderSummary = () => {
           const { statuses, include } = readSelection();
           const lines = [];
@@ -3920,8 +4052,18 @@ import {
             const codes = statuses[media] || [];
             lines.push(codes.length ? `· ${MEDIA_CN[media]}：${codes.map((c) => labelForCode(media, c)).join("、")}` : `· ${MEDIA_CN[media]}：不抓`);
           }
-          lines.push(`· 日记：${include.notes ? "抓" : "不抓"} / 广播：${include.broadcasts ? "抓" : "不抓"}`);
-          summary.textContent = `本次将抓取：\n${lines.join("\n")}`;
+          lines.push(`· 日记：${include.notes ? "\u6293" : "\u4e0d\u6293"} / \u5e7f\u64ad：${include.broadcasts ? "\u6293" : "\u4e0d\u6293"}`);
+          // 与「先看一眼会导出什么」共用同一个纯函数摘要（第 15 轮）：两处口径必须一致，
+          // 否则用户在预览里看到的和真跑时看到的会漂移。
+          const plan = describeBackupPlan({
+            include,
+            statuses,
+            enrichDetails: enrichInput ? enrichInput.checked : true,
+            formats: null,
+            columns: dialogColumnCounts(),
+          });
+          summary.textContent = `本次将抓取：\n${lines.join("\n")}${plan.warnings.length ? `\n\u6ce8\u610f\uff1a${plan.warnings.join("\n      ")}` : ""}`;
+          summary.setAttribute("data-dbx-plan-warnings", String(plan.warnings.length));
           return { statuses, include };
         };
         for (const section of sections) {
@@ -3930,11 +4072,29 @@ import {
         renderSummary();
         const enrich = document.createElement("label");
         enrich.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:10px 0 0 0;font-size:13px;";
+        // 默认永远勾着（第 15 轮 · 用户要求"默认就要抓详情页"）：
+        // 只有用户显式存过 enrich:false 的方案才默认不勾，但仍然看得见、改得回。
         const enrichChecked = !profile || profile.enrich !== false;
-        enrich.innerHTML = `<input type="checkbox"${enrichChecked ? " checked" : ""} style="margin-top:3px;">`;
+        enrich.innerHTML = `<input type="checkbox"${enrichChecked ? " checked" : ""} style="margin-top:3px;" data-dbx-enrich-input="1">`;
+        enrichInput = enrich.querySelector("input");
         const enrichText = document.createElement("span");
-        enrichText.textContent = "补全书影音详情页（作者/出版社/ISBN/IMDb/简介等）。每个条目多一次请求，几百条要等十几到几十分钟；不勾则只备份列表页能看到的信息。";
+        enrichText.textContent = "\u8865\u5168\u4e66\u5f71\u97f3\u8be6\u60c5\u9875\uff08\u9ed8\u8ba4\u5f00\u542f\uff09\u3002\u6bcf\u4e2a\u6761\u76ee\u591a\u4e00\u6b21\u8bf7\u6c42\uff0c\u51e0\u767e\u6761\u8981\u7b49\u5341\u51e0\u5230\u51e0\u5341\u5206\u949f\uff1b\u4e2d\u9014\u53ef\u505c\uff0c\u4e0b\u6b21\u4ece\u65ad\u70b9\u7ee7\u7eed\u3002";
         enrich.appendChild(enrichText);
+        const enrichWarn = document.createElement("p");
+        enrichWarn.style.cssText = "display:none;margin:6px 0 0 0;padding:8px 10px;font-size:12px;line-height:1.6;border-radius:6px;background:#fff4e6;color:#b35c00;border:1px solid #ffd8a8;white-space:pre-line;";
+        enrichWarn.setAttribute("data-dbx-enrich-warn", "1");
+        const syncEnrichNotice = (doc) => {
+          const on = enrichInput.checked;
+          enrichWarn.style.display = on ? "none" : "block";
+          if (!on) {
+            enrichWarn.textContent = `\u53ea\u5907\u5217\u8868\u9875\u7684\u8bdd\uff0c\u8fd9\u4e9b\u5217\u4f1a\u6574\u5217\u4e3a\u7a7a\uff1a${detailOnlyShortLabels().slice(0, 8).join(" / ")} \u7b49 ${detailOnlyShortLabels().length} \u5217\u3002\u5bfc\u51fa\u7ed3\u679c\u4f1a\u660e\u663e\u4e0d\u5168\uff08\u771f\u673a\u7edf\u8ba1\u8fc7\uff1a\u7528\u6237\u62ff\u5230\u7684\u7a7a\u5217\u51e0\u4e4e\u5168\u90e8\u6765\u81ea\u8fd9\u4e00\u9009\u62e9\uff09\u3002`;
+          }
+          // 主按钮文案跟着选择走：让"少抓一半数据"这件事在点击那一刻就说出口
+          const root = doc || document;
+          const primary = root.querySelector("[data-dbx-primary]");
+          if (primary) primary.textContent = on ? "\u5f00\u59cb\u5907\u4efd" : "\u5f00\u59cb\u5907\u4efd\uff08\u53ea\u5bfc\u5217\u8868\u9875\uff0c\u4f1a\u6709\u7a7a\u5217\uff09";
+        };
+        enrichInput.addEventListener("change", () => { syncEnrichNotice(); renderSummary(); });
         const note = document.createElement("p");
         note.style.cssText = "margin:0 0 10px 0;font-size:12px;color:#888;";
         note.textContent = `将在当前页面里以只读方式抓取 ${people} 的公开资料，全部在你本地浏览器内完成，不上传任何数据。${
@@ -3942,9 +4102,9 @@ import {
         }`;
         const contentNodes = [note];
         for (const section of sections) contentNodes.push(section.title, section.list.container);
-        contentNodes.push(summary, enrich);
-        openDialog(document, {
-          title: "一键全量备份：选择范围",
+        contentNodes.push(presetBar, summary, enrich, enrichWarn);
+        const dlg = openDialog(document, {
+          title: "\u4e00\u952e\u5168\u91cf\u5907\u4efd\uff1a\u9009\u62e9\u8303\u56f4",
           description: "勾选要备份的内容与豆瓣收藏状态。中途可以点「停止本轮抓取」，已抓到的部分会保留并可以打包交付。",
           contentNodes,
           // §一-4：一个都没勾就不许开始 —— 空选择不是"抓全部"的暗号，
@@ -3972,6 +4132,8 @@ import {
             });
           },
         });
+        // 主按钮此刻才存在：默认就没勾补抓时，一进对话框就该看见空列警告
+        syncEnrichNotice(dlg.panel);
       });
     }
     /** 把一页抓回来的 HTML 交给对应媒介的解析器（三种 kind 共用一条出口） */
@@ -4141,6 +4303,101 @@ import {
       refresh();
       panelBody.appendChild(wrap);
     }
+    const PENDING_SCOPE_KEY = "douban_backup_pending_scope";
+    const PENDING_SCOPE_VERSION = 1;
+    // 只给"刚刚在预览框里点过开始"这一轮用。超过 15 分钟就当没发生过：
+    // 用户可能关掉标签页、跳转被拦、或者第二天重新打开豆瓣——那时他要的范围
+    // 与昨天确认的那份没有任何关系，静默沿用旧范围比多问一次危险得多。
+    const PENDING_SCOPE_TTL_MS = 15 * 60 * 1000;
+    /** 预览框里"改好了"的范围：写一次、用一次就删（残留会让下一轮莫名继承旧范围） */
+    function savePendingBackupScope(scope) {
+      try {
+        const storage = prefStorage();
+        if (!storage) return false;
+        storage.setItem(PENDING_SCOPE_KEY, JSON.stringify({
+          v: PENDING_SCOPE_VERSION,
+          t: Date.now(),
+          scope,
+        }));
+        return true;
+      } catch (_) {
+        return false; // 隐私模式 / 配额满：退回正常对话框即可，绝不能因此崩掉
+      }
+    }
+    function takePendingBackupScope() {
+      try {
+        const storage = prefStorage();
+        if (!storage) return null;
+        const raw = storage.getItem(PENDING_SCOPE_KEY);
+        if (!raw) return null;
+        storage.removeItem(PENDING_SCOPE_KEY);
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.v !== PENDING_SCOPE_VERSION || !parsed.scope || !parsed.scope.include) return null;
+        if (typeof parsed.t !== "number" || Date.now() - parsed.t > PENDING_SCOPE_TTL_MS) return null;
+        return parsed.scope;
+      } catch (_) {
+        return null;
+      }
+    }
+    /**
+     * 「先看一眼会导出什么」（第 15 轮 · 用户要求：一键全量导出太不透明）。
+     * 只读摘要 + 两个出口：直接按这个范围开始，或进范围对话框细调。
+     * 它不改变任何默认行为——不点它，流程与以前完全一致。
+     */
+    function promptBackupPreview(people, opts = {}) {
+      return new Promise((resolve) => {
+        const autoPlan = profileAutoPlan();
+        const defs = backupTaskDefinitions();
+        const include = {};
+        for (const def of defs) {
+          include[def.key] = autoPlan && Array.isArray(autoPlan.tasks)
+            ? autoPlan.tasks.includes(def.key)
+            : defaultBackupInclude()[def.key] !== false;
+        }
+        const statuses = statusesFromInclude(include);
+        const plan = describeBackupPlan({
+          include,
+          statuses,
+          enrichDetails: !autoPlan || autoPlan.enrich !== false,
+          formats: autoPlan && autoPlan.formats ? [...autoPlan.formats] : null,
+          columns: dialogColumnCounts(),
+          timeLabel: opts.timeLabel || '',
+        });
+        const box = document.createElement("div");
+        box.setAttribute("data-dbx-backup-preview", "1");
+        box.style.cssText = "font-size:13px;line-height:1.8;color:#333;white-space:pre-line;";
+        box.textContent = plan.lines.join("\n");
+        const sub = document.createElement("p");
+        sub.style.cssText = "margin:8px 0 0 0;font-size:12px;color:#888;white-space:pre-line;";
+        // 范围是从哪来的必须说出来：「方案勾的类别」与「用户自己没勾」在产物里长得一模一样，
+        // 不点明原因就只能靠猜（第 15 轮 · 用户：方案可以带类别，但选择要看得见）。
+        const chosenKeys = defs.filter((d) => include[d.key]).map((d) => d.key);
+        const scopeCtx = { scopeLabels: scopeLabelMap(), allowedTasks: defs.map((d) => d.key) };
+        const fromPlan = Boolean(autoPlan && Array.isArray(autoPlan.tasks) && autoPlan.tasks.length);
+        const sourceLine = fromPlan
+          ? `\u65b9\u6848\u300c${(activeProfile() || {}).name || ""}\u300d\u9650\u5b9a\u4e86\u8303\u56f4\uff1a${describeScope(chosenKeys, scopeCtx)}`
+          : `\u9ed8\u8ba4\u5168\u9009\uff1a${describeScope(chosenKeys, scopeCtx)}`;
+        sub.textContent = `${sourceLine}\n`
+          + (plan.warnings.length ? `\u6ce8\u610f\uff1a\n${plan.warnings.map((w) => `  \u00b7 ${w}`).join("\n")}` : "");
+        sub.setAttribute("data-dbx-backup-preview-warnings", String(plan.warnings.length));
+        const tip = document.createElement("p");
+        tip.style.cssText = "margin:10px 0 0 0;font-size:12px;color:#666;";
+        tip.textContent = "\u5907\u4efd\u4f1a\u5728\u5f53\u524d\u9875\u9762\u91cc\u4ee5\u53ea\u8bfb\u65b9\u5f0f\u6293\u53d6\uff0c\u5168\u7a0b\u5728\u672c\u5730\u6d4f\u89c8\u5668\u5b8c\u6210\uff0c\u4e0d\u4e0a\u4f20\u4efb\u4f55\u6570\u636e\u3002\u4e2d\u9014\u53ef\u505c\uff0c\u4e0b\u6b21\u4ece\u65ad\u70b9\u7ee7\u7eed\u3002";
+        const scope = { include, statuses, enrichDetails: !autoPlan || autoPlan.enrich !== false };
+        openDialog(document, {
+          title: "\u8fd9\u6b21\u4e00\u952e\u5168\u91cf\u5907\u4efd\u4f1a\u5bfc\u51fa\u4ec0\u4e48",
+          description: `\u7528\u6237 ${people || ""}\u3002\u4e0b\u9762\u662f\u672c\u6b21\u7684\u8303\u56f4\u4e0e\u53e3\u5f84\uff0c\u968f\u65f6\u53ef\u4ee5\u6539\u3002`,
+          contentNodes: [box, sub, tip],
+          actions: [
+            { value: "cancel", label: "\u5148\u4e0d\u5bfc", kind: "secondary" },
+            { value: "adjust", label: "\u8c03\u6574\u8303\u56f4\u2026", kind: "secondary" },
+            { value: "go", label: "\u5c31\u6309\u8fd9\u4e2a\u5f00\u59cb", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => resolve({ action: action ? action.value : "cancel", scope }),
+        });
+      });
+    }
     async function runBackupFlow(payload) {
       const people = backupPeopleOf(payload);
       if (!people) {
@@ -4168,6 +4425,9 @@ import {
       // 开了「按方案直接导出」时连范围对话框也跳过：这就是"懒人路径"——
       // 存好方案，之后每次一键备份只有点一下、等一个 zip。
       const autoPlan = profileAutoPlan();
+      // 预览框（面板上「先看一眼会导出什么」）已经让用户确认过范围 → 这一轮不再重问。
+      // 只读一次即删，避免下一次点主按钮时还套着上一轮的选择。
+      const pendingScope = takePendingBackupScope();
       const scope = repackOnly
         ? (() => {
             // 「直接打包上次的结果」没有发过任何请求：抓取状态只能按**存档里真正备完的档**写，
@@ -4179,6 +4439,8 @@ import {
             const statuses = Object.fromEntries(Object.entries(all).filter(([, codes]) => codes.length));
             return { include: Object.fromEntries(tasks.map((t) => [t.key, true])), statuses, enrichDetails: false };
           })()
+        : pendingScope
+        ? pendingScope
         : autoPlan
         ? (() => {
             const include = Object.fromEntries(
@@ -4193,6 +4455,22 @@ import {
       if (!scope) {
         setOverlayStatus("已取消。既有存档保持不变，下次仍可继续。");
         return;
+      }
+      if (!pendingScope && autoPlan && !repackOnly) {
+        // 方案自动直导跳过了范围对话框：把"到底备了什么"回显在状态里，
+        // 并告诉用户去哪儿改（第 15 轮 · 用户明确抱怨这一步是黑箱）。
+        const preview = describeBackupPlan({
+          include: scope.include,
+          statuses: scope.statuses,
+          enrichDetails: scope.enrichDetails,
+          columns: dialogColumnCounts(),
+        });
+        setOverlayStatus(
+          `\u6309\u65b9\u6848\u81ea\u52a8\u5f00\u59cb\uff1a${preview.fetched.join(" \u00b7 ")}`
+          + `\uff1b\u8be6\u60c5\u9875\u8865\u6293${scope.enrichDetails ? "\u5f00" : "\u5173"}\u3002`
+          + (preview.warnings.length ? ` \u6ce8\u610f\uff1a${preview.warnings.join("\uff1b")}` : "")
+          + ` \u60f3\u6539\u8303\u56f4\uff1a\u9762\u677f\u4e0a\u70b9\u300c\u5148\u770b\u4e00\u773c\u4f1a\u5bfc\u51fa\u4ec0\u4e48\u300d\u3002`
+        );
       }
       // 没勾的类别标成 skipped：清单里要看得见"这次故意没备"，
       // 而不是悄悄少一个任务（半年后没人记得自己当时勾了什么）。

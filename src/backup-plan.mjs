@@ -26,6 +26,7 @@ import {
   formatFetchSummary,
 } from './fetch-status.mjs';
 import { statusesOf, statusTaskKey, resolveStatusSelection, labelForCode } from './collection-status.mjs';
+import { FIELD_SCHEMA } from './export-pure.mjs';
 
 /** 媒体 → 列表页站点 / 中文名（状态三档由 collection-status 提供） */
 const MEDIA_HOST = Object.freeze({ book: 'book.douban.com', movie: 'movie.douban.com', music: 'music.douban.com' });
@@ -766,6 +767,94 @@ export function normalizeStatusFilterStamp(stamp) {
   };
 }
 
+/**
+ * 「这次到底会导出什么」的一句话级摘要（第 15 轮 · 用户体验）。
+ *
+ * 用户反馈：点了「一键全量备份」之后，尤其是存过方案并开了「按方案直接导出」时，
+ * 整个流程**跳过了范围对话框**，用户完全不知道自己备了什么、没备什么。
+ * 这份摘要同时供三处使用（一处真源，避免三处漂移）：
+ *   1. 面板上「先看一眼会导出什么」的预览框；
+ *   2. 范围对话框里随勾选实时刷新的那段；
+ *   3. 自动直导时在运行状态里打出的那一行。
+ *
+ * @param {object} input
+ *   include        任务键 → 是否抓取（`{'book-collect':true, notes:false, ...}`）
+ *   statuses       媒体 → 选中的状态码数组（用于列每档名字）
+ *   enrichDetails  是否补抓书影音详情页
+ *   formats        导出格式键数组（空 = 全部）
+ *   columns        媒体 → {shown:number, hidden:number}（字段对话框的按类别结果）
+ *   timeLabel      日记/广播的时间范围文案
+ * @returns {{lines:string[], warnings:string[], fetched:string[]}}
+ */
+export function describeBackupPlan(input = {}) {
+  const include = input.include || {};
+  const statuses = input.statuses || {};
+  const columns = input.columns || {};
+  const lines = [];
+  const warnings = [];
+  const fetched = [];
+
+  for (const media of ['book', 'movie', 'music']) {
+    const codes = Array.isArray(statuses[media]) ? statuses[media] : [];
+    const picked = codes.map((c) => labelForCode(media, c));
+    const label = TASK_MEDIA_LABEL[media];
+    if (picked.length) {
+      fetched.push(`${label}(${picked.join('/')})`);
+      let tail = '';
+      const col = columns[media];
+      if (col && typeof col.shown === 'number') {
+        tail = ` · 列 ${col.shown}${col.hidden ? `（另收起 ${col.hidden} 列本类别不会出值的）` : ''}`;
+      }
+      lines.push(`\u00b7 ${label}\uff1a${picked.join('\u3001')}${tail}`);
+    } else {
+      // 一个状态都没勾 = 这一类根本不发请求。必须写明"不抓"，
+      // 不能省略这一行——省略等于让用户以为备了。
+      warnings.push(`${label}\uff1a\u672c\u6b21\u4e0d\u6293`);
+      lines.push(`\u00b7 ${label}\uff1a\u4e0d\u6293`);
+    }
+  }
+  for (const [key, label] of [['notes', '\u65e5\u8bb0'], ['broadcasts', '\u5e7f\u64ad']]) {
+    // 没出现过 = 沿用默认（抓）；显式 false 才是"不抓"。写错这一行的代价是摘要骗人。
+    const on = include[key] === undefined ? true : Boolean(include[key]);
+    if (on) fetched.push(label);
+    else warnings.push(`${label}\uff1a\u672c\u6b21\u4e0d\u6293`);
+  }
+  const extras = [
+    include.notes !== false ? '\u65e5\u8bb0' : null,
+    include.broadcasts !== false ? '\u5e7f\u64ad' : null,
+  ].filter(Boolean);
+  lines.push(`\u00b7 \u5176\u5b83\uff1a${extras.length ? extras.join('\u3001') : '\u65e0'}`);
+
+  const formats = Array.isArray(input.formats) && input.formats.length ? input.formats : null;
+  lines.push(`\u00b7 \u5bfc\u51fa\u683c\u5f0f\uff1a${formats ? formats.join(' / ') : '\u5168\u90e8\uff08CSV / Notion CSV / Excel / Word / Obsidian / JSON\uff09'}`);
+  if (input.timeLabel) lines.push(`\u00b7 \u65e5\u8bb0/\u5e7f\u64ad\u65f6\u95f4\u8303\u56f4\uff1a${input.timeLabel}`);
+
+  if (input.enrichDetails === false) {
+    lines.push('\u00b7 \u8be6\u60c5\u9875\u8865\u6293\uff1a\u5173');
+    warnings.push(`\u672a\u8865\u6293\u8be6\u60c5\u9875 \u2192 ${shortDetailOnlyLabels(6)} \u7b49 ${DETAIL_ONLY_FIELD_IDS.length} \u5217\u4f1a\u6574\u5217\u4e3a\u7a7a`);
+  } else {
+    lines.push(`\u00b7 \u8be6\u60c5\u9875\u8865\u6293\uff1a\u5f00\uff08${shortDetailOnlyLabels(5)} \u7b49\u624d\u4f1a\u6709\u503c\uff09`);
+  }
+  return { lines, warnings, fetched };
+}
+
+/** 只有详情页才拿得到的列（列表页看不到）——用 FIELD_SCHEMA 的 label，别自己另写一份 */
+const DETAIL_ONLY_FIELD_IDS = ['author', 'publisherOrStudio', 'identifier', 'doubanRating', 'summary', 'cover', 'price', 'genre', 'countryOrRegion', 'binding', 'pages', 'series', 'edition', 'medium', 'discCount', 'originalTitle', 'director', 'writers', 'casts', 'imdb', 'language'];
+
+export function detailOnlyFieldLabels() {
+  const byId = new Map(FIELD_SCHEMA.map((f) => [f.id, f.label]));
+  return DETAIL_ONLY_FIELD_IDS.map((id) => byId.get(id)).filter(Boolean);
+}
+
+/** 中文短名（去掉 FIELD_SCHEMA label 里的英文半边），给摘要用 */
+export function detailOnlyShortLabels() {
+  return detailOnlyFieldLabels().map((label) => String(label).split(' / ')[0]);
+}
+
+function shortDetailOnlyLabels(n) {
+  return detailOnlyShortLabels().slice(0, n).join(' / ');
+}
+
 /** 默认勾选：书影音 3×3 + 日记 + 广播（全部） */
 export function defaultBackupInclude() {
   // 不另写一遍"每档都勾"的循环：默认值 = 三档全选的推导结果，
@@ -886,6 +975,30 @@ export function backupTasksByMedia() {
 /** 供 UI 列清单用的静态定义（只读） */
 export function backupTaskDefinitions() {
   return TASK_DEFS.map((def) => ({ ...def }));
+}
+
+/** 类别的中文名（方案摘要与预览框共用，别再各写一份） */
+export const SUBJECT_LABEL_CN = Object.freeze({ book: '书籍', movie: '电影', music: '音乐' });
+
+/**
+ * 备份任务键 → 人话短标签。
+ *
+ * 用在「导出方案」那一行：以前只写「2 个类别」，用户看见数字也不知道方案到底勾了哪两类，
+ * 于是"方案带类别"这件事变成隐性设置。这里只出标签，怎么拼句子是 describeProfile 的事。
+ *
+ * @returns {Record<string, {media:string,label:string,subject:boolean}>}
+ */
+export function scopeLabelMap() {
+  const map = {};
+  for (const def of TASK_DEFS) {
+    const subject = def.kind === 'subject';
+    map[def.key] = {
+      media: subject ? SUBJECT_LABEL_CN[def.media] || def.media : '',
+      label: subject ? def.statusLabel : def.label,
+      subject,
+    };
+  }
+  return map;
 }
 
 /**

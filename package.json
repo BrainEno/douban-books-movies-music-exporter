@@ -1,6 +1,6 @@
 {
   "name": "douban-books-movies-music-exporter",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "private": true,
   "description": "批量导出并备份豆瓣个人账户数据：书籍、电影、音乐、日记、广播、豆列；一键全量备份为单个 zip（附 MANIFEST 清单）；支持自动翻页、详情页补抓、断点续抓与 CSV / Notion / Obsidian Markdown / XLSX / DOCX / JSON 多格式导出",
   "license": "MIT",

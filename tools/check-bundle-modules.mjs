@@ -73,7 +73,9 @@ const BUNDLE_SYMBOLS = {
   'export-pure': ['effectiveSchema', 'reconcileFieldsForGroup', 'groupAllowedFieldIds',
     // 第 14 轮 P1：抓取点的日期归一。它一旦被断线，esbuild 就把整个函数 tree-shake 掉
     // （本机实测：去掉调用点 → 产物里 0 次；接回来 → 2 次），所以查符号名等于查接线。
-    'normalizeMarkedAtText'],
+    'normalizeMarkedAtText',
+    // 第 15 轮 · 体验：字段对话框的按类别候选。断线就等于对话框又回到"音乐也列出版社"。
+    'mediaFieldPlan'],
   'fetch-status-extra': null,
   'xlsx-builder': 'buildXlsx',
   'zip-builder': 'createZip',
@@ -94,11 +96,17 @@ const BUNDLE_SYMBOLS = {
   // restoreBackupTasks（于是走的是内联旧逻辑）"这种半接线状态。
   'backup-plan': ['stabilizeManifestFiles', 'restoreBackupTasks', 'backupIncludeFromStatuses',
     // 第 11 轮的交付层审计：没接上就等于"包里的计数解释只存在于代码里"
-    'buildBackupCountAudit', 'describeFieldAudit'],
+    'buildBackupCountAudit', 'describeFieldAudit',
+    // 第 15 轮 · 透明度：「这次到底会导出什么」的摘要真源，没接上预览框就是空壳
+    'describeBackupPlan',
+    // 第 15 轮补：方案摘要要点名类别，标签表断线就退回「N 个类别」
+    'scopeLabelMap'],
   'collection-status': ['resolveStatusSelection', 'statusesOf', 'statusLabelsOf', 'normalizeCollectionStatus'],
   'diagnostic-privacy': 'buildDiagnosticDisclosure',
   'update-channel': ['describeInstallChannel', 'formatUpdateCheck', 'readMetaDirective', 'compareVersions'],
-  'export-profile': 'resolveRunPlan',
+  'export-profile': ['resolveRunPlan',
+    // 第 15 轮补：把「2 个类别」换成点名的类别（面板那一行的可见处）
+    'describeScope'],
   'profile-ui': 'createProfileUi',
   'build-guard': null, // 只在构建期使用，**不该**进产物
 };
@@ -138,6 +146,17 @@ if (!fs.existsSync(BUNDLE)) {
   // 方案条的 DOM id 必须在产物里：它比符号名更接近"面板上真的有这一行"
   for (const needle of ['douban-media-export-profile-bar', 'douban-media-export-profile', 'renderProfileBar']) {
     if (!bundle.includes(needle)) problems.push(`产物里找不到导出方案接线标记：${needle}`);
+  }
+  // 第 15 轮 · 体验改动的 DOM 标记：符号在不代表按钮在（innerHTML 冲掉过一次方案条，
+  // 那次的教训就是"只查函数名会放行一个看不见的功能"）。
+  for (const needle of [
+    'data-dbx-field-toggle',
+    'data-dbx-field-notice',
+    'data-dbx-backup-preview',
+    'data-dbx-scope-presets',
+    'data-dbx-enrich-input',
+  ]) {
+    if (!bundle.includes(needle)) problems.push(`产物里找不到第 15 轮的体验接线标记：${needle}`);
   }
   for (const needle of ['\u5E7F\u64AD', 'broadcasts/', '/statuses']) {
     const label = needle === '\u5E7F\u64AD' ? '「广播」文案' : needle;

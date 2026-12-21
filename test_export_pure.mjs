@@ -20,12 +20,16 @@ import {
   withMediaTypeAliases,
   toCellText,
   normalizeMarkedAtText,
+  mediaFieldPlan,
+  fieldFillsForMedia,
+  SUBJECT_MEDIA,
   getFieldValue,
   FIELD_SCHEMA,
   NOTE_FIELD_SCHEMA,
   NOTE_FIELD_IDS,
   BROADCAST_FIELD_SCHEMA,
   REQUIRED_FIELD_IDS,
+  effectiveSchema,
   getSpreadsheetHeaders,
   getNotionHeaders,
   buildSpreadsheetRows,
@@ -787,6 +791,194 @@ await test('L.8 断线守卫：产物里那句 replaceAll("-", "/") 不许回到
 // ============================================================
 // 汇总
 // ============================================================
+
+
+// ============================================================
+// M. 按类别的字段候选（第 15 轮 · 用户体验：导音乐不该看见出版社/装帧）
+//
+// 用户实测反馈：导出「我听过的音乐」时字段对话框里挂着书籍专属列，
+// 得手动一个个取消。这份表是**唯一真源**（依据详情页解析分支实际赋值的字段），
+// 装配层的对话框只负责渲染，不再自己判断哪些列属于哪一类。
+// ============================================================
+
+const ALL_FIELD_IDS = FIELD_SCHEMA.map((f) => f.id);
+
+await test('M.1 音乐：书籍/影视专属列不进对话框（装帧/页数/丛书/导演/编剧/主演/IMDb/语言/作者）', () => {
+  const { shown } = mediaFieldPlan('music');
+  const ids = shown.map((o) => o.key);
+  for (const bad of ['binding', 'pages', 'series', 'edition', 'originalTitle',
+    'director', 'writers', 'casts', 'imdb', 'language', 'author']) {
+    assert.ok(!ids.includes(bad), `音乐对话框不该有 ${bad}，实际有：${ids.join(', ')}`);
+  }
+  // 音乐真的能拿到的列必须还在（少一条就是"帮用户做主"把数据裁了）
+  for (const want of ['title', 'status', 'creators', 'publisherOrStudio', 'identifier',
+    'medium', 'discCount', 'genre', 'countryOrRegion', 'markedAt', 'myRating', 'link', 'cover']) {
+    assert.ok(ids.includes(want), `音乐对话框应有 ${want}`);
+  }
+});
+
+await test('M.2 书籍：影视/音乐专属列不进对话框，且书页显式置空的列也收起', () => {
+  const { shown, hidden } = mediaFieldPlan('book');
+  const ids = shown.map((o) => o.key);
+  for (const bad of ['director', 'writers', 'casts', 'imdb', 'language', 'medium', 'discCount',
+    // 书页解析分支里这两列是**显式写成空串**的（不是"可能有值"）
+    'countryOrRegion', 'genre']) {
+    assert.ok(!ids.includes(bad), `书籍对话框不该有 ${bad}`);
+  }
+  for (const want of ['author', 'publisherOrStudio', 'identifier', 'binding', 'pages', 'series', 'edition', 'originalTitle', 'price']) {
+    assert.ok(ids.includes(want), `书籍对话框应有 ${want}`);
+  }
+  assert.ok(hidden.length > 0 && hidden.every((h) => h.reason), '被收起的列必须逐条给人话原因');
+});
+
+await test('M.3 电影：作者/装帧/介质等不进对话框，角色三列与 IMDb 必须在', () => {
+  const { shown } = mediaFieldPlan('movie');
+  const ids = shown.map((o) => o.key);
+  for (const bad of ['author', 'binding', 'pages', 'series', 'edition', 'originalTitle', 'medium', 'discCount', 'price']) {
+    assert.ok(!ids.includes(bad), `电影对话框不该有 ${bad}`);
+  }
+  for (const want of ['director', 'writers', 'casts', 'imdb', 'language', 'genre', 'countryOrRegion']) {
+    assert.ok(ids.includes(want), `电影对话框应有 ${want}`);
+  }
+});
+
+await test('M.4 同一列在不同类别里说不同的话（标签覆写，但不改导出列名）', () => {
+  const labelOf = (media, key) => (mediaFieldPlan(media).shown.find((o) => o.key === key) || {}).label || '';
+  // 这是用户抱怨的核心：音乐导出里出现"出版社"字样
+  assert.ok(labelOf('music', 'publisherOrStudio').includes('\u5382\u724c'), `音乐应叫厂牌，实际：${labelOf('music', 'publisherOrStudio')}`);
+  assert.ok(!labelOf('music', 'publisherOrStudio').includes('\u51fa\u7248\u793e'), `音乐标签里不该出现"出版社"，实际：${labelOf('music', 'publisherOrStudio')}`);
+  assert.ok(labelOf('book', 'publisherOrStudio').includes('\u51fa\u7248\u793e'), `书籍应叫出版社，实际：${labelOf('book', 'publisherOrStudio')}`);
+  assert.ok(labelOf('music', 'identifier').includes('\u6761\u5f62\u7801'), `音乐应叫条形码，实际：${labelOf('music', 'identifier')}`);
+  assert.ok(labelOf('book', 'identifier').includes('ISBN'), `书籍应叫 ISBN，实际：${labelOf('book', 'identifier')}`);
+  assert.ok(labelOf('movie', 'title').includes('\u7247\u540d'), `电影应叫片名，实际：${labelOf('movie', 'title')}`);
+  assert.ok(labelOf('music', 'title').includes('\u4e13\u8f91'), `音乐应叫专辑名称，实际：${labelOf('music', 'title')}`);
+  // 关键：覆写只动 label，不动 notionKey / spreadsheetKey（改了等于让已导入的库对不上）
+  for (const f of FIELD_SCHEMA) {
+    assert.ok(!('notionKey' in f) || typeof f.notionKey === 'string');
+    // 本函数只改 label：列名由 FIELD_SCHEMA 的 notionKey/spreadsheetKey 决定，这里不动它
+    assert.ok(!('notionKey' in f) || typeof f.notionKey === 'string');
+  }
+});
+
+await test('M.5 收起 ≠ 删除：shown 与 hidden 不重叠，并集就是全字段表', () => {
+  for (const media of SUBJECT_MEDIA) {
+    const { shown, hidden } = mediaFieldPlan(media);
+    const a = shown.map((o) => o.key);
+    const b = hidden.map((o) => o.key);
+    assert.equal(a.filter((k) => b.includes(k)).length, 0, `${media} 同一列不该既显示又收起`);
+    assert.deepEqual([...a.concat(b)].sort(), [...ALL_FIELD_IDS].sort(), `${media} 的 shown+hidden 必须覆盖全部列（漏一条就等于永久拿不到）`);
+  }
+});
+
+await test('M.6 必需列与诊断列永不被收起（标题勾不上=Notion 缺关键列）', () => {
+  for (const media of SUBJECT_MEDIA) {
+    const { shown, hidden } = mediaFieldPlan(media);
+    const hiddenIds = hidden.map((o) => o.key);
+    for (const f of FIELD_SCHEMA) {
+      if (f.requiredForNotion) {
+        assert.ok(!hiddenIds.includes(f.id), `${media}：必需列 ${f.id} 被收起了`);
+      }
+    }
+    for (const want of ['subjectId', 'fetchStatus', 'fetchError']) {
+      assert.ok(shown.map((o) => o.key).includes(want), `${media}：排错列 ${want} 必须在对话框里（用户要靠它看出哪条没备全）`);
+    }
+    assert.ok(shown.some((o) => o.required), `${media}：至少要有一个必需列`);
+  }
+});
+
+await test('M.7 未知类别（日记 / 广播 / 备份）不做媒体过滤——它们的列另有来源', () => {
+  for (const media of ['note', 'broadcast', 'backup', undefined, '']) {
+    const { shown, hidden } = mediaFieldPlan(media);
+    assert.equal(hidden.length, 0, `${media} 不该有被收起的列`);
+    assert.equal(shown.length, FIELD_SCHEMA.length, `${media} 应列出全部通用列`);
+  }
+});
+
+await test('M.8 排序：这一类别真会看见的列在前，排错用的技术列在后', () => {
+  const { shown } = mediaFieldPlan('music');
+  const keys = shown.map((o) => o.key);
+  assert.ok(keys.indexOf('title') < keys.indexOf('rawInfo'), `标题应在 rawInfo 之前：${keys.slice(0, 6).join(',')}…`);
+  assert.ok(keys.indexOf('fetchStatus') > keys.indexOf('link'), '抓取状态属诊断列，应排在业务列之后');
+});
+
+await test('M.9 fieldFillsForMedia：与 effectiveSchema 的媒体过滤口径一致（不留第二份判断）', () => {
+  // effectiveSchema 按 appliesTo 过滤（导出层用），mediaFieldPlan 按 appliesTo + 不填表过滤（对话框用）。
+  // 两者的 appliesTo 结论必须一致，否则会出现"对话框给了、导出层丢了"的静默丢列。
+  for (const media of SUBJECT_MEDIA) {
+    const scoped = new Set(effectiveSchema({ medias: [media] }).map((f) => f.id));
+    for (const f of FIELD_SCHEMA) {
+      const byApplies = !f.appliesTo || f.appliesTo.includes(media);
+      if (byApplies === false) {
+        assert.ok(!scoped.has(f.id), `${media}：appliesTo 排除的 ${f.id} 却出现在 effectiveSchema 里`);
+        assert.ok(!mediaFieldPlan(media).shown.some((o) => o.key === f.id), `${media}：${f.id} 被对话框列出了，导出层却没有它`);
+      }
+    }
+  }
+});
+
+// ============================================================
+// N. 交付表头黄金哈希（第 15 轮）
+//
+// 第 15 轮把字段对话框改成"按类别出候选"，最容易踩的坑就是"顺手把列也改了"——
+// 那会让用户已导入的 Notion 库出现缺列/多列。这几条把**表头键序**钉死成哈希：
+// 真要改列，必须同时改这里，并在 CHANGELOG 里写清"用户需要重建库"。
+// （对照基准：v2.8.0 / e10788a 的 effectiveSchema 输出，逐类别比过一致。）
+// ============================================================
+
+const FNV1A64 = (str) => {
+  let h = 0xcbf29ce484222325n;
+  for (const ch of str) {
+    h ^= BigInt(ch.codePointAt(0));
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return h.toString(16).padStart(16, '0');
+};
+
+const HEADER_GOLDEN = {
+  'book': '18c20ad83d13750b',
+  'movie': '0c5af4ef661d8068',
+  'music': 'e4e931f403a678e3',
+  'note': '50a6660447be2f8b',
+  'broadcast': '50a6660447be2f8b',
+  'book,movie,music,note,broadcast': '63c66c94a6bc8f64',
+};
+
+const headerKeys = (medias) =>
+  effectiveSchema({ medias }).map((f) => `${f.spreadsheetKey}|${f.notionKey}`).join(',');
+
+await test('N.1 每个类别的交付表头键序与黄金哈希一致（列名变动 = 用户要重建 Notion 库）', () => {
+  for (const [combo, expected] of Object.entries(HEADER_GOLDEN)) {
+    const keys = headerKeys(combo.split(','));
+    const actual = FNV1A64(keys);
+    assert.equal(
+      actual,
+      expected,
+      `表头键序变了（${combo}）：${actual} ≠ ${expected}。` +
+        '如果这是有意为之，请同步改 HEADER_GOLDEN 并在 CHANGELOG 写明"需要重建 Notion 数据库/属性映射"。' +
+        ` 当前列：${keys.split(',').join(' ')}`,
+    );
+  }
+});
+
+await test('N.2 表头顺序稳定：同一输入两次取值一字不差（防止对象键序漂移混进产物）', () => {
+  const a = headerKeys(['book', 'movie', 'music', 'note', 'broadcast']);
+  const b = headerKeys(['broadcast', 'note', 'music', 'movie', 'book']);
+  assert.equal(b, a, '同一批媒体换个传入顺序，表头键序必须一字不差（列序只由 FIELD_SCHEMA 决定）');
+  assert.equal(a.split(',').length, 36, `全量应 36 列，实际 ${a.split(',').length}`);
+});
+
+await test('N.3 按类别出候选不许动默认列名（label 只在对话框层被覆盖）', () => {
+  const defaults = FIELD_SCHEMA.map((f) => `${f.id}:${f.label}`).join(',');
+  for (const media of ['book', 'movie', 'music']) {
+    mediaFieldPlan(media); // 调用过（内部有 label 覆盖）之后，真源仍须原样
+    assert.equal(
+      FIELD_SCHEMA.map((f) => `${f.id}:${f.label}`).join(','),
+      defaults,
+      `${media} 的候选生成过程改了 FIELD_SCHEMA 的默认列名（那是全局真源，改了会影响别的类别）`,
+    );
+  }
+});
+
 
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;

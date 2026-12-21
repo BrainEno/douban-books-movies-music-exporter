@@ -41,6 +41,9 @@ import {
   archiveRowSummary,
   buildBackupCountAudit,
   describeFieldAudit,
+  describeBackupPlan,
+  scopeLabelMap,
+  detailOnlyShortLabels,
 } from './src/backup-plan.mjs';
 import { utf8Bytes } from './src/zip-builder.mjs';
 
@@ -1103,6 +1106,129 @@ await test('N.6 终态判定按本轮：到底（无下一页）就是 done，�
 await test('N.7 老存档没有 runPages：保守退回累计口径（宁可多说没备完）', () => {
   const legacy = { status: 'running', pages: BACKUP_MAX_PAGES_PER_TASK, items: 10, failedPages: 0 };
   assert.equal(backupTaskOutcome(legacy), 'partial');
+});
+
+console.log('\n--- O. 范围摘要：让用户知道"这次到底会导出什么"（第 15 轮 · 体验）---');
+
+await test('O.1 一个类别都没勾时，摘要必须逐行写"不抓"，而不是留白', () => {
+  const r = describeBackupPlan({
+    include: { notes: false, broadcasts: false },
+    statuses: { book: [], movie: [], music: [] },
+  });
+  for (const label of ['\u4e66\u7c4d', '\u7535\u5f71', '\u97f3\u4e50']) {
+    assert.ok(r.lines.some((l) => l.includes(label) && l.includes('\u4e0d\u6293')), `${label} 应写明不抓：${r.lines.join(' / ')}`);
+    assert.ok(r.warnings.some((w) => w.startsWith(label)), `${label} 应进警告（否则用户看不到自己漏备了）`);
+  }
+});
+
+await test('O.2 只勾书籍"读过"时，其它类别仍然出现在摘要里（省略=暗示备了）', () => {
+  const r = describeBackupPlan({
+    include: { notes: false, broadcasts: false },
+    statuses: { book: ['collect'], movie: [], music: [] },
+  });
+  assert.ok(r.lines.some((l) => l.includes('\u8bfb\u8fc7')), `书籍行应列出"已读"：${r.lines.join(' / ')}`);
+  assert.deepEqual(r.fetched.filter((x) => x.includes('\u7535\u5f71')), [], '没勾的类别不许出现在 fetched');
+  assert.ok(!r.fetched.some((x) => x.includes('\u65e5\u8bb0')), 'include.notes:false 时 fetched 不该含日记');
+});
+
+await test('O.3 fetched 与 include 完全一致（曾经 include 判定写反，摘要把没勾的算成抓了）', () => {
+  const r = describeBackupPlan({
+    include: { notes: true, broadcasts: false },
+    statuses: { book: ['collect'], movie: ['wish'], music: ['do'] },
+  });
+  assert.ok(r.fetched.some((x) => x.includes('\u65e5\u8bb0')), '勾了日记就该在 fetched');
+  assert.ok(!r.fetched.some((x) => x.includes('\u5e7f\u64ad')), '没勾广播就不该在 fetched');
+  assert.ok(r.warnings.some((w) => w.includes('\u5e7f\u64ad')), '没勾的要在警告里');
+});
+
+await test('O.4 关掉详情页补抓 → 必须点名哪些列会整列为空（不许只说"更快一点"）', () => {
+  const r = describeBackupPlan({
+    include: { notes: true, broadcasts: true },
+    statuses: { book: ['do'] },
+    enrichDetails: false,
+  });
+  assert.ok(r.lines.some((l) => l.includes('\u8be6\u60c5\u9875\u8865\u6293\uff1a\u5173')), `摘要应写明补抓关闭：${r.lines.join(' / ')}`);
+  const w = r.warnings.find((x) => x.includes('\u6574\u5217\u4e3a\u7a7a'));
+  assert.ok(w, `应有"整列为空"警告：${r.warnings.join(' | ')}`);
+  for (const key of ['\u4f5c\u8005', '\u8c46\u74e3\u8bc4\u5206', '\u5c01\u9762']) {
+    assert.ok(w.includes(key), `警告里应点名 ${key}：${w}`);
+  }
+  assert.ok(w.includes(String(detailOnlyShortLabels().length)), '应给出受影响列的总数');
+});
+
+await test('O.5 默认（没传 enrichDetails）等于开：数据全才是默认期望', () => {
+  const r = describeBackupPlan({ include: {}, statuses: { book: ['do'] } });
+  assert.ok(r.lines.some((l) => l.includes('\u8be6\u60c5\u9875\u8865\u6293\uff1a\u5f00')), r.lines.join(' / '));
+  assert.ok(!r.warnings.some((w) => w.includes('\u6574\u5217\u4e3a\u7a7a')), '默认不该出现"会空列"的警告');
+});
+
+await test('O.6 格式与列数进入摘要：预览框与范围对话框共用这一份口径', () => {
+  const r = describeBackupPlan({
+    include: { notes: true, broadcasts: true },
+    statuses: { music: ['do'] },
+    formats: ['notion', 'csv'],
+    columns: { music: { shown: 25, hidden: 11 } },
+    timeLabel: '\u6700\u8fd1\u4e00\u5e74',
+  });
+  const text = r.lines.join('\n');
+  assert.ok(text.includes('notion'), `格式应出现在摘要里：${text}`);
+  assert.ok(text.includes('\u5217 25'), `列数应出现在摘要里：${text}`);
+  assert.ok(text.includes('11'), '被收起的列数也要说出来');
+  assert.ok(text.includes('\u6700\u8fd1\u4e00\u5e74'), `时间范围要说出来：${text}`);
+});
+
+await test('O.7 摘要里不出现"未验证的估计值"（不说预计多少分钟/多少条）', () => {
+  const r = describeBackupPlan({ include: {}, statuses: { book: ['do', 'wish', 'collect'] } });
+  const text = r.lines.join('\n') + r.warnings.join('\n');
+  assert.ok(!/\u9884\u8ba1|\u5927\u7ea6\s*\d|\u4f30\u7b97/.test(text), `摘要不许凭空估计：${text}`);
+});
+
+
+
+// ============================================================
+// P. scopeLabelMap：任务键 → 人话标签（第 15 轮 · 方案类别要看得见）
+//
+// 这段的意义是"只有一个真源"：面板摘要、预览框、范围对话框里的类别名
+// 都必须来自同一张表，否则迟早出现"同一个任务在三处写成三种词"。
+// ============================================================
+
+await test('P.1 每个备份任务键都有短标签，且 subject 任务带媒体名', () => {
+  const map = scopeLabelMap();
+  const defs = backupTaskDefinitions();
+  for (const def of defs) {
+    const info = map[def.key];
+    assert.ok(info, `任务 ${def.key} 没有短标签`);
+    assert.ok(info.label, `${def.key} 标签为空`);
+    if (def.kind === 'subject') {
+      assert.equal(info.subject, true, `${def.key} 必须标成 subject`);
+      assert.ok(['书籍', '电影', '音乐'].includes(info.media), `${def.key} 媒体名不对：${info.media}`);
+      assert.equal(info.label, def.statusLabel, `${def.key} 标签应与状态词一致（在读/看过/听过…）`);
+    } else {
+      assert.equal(info.subject, false, `${def.key} 不是收藏状态任务`);
+      assert.equal(info.media, '', `${def.key} 不该有媒体名`);
+    }
+  }
+});
+
+await test('P.2 日记/广播用页面语言（日记、广播），不是内部 key', () => {
+  const map = scopeLabelMap();
+  assert.equal(map.notes.label, '日记');
+  assert.equal(map.broadcasts.label, '广播');
+});
+
+await test('P.3 三档状态词与收藏状态模型一致（防止"已读/读过"两套说法）', () => {
+  const map = scopeLabelMap();
+  assert.equal(map['book-collect'].label, '读过');
+  assert.equal(map['movie-collect'].label, '看过');
+  assert.equal(map['music-collect'].label, '听过');
+  assert.equal(map['book-do'].label, '在读');
+});
+
+await test('P.4 返回的是新对象：调用方改它不许污染下一次的标签', () => {
+  const a = scopeLabelMap();
+  a['book-wish'] = { media: 'X', label: 'Y', subject: true };
+  const b = scopeLabelMap();
+  assert.equal(b['book-wish'].label, '想读', `标签表被写坏了：${JSON.stringify(b['book-wish'])}`);
 });
 
 console.log('\n===== 一键备份逻辑测试结果: ' + passed + ' 通过, ' + failed + ' 失败 =====\n');

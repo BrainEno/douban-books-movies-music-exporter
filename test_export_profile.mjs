@@ -21,6 +21,7 @@ import {
   profileFromRun,
   resolveRunPlan,
   describeProfile,
+  describeScope,
   describeTimeSpec,
   isDefaultLike,
   createProfileStore,
@@ -720,6 +721,84 @@ await test('H.3 MAX_PROFILES 是硬上限，默认值合理（20 份足够，且
   }
   assert.equal(ok, MAX_PROFILES);
   assert.equal(store.list().length, MAX_PROFILES + 1, '+1 是内置默认');
+});
+
+
+// ============================================================
+// I. describeScope：方案带了类别，就得说得出选了哪些（第 15 轮）
+//
+// 用户口径：「方案可以带类别，但必须让选择看得见」。「2 个类别」不是看得见，
+// 是让人去猜；这一段的断言全部围绕"点名"。
+// ============================================================
+
+const SCOPE_LABELS = {
+  'book-wish': { media: '书籍', label: '想读', subject: true },
+  'book-do': { media: '书籍', label: '在读', subject: true },
+  'book-collect': { media: '书籍', label: '读过', subject: true },
+  'movie-wish': { media: '电影', label: '想看', subject: true },
+  'movie-do': { media: '电影', label: '在看', subject: true },
+  'movie-collect': { media: '电影', label: '看过', subject: true },
+  'music-wish': { media: '音乐', label: '想听', subject: true },
+  'music-do': { media: '音乐', label: '在听', subject: true },
+  'music-collect': { media: '音乐', label: '听过', subject: true },
+  notes: { media: '', label: '日记', subject: false },
+  broadcasts: { media: '', label: '广播', subject: false },
+};
+const ALL_TASK_KEYS = Object.keys(SCOPE_LABELS);
+const scopeCtx = { scopeLabels: SCOPE_LABELS, allowedTasks: ALL_TASK_KEYS };
+
+await test('I.1 describeScope 必须点出类别名，而不是只给一个数字', () => {
+  const text = describeScope(['music-do', 'music-collect', 'notes'], scopeCtx);
+  assert.equal(text, '类别：音乐（在听、听过）、日记', `实际：${text}`);
+});
+
+await test('I.2 同一媒体的多档合并进一组括号（不能写成「音乐（在听）、音乐（听过）」）', () => {
+  const text = describeScope(['book-do', 'book-collect'], scopeCtx);
+  assert.equal(text, '类别：书籍（在读、读过）', `实际：${text}`);
+  assert.equal((text.match(/书籍/g) || []).length, 1, `媒体名不该重复出现：${text}`);
+});
+
+await test('I.3 全类别方案说「全部类别」，不要把 11 项列满占掉整行', () => {
+  assert.equal(describeScope(ALL_TASK_KEYS, scopeCtx), '全部类别');
+});
+
+await test('I.4 认不出的任务键原样写出（宁可难看，也不许编一个标签糊弄用户）', () => {
+  const text = describeScope(['music-do', 'legacy-task'], scopeCtx);
+  assert.ok(text.includes('音乐（在听）'), text);
+  assert.ok(text.includes('legacy-task'), `未知键必须被看见而不是被藏起来：${text}`);
+});
+
+await test('I.5 空 scope 要说明"这一轮什么都不会抓"（静默空跑是最坏的 UX）', () => {
+  assert.equal(describeScope([], scopeCtx), '类别：未选（这一轮什么都不会抓）');
+});
+
+await test('I.6 分组太多时收进「等 N 项」，但总数必须真实', () => {
+  const text = describeScope(
+    ['book-wish', 'movie-do', 'music-wish', 'notes', 'broadcasts'],
+    scopeCtx,
+  );
+  assert.equal(text, '类别：书籍（想读）、电影（在看）、音乐（想听） 等 5 项', `实际：${text}`);
+});
+
+await test('I.7 没给标签表时退回旧写法（调用方漏参数只能"话说粗"，不能"话说错"）', () => {
+  assert.equal(describeScope(['music-do', 'notes'], { allowedTasks: ALL_TASK_KEYS }), '2 个类别');
+  assert.equal(describeScope(['music-do', 'notes']), '2 个类别');
+});
+
+await test('I.8 describeProfile 把类别并进摘要行（面板那一行就是用户唯一的可见处）', () => {
+  const text = describeProfile(
+    { fields: null, formats: null, time: null, scope: ['music-do', 'notes'], enrich: true },
+    { allFieldIds: ALL_FIELDS, allFormats: ALL_FORMATS, formatLabels: { notion: 'Notion CSV' }, ...scopeCtx },
+  );
+  assert.ok(text.includes('类别：音乐（在听）、日记'), text);
+});
+
+await test('I.9 类别不进方案时摘要不提类别（默认方案 = 全部，写了反而误导）', () => {
+  const text = describeProfile(
+    { fields: null, formats: null, time: null, scope: null, enrich: true },
+    { allFieldIds: ALL_FIELDS, allFormats: ALL_FORMATS, formatLabels: { notion: 'Notion CSV' }, ...scopeCtx },
+  );
+  assert.ok(!text.includes('类别'), text);
 });
 
 console.log('\n===== 导出方案测试结果: ' + passed + ' 通过, ' + failed + ' 失败 =====');
