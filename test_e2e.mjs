@@ -1463,21 +1463,45 @@ try {
     probe: (w) => {
       const dialog = w.document.querySelector('[role="dialog"][aria-modal="true"]');
       if (!dialog || !/字段/.test(dialog.textContent || '')) return null;
+      // 只认「选择要导出的字段」那一层：第 14 轮起格式框先出现，它的说明里也带"字段"二字，
+      // 用 /字段/.test(textContent) 会抓错对话框（这就是 E2E.25 曾经读到 6 个复选框的原因）。
+      if (!dialog.querySelector('[data-dbx-field-list]')) return null;
       const labelId = dialog.getAttribute('aria-labelledby');
+      const readBoxes = () => {
+        const boxes = [...dialog.querySelectorAll('input[type=checkbox]')];
+        const listBox = dialog.querySelector('[data-dbx-field-list]');
+        return {
+          checkboxCount: boxes.length,
+          values: boxes.map((cb) => cb.value),
+          expanded: listBox ? listBox.querySelector('[data-dbx-field-expanded]')
+            ? listBox.querySelector('[data-dbx-field-expanded]').getAttribute('data-dbx-field-expanded')
+            : null : null,
+        };
+      };
+      const before = readBoxes();
+      const toggleEl = dialog.querySelector('[data-dbx-field-toggle]');
+      const noticeEl = dialog.querySelector('[data-dbx-field-notice]');
       const hit = {
         labelledbyOk: Boolean(labelId && w.document.getElementById(labelId)),
         describedbyOk: Boolean(dialog.getAttribute('aria-describedby')),
         focusInsideAtOpen: dialog.contains(w.document.activeElement),
-        checkboxCount: dialog.querySelectorAll('input[type=checkbox]').length,
+        checkboxCount: before.checkboxCount,
+        values: before.values,
         hasSelectAll: Boolean(dialog.querySelector('[data-dbx-action="select-all"]')),
         hasSelectNone: Boolean(dialog.querySelector('[data-dbx-action="select-none"]')),
         hasInvert: Boolean(dialog.querySelector('[data-dbx-action="invert"]')),
-        hasRequiredLock: [...dialog.querySelectorAll('input[type=checkbox]')].some(
-          (cb) => cb.disabled && cb.checked,
-        ),
+        hasRequiredLock: before.values.length > 0 &&
+          [...dialog.querySelectorAll('input[type=checkbox]')].some((cb) => cb.disabled && cb.checked),
+        // 第 15 轮 · 按类别出候选
+        hasExpandToggle: Boolean(toggleEl),
+        toggleText: toggleEl ? String(toggleEl.textContent) : null,
+        noticeText: noticeEl ? String(noticeEl.textContent) : null,
+        expandedBefore: before.expanded,
         focusEscaped: false,
         shiftTabStaysInside: false,
       };
+      // 点一次「显示被自动隐藏的 N 列」：收起必须是展示层，不能是权限层
+      if (toggleEl) toggleEl.click();
       // Tab 圈定：连按「复选框数 + 3」次，焦点必须始终留在对话框内
       const tabEvent = () => new w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
       for (let i = 0; i < hit.checkboxCount + 3; i += 1) {
@@ -1503,6 +1527,12 @@ try {
         // 复原，别影响驱动器下一步点「确认导出」
         dialog.focus();
       }
+      // 展开之后的第二拍（同一个 tick 内同步读取，DOM 已是展开态）
+      const after = readBoxes();
+      hit.expandedCheckboxCount = after.checkboxCount;
+      hit.expandedValues = after.values;
+      hit.expanded = after.expanded;
+      hit.expandedToggleText = (dialog.querySelector('[data-dbx-field-toggle]') || {}).textContent || null;
       return hit;
     },
   });
@@ -1606,12 +1636,45 @@ await test('E2E.25 字段对话框必须满足 openDialog 的可访问性契约'
   assert.equal(a11y.focusEscaped, false, '连按 Tab 不得把焦点漏到对话框背后（遮罩层）');
   assert.equal(a11y.shiftTabStaysInside, true, 'Shift+Tab 必须回绕而不是跑到背后');
   assert.ok(a11y.hasSelectAll, '应有「全选」按钮（旧版勾 30 个字段只能手点）');
-  assert.equal(
-    a11y.checkboxCount,
-    FIELD_SCHEMA.length,
-    `复选框数量应等于 FIELD_SCHEMA 的条目数（${FIELD_SCHEMA.length}），实际 ${a11y.checkboxCount}`,
+  assert.ok(
+    a11y.checkboxCount > 0 && a11y.checkboxCount <= FIELD_SCHEMA.length,
+    `复选框数量应在 1..${FIELD_SCHEMA.length} 之间，实际 ${a11y.checkboxCount}`,
   );
   assert.ok(a11y.hasRequiredLock, '必需字段（标题/Name）应被禁用锁定，不允许取消');
+  // 第 15 轮 · 按类别出候选：这是用户实测抱怨的那一条（"明明是音乐/书籍，却出现别的类别的字段"）
+  assert.ok(a11y.hasExpandToggle, '应有「显示被自动隐藏的 N 列」出口——收起不等于删掉，否则就复刻第 5/6 轮的静默丢列');
+  assert.match(a11y.toggleText, /显示被自动收起的 \d+ 列/, `出口文案要给出被收起的数量，实际：${a11y.toggleText}`);
+  assert.match(a11y.noticeText, /书籍/, `说明行要点名本次是哪种类别，实际：${a11y.noticeText}`);
+  for (const bad of ['director', 'writers', 'casts', 'imdb', 'language', 'medium', 'discCount']) {
+    assert.ok(!a11y.values.includes(bad), `书籍导出不该列出影视/音乐专属列 ${bad}，实际候选：${a11y.values.join(', ')}`);
+  }
+  for (const want of ['title', 'author', 'binding', 'pages', 'publisherOrStudio', 'identifier']) {
+    assert.ok(a11y.values.includes(want), `书籍应有的列被裁掉了：${want}`);
+  }
+  assert.equal(a11y.expandedBefore, '0', '默认必须是收起状态（展开标记落在 DOM 上，供真机复验）');
+  assert.equal(a11y.checkboxCount, 27, `书籍默认候选应是 27 列（36 列全集 - 9 列影视/音乐专属），实际 ${a11y.checkboxCount}`);
+});
+
+await test('E2E.25b 展开被收起的列：一列都不许真正消失（收起是展示层，不是权限层）', () => {
+  const hits = ((s13 || {}).probeHits || []).filter(Boolean);
+  const exp = hits.find((h) => h.expandedCheckboxCount);
+  assert.ok(exp, `探针应抓到展开后的那一拍，实际字段：${JSON.stringify(hits.map((h) => Object.keys(h).length))}`);
+  assert.equal(
+    exp.expandedCheckboxCount,
+    FIELD_SCHEMA.length,
+    `展开后必须列出全部 ${FIELD_SCHEMA.length} 列（收起只是折叠，不是删列），实际 ${exp.expandedCheckboxCount}`,
+  );
+  assert.match(String(exp.expandedToggleText), /收起/, `展开后按钮要改成"收起"，用户才知道能折回去，实际：${exp.expandedToggleText}`);
+  assert.equal(exp.expanded, '1', '展开状态必须落在 DOM 标记上');
+  for (const back of ['director', 'medium', 'discCount']) {
+    assert.ok((exp.expandedValues || []).includes(back), `展开后 ${back} 必须重新可勾选`);
+  }
+  // 展开不许把已经勾着的列丢掉（重渲染 = 重新全选 是最隐蔽的数据事故）
+  const beforeChecked = (exp.values || []).length;
+  assert.ok(
+    (exp.expandedValues || []).length > (exp.values || []).length,
+    `展开后候选必须变多（${beforeChecked} → ${(exp.expandedValues || []).length}）`,
+  );
 }, 'P2-14');
 
 
@@ -4109,6 +4172,331 @@ await test('E2E.90c 同页两条各自的容器：日期/简评/评分不许串�
     assert.equal(String(cell('300001', ri)), '5', `Notion 甲的评分实际：${JSON.stringify(cell('300001', ri))}`);
     assert.equal(String(cell('300002', ri)), '3', `Notion 乙的评分实际：${JSON.stringify(cell('300002', ri))}`);
   }
+});
+
+// ============================================================
+// 第 15 轮 · 用户体验：备份前的「到底会导出什么」+ 补抓开关的可见后果
+//
+// 用户的原话是"点了以后甚至不知道自己导出的是什么东西"。
+// 这两项断言只看 DOM 与请求数，不依赖任何对豆瓣真实页面的猜测。
+// ============================================================
+
+const UX_PANEL_URL = 'https://www.douban.com/people/braineno/?' + EXPORT_FLAG_PARAM + '&source_id=braineno&format=all';
+
+let sUxPanel;
+try {
+  sUxPanel = await runBrowserExport({
+    url: UX_PANEL_URL,
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 6000,
+    autoDriveModals: false, // 只让脚本注入面板；弹窗全部由探针自己点（要观察中间态）
+    probe: (w) => {
+      const doc = w.document;
+      const dialog = doc.querySelector('[role="dialog"]');
+      if (!dialog) {
+        const preview = doc.getElementById('douban-backup-preview-button');
+        if (!preview) return null;
+        const main = doc.getElementById('douban-backup-all-button');
+        preview.click();
+        return {
+          kind: 'panel-buttons',
+          mainLabel: (main && main.textContent.trim()) || '',
+          previewLabel: preview.textContent.trim(),
+        };
+      }
+      const title = ((dialog.querySelector('h3') || {}).textContent || '').trim();
+      const buttons = [...dialog.querySelectorAll('button')];
+      const dbox = dialog.querySelector('[data-dbx-backup-preview]');
+      if (dbox) {
+        const adjust = buttons.find((b) => /调整范围/.test(b.textContent || ''));
+        if (adjust) adjust.click();
+        return {
+          kind: 'preview',
+          title,
+          text: dbox.textContent,
+          warnCount: Number((dialog.querySelector('[data-dbx-backup-preview-warnings]') || { getAttribute: () => -1 }).getAttribute('data-dbx-backup-preview-warnings')),
+          actions: buttons.map((b) => b.textContent.trim()),
+        };
+      }
+      if (!/选择范围/.test(title)) return null;
+      const sum = dialog.querySelector('[data-dbx-scope-summary]');
+      const enrichInput = dialog.querySelector('[data-dbx-enrich-input]');
+      const primary = dialog.querySelector('[data-dbx-primary]');
+      const warn = dialog.querySelector('[data-dbx-enrich-warn]');
+      if (warn && warn.style.display !== 'none') {
+        // 已经关掉补抓之后的状态：读完就取消，本场景不许发任何请求
+        const cancel = buttons.find((b) => b.textContent.trim() === '取消');
+        if (cancel) cancel.click();
+        return {
+          kind: 'scope-enrich-off',
+          warnText: (warn.textContent || '').replace(/\s+/g, ' '),
+          primaryLabel: (primary && primary.textContent.trim()) || '',
+          summary: ((sum && sum.textContent) || '').replace(/\s+/g, ' '),
+          warnInSummary: Number((sum && sum.getAttribute('data-dbx-plan-warnings')) || -1),
+        };
+      }
+      const snap = {
+        kind: 'scope-default',
+        summary: ((sum && sum.textContent) || '').replace(/\s+/g, ' '),
+        warnCount: Number((sum && sum.getAttribute('data-dbx-plan-warnings')) || -1),
+        enrichChecked: enrichInput ? Boolean(enrichInput.checked) : null,
+        primaryLabel: (primary && primary.textContent.trim()) || '',
+        hasWarnNode: Boolean(warn),
+      };
+      if (enrichInput && enrichInput.checked) {
+        // 必须派发 change：只改 .checked 不触发监听，正是"看起来测到了其实没测"的假断言
+        enrichInput.checked = false;
+        enrichInput.dispatchEvent(new w.Event('change', { bubbles: true }));
+      }
+      return snap;
+    },
+  });
+} catch (err) {
+  console.log(`  [基础设施] 体验场景 A 未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.94 面板「先看一眼会导出什么」：主按钮仍是一键，预览框列出类别 / 格式 / 补抓口径', () => {
+  assert.ok(sUxPanel, '体验场景 A 应跑起来');
+  assert.deepEqual(sUxPanel.probeErrors || [], [], `探针不该报错：${JSON.stringify(sUxPanel.probeErrors)}`);
+  const hits = (sUxPanel.probeHits || []).filter(Boolean);
+  const kinds = hits.map((h) => h.kind);
+  const btn = hits.find((h) => h.kind === 'panel-buttons');
+  assert.ok(btn, `面板上应有预览按钮，实际探针：${JSON.stringify(kinds)}`);
+  assert.match(btn.mainLabel, /开始一键全量备份/, `主按钮文案不该被这次改动动过：${btn.mainLabel}`);
+  assert.match(btn.previewLabel, /先看一眼/, `次按钮文案不对：${btn.previewLabel}`);
+  const pv = hits.find((h) => h.kind === 'preview');
+  assert.ok(pv, `点次按钮应打开预览框，实际：${JSON.stringify(kinds)}`);
+  assert.match(pv.title, /会导出什么/, `预览框标题不对：${pv.title}`);
+  for (const label of ['书籍', '电影', '音乐', '其它', '导出格式', '详情页补抓']) {
+    assert.ok(pv.text.includes(label), `预览框必须说明 ${label}，实际：${pv.text.replace(/\s+/g, ' ')}`);
+  }
+  assert.ok(pv.actions.some((a) => /开始/.test(a)) && pv.actions.some((a) => /调整/.test(a)),
+    `预览框要有「就开始 / 调整范围」两个出口，实际：${pv.actions.join(' | ')}`);
+});
+
+await test('E2E.95 范围对话框：补抓默认开着；关掉它当场点名会整列为空的列，并改主按钮文案', () => {
+  const hits = ((sUxPanel || {}).probeHits || []).filter(Boolean);
+  const scope = hits.find((h) => h.kind === 'scope-default');
+  assert.ok(scope, '预览框里点「调整范围…」应进入范围对话框');
+  assert.equal(scope.enrichChecked, true, '详情页补抓必须默认勾选（用户要求：默认就要抓全，别让人手动开）');
+  assert.match(scope.summary, /读过|在读/, `摘要应列出勾选的收藏状态，实际：${scope.summary}`);
+  assert.equal(scope.primaryLabel, '开始备份', `默认主按钮文案应是「开始备份」，实际：${scope.primaryLabel}`);
+  const off = hits.find((h) => h.kind === 'scope-enrich-off');
+  assert.ok(off, `关掉补抓后应能读到警告状态，实际：${JSON.stringify(hits.map((h) => h.kind))}`);
+  for (const key of ['作者', '豆瓣评分', '整列为空']) {
+    assert.ok(off.warnText.includes(key), `警告要点名「${key}」，实际：${off.warnText}`);
+  }
+  assert.match(off.primaryLabel, /^开始备份（只导列表页/, `主按钮要跟着改口、但动词必须保留（老用户按动词找按钮），实际：${off.primaryLabel}`);
+  assert.ok(off.summary.includes('注意'), `范围摘要里也该带警告，实际：${off.summary}`);
+  assert.equal(sUxPanel.requests.length, 0, `预览/取消不该发请求，实际：${sUxPanel.requests.length}`);
+  assert.equal((sUxPanel.navigations || []).length, 0, `预览/取消不该跳转，实际：${JSON.stringify(sUxPanel.navigations)}`);
+});
+
+// 预览框「就按这个开始」把范围一次性交给下一轮流程（跨页面跳转只能靠 localStorage 传）
+const PENDING_SCOPE_KEY = 'douban_backup_pending_scope';
+
+let sUxPending;
+try {
+  sUxPending = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+    seedStorage: {
+      [PENDING_SCOPE_KEY]: JSON.stringify({
+        v: 1,
+        t: Date.now(),
+        scope: {
+          include: { 'music-do': true, notes: false, broadcasts: false },
+          statuses: { music: ['do'] },
+          enrichDetails: false,
+        },
+      }),
+    },
+  });
+} catch (err) {
+  console.log(`  [基础设施] 体验场景 B 未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.96 预览框确认过的范围：本轮不再重问，且严格按范围抓（只音乐，不书不影不日记）', () => {
+  assert.ok(sUxPending, '体验场景 B 应跑起来');
+  assert.ok(
+    !(sUxPending.dialogSteps || []).includes('scope'),
+    `带待用范围时不该再弹「选择范围」，实际步骤：${(sUxPending.dialogSteps || []).join(',')}`,
+  );
+  const urls = sUxPending.requests.map((r) => String(r.url || r));
+  assert.ok(urls.length > 0, `应抓到点东西，实际请求：${urls.length}`);
+  for (const u of urls) {
+    assert.ok(
+      !/book\.douban\.com|movie\.douban\.com/.test(u),
+      `待用范围里没勾书/影，就不许发它们的请求（省时间也省风控）：${u}`,
+    );
+    assert.ok(
+      !/\/people\/braineno\/(notes|statuses)/.test(u),
+      `日记/广播没勾就不该被抓：${u}`,
+    );
+  }
+  const { manifest } = backupZipArtifacts(sUxPending);
+  assert.ok(manifest, '应交付 MANIFEST.json');
+  // 清单必须说出"这一轮没补详情页"，并且是用户确认过的那个选择，而不是脚本自己决定的
+  assert.ok(manifest.enrichment && manifest.enrichment.enabled === false, `清单应记录补抓关闭：${JSON.stringify(manifest.enrichment)}`);
+  assert.equal(
+    sUxPending.storage.getItem(PENDING_SCOPE_KEY),
+    null,
+    '待用范围必须一次性消费掉（残留会让下一次备份莫名继承旧范围）',
+  );
+});
+
+// 过期的待用范围要作废：否则"昨天确认过一次，今天点备份就少抓一半"这种事故没人能预料
+let sUxStale;
+try {
+  sUxStale = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'],
+    dialogPlan: [{ key: 'scope', heading: /选择范围/, label: /取消/ }],
+    budgetMs: 30000,
+    timerClampMs: 30,
+    seedStorage: {
+      [PENDING_SCOPE_KEY]: JSON.stringify({
+        v: 1,
+        // 16 分钟前：超出 PENDING_SCOPE_TTL_MS
+        t: Date.now() - 16 * 60 * 1000,
+        scope: {
+          include: { 'music-do': true, notes: false, broadcasts: false },
+          statuses: { music: ['do'] },
+          enrichDetails: false,
+        },
+      }),
+    },
+  });
+} catch (err) {
+  console.log(`  [基础设施] 过期范围场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.96b 过期（>15 分钟）的待用范围必须作废：照旧问一次范围，不许静默沿用', () => {
+  assertDriven(sUxStale, '过期范围场景');
+  assert.ok(
+    (sUxStale.dialogSteps || []).includes('scope'),
+    `过期范围应回到「选择范围」对话框，实际步骤：${(sUxStale.dialogSteps || []).join(',') || '（无）'}`,
+  );
+  assert.equal(sUxStale.requests.length, 0, '作废后我们点的是「取消」，一条请求都不该发');
+  assert.equal(sUxStale.downloads.length, 0, '取消后不该有任何产物');
+  assert.equal(
+    sUxStale.storage.getItem(PENDING_SCOPE_KEY),
+    null,
+    '作废时也要把这份残留删掉（否则每次都白读一遍）',
+  );
+});
+
+await test('E2E.97 没走预览时行为完全不变：范围对话框照旧出现（老流程不许被这次改动改掉）', () => {
+  assert.ok(sBk1, '前置：既有备份场景应跑起来');
+  assert.ok(
+    (sBk1.dialogSteps || []).includes('scope'),
+    `不带待用范围时必须出现「选择范围」，实际步骤：${(sBk1.dialogSteps || []).join(',')}`,
+  );
+});
+
+// 快捷范围按钮：点一下就要把九宫格改到位（用户："我只想导出音乐和日记"）
+let sUxPresetHit = null;
+let sUxPreset;
+try {
+  sUxPreset = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['spreadsheet'],
+    budgetMs: 40000,
+    timerClampMs: 30,
+    dialogPlan: [{ key: 'scope', heading: /\u9009\u62e9\u8303\u56f4/, label: /\u5f00\u59cb\u5907\u4efd/ }, BK_STATUS_STEP],
+    probe: (w) => {
+      const dialog = w.document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (!dialog || !/选择范围/.test((dialog.textContent || ''))) return null;
+      const bar = dialog.querySelector('[data-dbx-scope-presets]');
+      if (!bar) return null;
+      const btn = [...bar.querySelectorAll('button')].find((b) => /只要音乐/.test(b.textContent || ''));
+      if (!btn) return null;
+      btn.click();
+      const checked = [...dialog.querySelectorAll('[data-dbx-scope-media] input[type=checkbox]')]
+        .filter((cb) => cb.checked)
+        .map((cb) => cb.value);
+      const summary = dialog.querySelector('[data-dbx-scope-summary]');
+      return {
+        checked,
+        summary: summary ? String(summary.textContent) : null,
+        warnCount: summary ? summary.getAttribute('data-dbx-plan-warnings') : null,
+      };
+    },
+  });
+  sUxPresetHit = (sUxPreset.probeHits || [])[0] || null;
+} catch (err) {
+  console.log(`  [基础设施] 快捷范围场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.98 快捷范围「只要音乐」：一次点选就把九宫格改对，摘要同步换口径', () => {
+  assertDriven(sUxPreset, '快捷范围场景');
+  assert.ok(sUxPresetHit, '探针应抓到范围对话框（含快捷范围条）');
+  assert.deepEqual(
+    [...sUxPresetHit.checked].sort(),
+    ['music-collect', 'music-do', 'music-wish'].sort(),
+    `点「只要音乐」后只应留下三个音乐任务，实际：${JSON.stringify(sUxPresetHit.checked)}`,
+  );
+  assert.match(sUxPresetHit.summary, /书籍：不抓/, `摘要要立刻改口，实际：${sUxPresetHit.summary}`);
+  assert.match(sUxPresetHit.summary, /日记：不抓/, `摘要要覆盖日记/广播，实际：${sUxPresetHit.summary}`);
+  assert.ok(Number(sUxPresetHit.warnCount) >= 3, `没勾的类别必须进警告（数据缺口要说出来），实际：${sUxPresetHit.warnCount}`);
+  // 真的只抓音乐：书/影/日记的请求一条都不该发
+  const urls = sUxPreset.requests.map((r) => String(r.url || r));
+  assert.ok(urls.length > 0, '应抓到内容');
+  for (const u of urls) {
+    assert.ok(!/book\.douban\.com|movie\.douban\.com/.test(u), `不该发书/影请求：${u}`);
+  }
+});
+
+
+// ============================================================
+// 第 15 轮补：方案带类别 → 面板必须点名是哪几类（E2E.99）
+// ============================================================
+
+let sPfScope;
+try {
+  sPfScope = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 2600,
+    autoDriveModals: false,
+    seedStorage: {
+      [PROFILE_PREF_KEY]: profileSeed([
+        {
+          id: 'music-diary',
+          name: '只要音乐和日记',
+          formats: ['spreadsheet'],
+          fields: ['title'],
+          scope: ['music-do', 'music-collect', 'notes'],
+        },
+      ], 'music-diary'),
+    },
+  });
+} catch (err) {
+  sPfScope = null;
+  console.log(`  [基础设施] 方案类别场景未能跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.99 面板那一行要念得出方案勾了哪些类别（「2 个类别」不算看得见）', () => {
+  assert.ok(sPfScope && sPfScope.profileBar, '方案类别场景应完成，且面板上有方案条');
+  const summary = String(sPfScope.profileBar.summary || '');
+  assert.ok(
+    summary.includes('类别：音乐（在听、听过）、日记'),
+    `摘要必须点名类别（这是用户对"方案带类别"唯一的可见处），实际：${summary}`,
+  );
+  assert.ok(!/\d+ 个类别/.test(summary), `不该再退回只给数字的写法：${summary}`);
 });
 
 // ============================================================

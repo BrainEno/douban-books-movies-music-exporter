@@ -332,6 +332,132 @@ export function effectiveSchema(options) {
   return out;
 }
 
+// ============================================================
+// 按类别的字段候选（第 15 轮 · 用户体验）
+//
+// 用户实测反馈：导出「我听过的音乐」时，字段对话框里仍然挂着
+// 装帧 / 页数 / 丛书 / 原作名 / 出版社 这些**书籍才有**的列，得手动一个个取消。
+// 根因有两层：
+//   1. `appliesTo` 只标了 12 个字段（导演/装帧/介质…），剩下 20 个"通用"列里
+//      有一批其实**只有一种媒体会填**（如 author 只有书页会填、
+//      price 只有书页与唱片会填、genre 书页根本不填）；
+//   2. 字段对话框（`collectFieldOptions`）当时是把整个 FIELD_SCHEMA 原样列出来，
+//      连已有的 `appliesTo` 都没看。
+// 这份表把"哪些列在这个类别下永远为空"写成一个真源（依据：详情页解析分支
+// `if (media === 'book'/'movie'/'music')` 里实际赋值的字段），
+// 对话框与列名注释都读它，不再各写一套。
+// ============================================================
+
+export const SUBJECT_MEDIA = Object.freeze(['book', 'movie', 'music']);
+
+/** 同一个 id 在不同媒体下的中文叫法（只影响对话框里的说明，不改导出列名） */
+export const MEDIA_FIELD_LABELS = Object.freeze({
+  book: Object.freeze({
+    mediaType: `\u5a92\u4f53\u7c7b\u578b\uff08\u672c\u6b21\u56fa\u5b9a\u4e3a \u4e66\u7c4d\uff09`,
+    title: '\u4e66\u540d / Title',
+    status: '\u9605\u8bfb\u72b6\u6001 / Status',
+    creators: '\u4f5c\u8005\uff08\u4e0e\u300c\u4f5c\u8005 / Author\u300d\u540c\u503c\uff09',
+    author: '\u4f5c\u8005 / Author',
+    publisherOrStudio: '\u51fa\u7248\u793e / Publisher',
+    identifier: 'ISBN',
+    dateText: '\u51fa\u7248\u65e5\u671f / Publication Date',
+    year: '\u51fa\u7248\u5e74\u4efd / Publication Year',
+    cover: '\u5c01\u9762 / Cover',
+    summary: '\u5185\u5bb9\u7b80\u4ecb / Summary',
+    price: '\u5b9a\u4ef7 / Price',
+  }),
+  movie: Object.freeze({
+    mediaType: `\u5a92\u4f53\u7c7b\u578b\uff08\u672c\u6b21\u56fa\u5b9a\u4e3a \u5f71\u89c6\uff09`,
+    title: '\u7247\u540d / Title',
+    status: '\u89c2\u770b\u72b6\u6001 / Status',
+    creators: '\u5bfc\u6f14\uff08\u4e3b\u521b\u515c\u5e95\uff09 / Creator',
+    publisherOrStudio: '\u5236\u7247\u56fd\u5bb6/\u5730\u533a\uff08\u4e0e\u4e0b\u5217\u540c\u503c\uff09',
+    identifier: 'IMDb \u7f16\u53f7\uff08\u4e0e IMDb \u540c\u503c\uff09',
+    dateText: '\u4e0a\u6620\u65e5\u671f / Release Date',
+    year: '\u4e0a\u6620\u5e74\u4efd / Year',
+    genre: '\u7c7b\u578b / Genre',
+    cover: '\u6d77\u62a5 / Cover',
+    summary: '\u5267\u60c5\u7b80\u4ecb / Summary',
+    countryOrRegion: '\u5236\u7247\u56fd\u5bb6/\u5730\u533a',
+  }),
+  music: Object.freeze({
+    mediaType: `\u5a92\u4f53\u7c7b\u578b\uff08\u672c\u6b21\u56fa\u5b9a\u4e3a \u97f3\u4e50\uff09`,
+    title: '\u4e13\u8f91\u540d\u79f0 / Title',
+    status: '\u6536\u542c\u72b6\u6001 / Status',
+    creators: '\u827a\u672f\u5bb6/\u8868\u6f14\u8005 / Artist',
+    publisherOrStudio: '\u53d1\u884c\u5382\u724c / Label',
+    identifier: '\u6761\u5f62\u7801 / Barcode',
+    dateText: '\u53d1\u884c\u65e5\u671f / Release Date',
+    year: '\u53d1\u884c\u5e74\u4efd / Year',
+    genre: '\u6d41\u6d3e / Genre',
+    countryOrRegion: '\u5531\u7247\u5730\u533a / Country',
+    cover: '\u5c01\u9762 / Cover',
+    summary: '\u4e13\u8f91\u7b80\u4ecb / Summary',
+    price: '\u5b9a\u4ef7 / Price',
+  }),
+});
+
+/**
+ * 这个类别**永远不会填**的列（详情页解析分支里没有对应赋值，或被显式置空）。
+ * 依据 src/userscript-entry.js 的 `if (media === 'book' | 'movie' | 'music')` 分支：
+ *   · 书页把 countryOrRegion / genre 显式写成 ""；
+ *   · 电影页没有 author（导演进 creators/director）、没有 定价/装帧/页数/丛书/版次；
+ *   · 唱片页没有 author（表演者进 creators）、没有 装帧/页数/丛书/版次/导演/编剧/主演/IMDb/语言。
+ * 注意：这里只决定**对话框默认给不给这一列**，不改导出列名，也不删字段
+ * （老存档与手工勾选仍然拿得到，见 mediaFieldPlan().hidden 的"显示被隐藏的列"）。
+ */
+export const MEDIA_UNFILLED_FIELD_IDS = Object.freeze({
+  book: Object.freeze(['countryOrRegion', 'genre', 'director', 'writers', 'casts', 'imdb', 'language', 'medium', 'discCount']),
+  movie: Object.freeze(['author', 'price', 'binding', 'pages', 'series', 'edition', 'medium', 'discCount', 'originalTitle']),
+  music: Object.freeze(['author', 'binding', 'pages', 'series', 'edition', 'originalTitle', 'director', 'writers', 'casts', 'imdb', 'language']),
+});
+
+const TECHNICAL_FIELD_ID_SET = new Set([
+  'subjectId', 'rawInfo', 'encodingStatus', 'fetchStatus', 'fetchError',
+]);
+
+/** 这个列在这一类别下能不能有值 */
+export function fieldFillsForMedia(field, media) {
+  if (!field) return false;
+  if (Array.isArray(field.appliesTo) && field.appliesTo.length && !field.appliesTo.includes(media)) return false;
+  const unfilled = MEDIA_UNFILLED_FIELD_IDS[media];
+  if (unfilled && unfilled.includes(field.id)) return false;
+  return true;
+}
+
+/**
+ * 某个类别的字段对话框候选。
+ * @returns {{shown: Array<{key,label,required,group}>, hidden: Array<{key,label,reason}>, media: string}}
+ *   options = 该类别真的能拿到值的列（对话框默认列出）；
+ *   hidden  = 被自动收起的列 + 人话原因（**必须仍然可以在界面上展开勾选**，
+ *             否则就复刻了第 5/6 轮那个"对话框里没有 ⇒ 永远勾不上 ⇒ 列被静默吃掉"的坑）。
+ */
+export function mediaFieldPlan(media, extraGroups = {}) {
+  const known = SUBJECT_MEDIA.includes(media);
+  const labels = MEDIA_FIELD_LABELS[media] || {};
+  const shown = [];
+  const hidden = [];
+  for (const f of FIELD_SCHEMA) {
+    const group = TECHNICAL_FIELD_ID_SET.has(f.id) ? 'tech' : 'core';
+    const item = { key: f.id, label: labels[f.id] || f.label, required: Boolean(f.requiredForNotion), group };
+    if (!known || fieldFillsForMedia(f, media)) {
+      shown.push(item);
+    } else {
+      hidden.push({ key: f.id, label: f.label, reason: `${media} \u7c7b\u522b\u4e0d\u4f1a\u51fa\u73b0\u8fd9\u4e00\u5217` });
+    }
+  }
+  // 核心列排前、诊断列排后：音乐导出时"标题/收听状态/艺术家/专辑名"要一眼看见，
+  // 而不是被 rawInfo / 编码状态 挤到中间。
+  const order = { core: 0, tech: 1 };
+  shown.sort((a, b) => (order[a.group] - order[b.group]) || (a.required === b.required ? 0 : a.required ? -1 : 1));
+  for (const [groupName, list] of Object.entries(extraGroups)) {
+    for (const f of list) {
+      shown.push({ key: f.id, label: `${f.label}\uff08${groupName}\uff09`, required: f.id === 'bodyMarkdown', group: 'core' });
+    }
+  }
+  return { shown, hidden, media };
+}
+
 export const REQUIRED_FIELD_IDS = new Set(
   FIELD_SCHEMA.filter((f) => f.requiredForNotion).map((f) => f.id),
 );

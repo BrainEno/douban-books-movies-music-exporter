@@ -13,3 +13,6 @@ yarn-error.log*
 evidence/
 *.backup.zip
 *.diagnostic.zip
+
+# 本地补丁/临时脚本目录（复现用，不进版本库）
+.scratch/

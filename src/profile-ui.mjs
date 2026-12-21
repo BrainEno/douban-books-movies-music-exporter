@@ -50,6 +50,7 @@ function issueText(issues) {
  * @param {() => Array<{key:string,label:string,required?:boolean}>} deps.fieldOptions
  * @param {() => Array<{key:string,label:string}>} deps.formatOptions
  * @param {() => string[]} deps.taskKeys
+ * @param {(() => Record<string, {media:string,label:string,subject:boolean}>)|Record<string,object>|null} [deps.scopeLabels] 任务键的人话标签（方案摘要要能点名类别）
  * @param {() => boolean} deps.isAutoRun
  * @param {(value:boolean)=>void} deps.setAutoRun
  * @param {(fileName:string, text:string)=>void} [deps.downloadText]
@@ -104,6 +105,11 @@ export function createProfileUi(deps) {
   function taskKeys() {
     return safeList(deps.taskKeys);
   }
+
+  function scopeLabels() {
+    const raw = typeof deps.scopeLabels === 'function' ? deps.scopeLabels() : deps.scopeLabels;
+    return raw && typeof raw === 'object' ? raw : null;
+  }
   function ctx() {
     return {
       allFieldIds: fieldIds(),
@@ -111,6 +117,7 @@ export function createProfileUi(deps) {
       allowedTasks: taskKeys(),
       requiredIds: requiredFieldIds(),
       formatLabels: formatLabels(),
+      scopeLabels: scopeLabels(),
     };
   }
 

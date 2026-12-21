@@ -412,11 +412,51 @@ export function describeProfile(profile, ctx = {}) {
   }
   bits.push(describeTimeSpec(profile && profile.time));
   const scope = profile && Array.isArray(profile.scope) ? profile.scope : null;
-  if (scope) bits.push(`${scope.length} 个类别`);
+  if (scope) bits.push(describeScope(scope, ctx));
   bits.push(profile && profile.enrich === false ? '不补抓详情页' : '补抓详情页');
   const labels = profile && isPlainObject(profile.columnLabels) ? Object.keys(profile.columnLabels).length : 0;
   if (labels) bits.push(`改了 ${labels} 个列名`);
   return bits.join(' · ');
+}
+
+/**
+ * 「这套方案备哪些类别」的一句话说明（第 15 轮 · 用户要求：选择必须看得见）。
+ *
+ * 只给数字（「2 个类别」）等于让用户去猜；这里把类别点名。没有标签表时退回旧写法，
+ * 保证调用方漏传参数也只是"话说得粗"，不是"话说错"。
+ *
+ * @param {string[]} scope 方案里的任务键
+ * @param {{scopeLabels?:Record<string,{media:string,label:string,subject:boolean}>, allowedTasks?:string[]}} ctx
+ */
+export function describeScope(scope, ctx = {}) {
+  const labels = ctx.scopeLabels;
+  const allowed = Array.isArray(ctx.allowedTasks) ? ctx.allowedTasks : null;
+  if (!labels || typeof labels !== 'object') {
+    return `${(scope || []).length} 个类别`;
+  }
+  if (allowed && scope.length >= allowed.length) return '全部类别';
+  const parts = [];
+  const grouped = new Set();
+  for (const key of scope) {
+    const info = labels[key];
+    if (!info) {
+      parts.push(key); // 认不出的键原样写出：宁可难看，也不要编一个标签糊弄过去
+      continue;
+    }
+    if (info.subject) {
+      if (grouped.has(info.media)) continue;
+      grouped.add(info.media);
+      const codes = scope
+        .filter((k) => labels[k] && labels[k].subject && labels[k].media === info.media)
+        .map((k) => labels[k].label);
+      parts.push(`${info.media}（${codes.join('、')}）`);
+    } else {
+      parts.push(info.label);
+    }
+  }
+  if (!parts.length) return '类别：未选（这一轮什么都不会抓）';
+  const text = parts.length > 3 ? `${parts.slice(0, 3).join('、')} 等 ${parts.length} 项` : parts.join('、');
+  return `类别：${text}`;
 }
 
 /** 是否与默认口径等价（用于"这套就是默认，不必另存"的提示） */
