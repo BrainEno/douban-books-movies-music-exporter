@@ -380,6 +380,26 @@ const MUTATIONS = [
     slow: true,
     expectMustFail: /E2E\.95/,
   },
+  {
+    id: 'M36',
+    file: 'src/userscript-entry.js',
+    from: '        scopeLabels: scopeLabelMap,',
+    to: '        // 变异：装配层没把标签表交给方案 UI',
+    why: '方案类别标签断线（describeProfile 退回「2 个类别」）：函数都在、单测全绿，面板上却看不见类别',
+    cmd: 'node test_e2e.mjs',
+    needsBuild: true,
+    slow: true,
+    expectMustFail: /E2E\.99/,
+  },
+  {
+    id: 'M37',
+    file: 'src/export-profile.mjs',
+    from: '  if (scope) bits.push(describeScope(scope, ctx));',
+    to: '  if (scope) bits.push(`${scope.length} 个类别`);',
+    why: '摘要又只报数字不点名类别（用户明确说过"选择要看得见"）',
+    cmd: 'node test_export_profile.mjs',
+    expectMustFail: /I\.1|I\.8/,
+  },
 ];
 
 function run(cmd, opts = {}) {
