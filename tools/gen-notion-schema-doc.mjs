@@ -21,7 +21,7 @@ const body =
   '\n';
 
 if (check) {
-  const current = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf-8') : '';
+  const current = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf-8').replace(/\r\n/g, '\n') : '';
   if (current !== body) {
     console.error('错误：docs/NOTION_SCHEMA.md 与 src/notion-schema.mjs 不一致，请运行 npm run docs:notion');
     process.exit(1);
