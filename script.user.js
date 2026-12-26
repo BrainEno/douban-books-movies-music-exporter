@@ -3652,6 +3652,70 @@ var doubanExporter = (() => {
     return zipBytes;
   }
 
+  // src/entry-backup-helpers.mjs
+  function classifyEmptySubjectList(doc, containerSelectors = []) {
+    const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
+    try {
+      const container = containerSelectors.some((sel) => {
+        try {
+          return Boolean(doc.querySelector(sel));
+        } catch (_) {
+          return false;
+        }
+      });
+      const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
+      const notice = EMPTY_NOTICE.test(text);
+      if (container || notice) return { confirmedEmpty: true, reason: "" };
+      return {
+        confirmedEmpty: false,
+        reason: "\u9875\u9762\u91CC\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u5217\u8868\u5BB9\u5668\uFF0C\u4E5F\u6CA1\u6709\u300C\u8FD8\u6CA1\u6709\u6807\u8BB0\u300D\u4E4B\u7C7B\u7684\u7A7A\u63D0\u793A\uFF1A\u7ED3\u6784\u53EF\u80FD\u5DF2\u6539\u7248"
+      };
+    } catch (error) {
+      return {
+        confirmedEmpty: false,
+        reason: `\u7A7A\u5217\u8868\u5224\u5B9A\u5931\u8D25\uFF1A${String(error?.message || error)}`
+      };
+    }
+  }
+  function readStartFromUrl(url) {
+    try {
+      return Number(new URL(url).searchParams.get("start") || "0");
+    } catch (_) {
+      return 0;
+    }
+  }
+  function applyStatusFilterToGroups(grouped, statuses) {
+    const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
+    const out = /* @__PURE__ */ new Map();
+    for (const [group, list] of grouped) {
+      const result = filterItemsByCollectionStatus(list, statuses || {});
+      out.set(group, result.items);
+      stats.kept += result.keptCount;
+      stats.dropped += result.droppedCount;
+      stats.applied = stats.applied || result.applied;
+      for (const u of result.unknown) {
+        if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) {
+          stats.unknown.push(u);
+        }
+      }
+      for (const [media, bucket] of Object.entries(result.byMedia)) {
+        const target = stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+        target.total += bucket.total;
+        target.kept += bucket.kept;
+        target.dropped += bucket.dropped;
+        for (const [slot, n] of Object.entries(bucket.byStatus)) {
+          target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
+        }
+      }
+    }
+    return { grouped: out, stats };
+  }
+  function byteLengthOfBackupData(data) {
+    if (data instanceof Uint8Array) return data.length;
+    if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
+    return utf8Bytes(String(data ?? "")).length;
+  }
+
   // src/export-profile.mjs
   var PROFILE_SCHEMA_VERSION = 1;
   var DEFAULT_PROFILE_ID = "default";
@@ -12113,7 +12177,7 @@ ${lines.join("\n")}${plan.warnings.length ? `
       }
       const items = parseCurrentPageItems(task.media, task.mode, doc, url);
       if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
-      const empty = classifyEmptySubjectList(doc);
+      const empty = classifyEmptySubjectList2(doc);
       return {
         items,
         status: empty.confirmedEmpty ? PARSE_STATUS.EMPTY : PARSE_STATUS.STRUCTURE_MISMATCH,
@@ -12121,30 +12185,8 @@ ${lines.join("\n")}${plan.warnings.length ? `
         emptyConfirmed: empty.confirmedEmpty
       };
     }
-    function classifyEmptySubjectList(doc) {
-      const EMPTY_NOTICE = /还没有|暂无|没有(任何)?(标记|条目|记录)|一个也(没|都)|还没有标/;
-      try {
-        const container = LIST_CONTAINER_SELECTORS.some((sel) => {
-          try {
-            return Boolean(doc.querySelector(sel));
-          } catch (_) {
-            return false;
-          }
-        });
-        const text = String(doc.body?.textContent || "").replace(/\s+/g, "");
-        const notice = EMPTY_NOTICE.test(text);
-        if (container || notice) return { confirmedEmpty: true, reason: "" };
-        return { confirmedEmpty: false, reason: "\u9875\u9762\u91CC\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u5217\u8868\u5BB9\u5668\uFF0C\u4E5F\u6CA1\u6709\u300C\u8FD8\u6CA1\u6709\u6807\u8BB0\u300D\u4E4B\u7C7B\u7684\u7A7A\u63D0\u793A\uFF1A\u7ED3\u6784\u53EF\u80FD\u5DF2\u6539\u7248" };
-      } catch (error) {
-        return { confirmedEmpty: false, reason: `\u7A7A\u5217\u8868\u5224\u5B9A\u5931\u8D25\uFF1A${String(error?.message || error)}` };
-      }
-    }
-    function readStartFromUrl(url) {
-      try {
-        return Number(new URL(url).searchParams.get("start") || "0");
-      } catch (_) {
-        return 0;
-      }
+    function classifyEmptySubjectList2(doc) {
+      return classifyEmptySubjectList(doc, LIST_CONTAINER_SELECTORS);
     }
     function collectArchiveEntries() {
       const storage = prefStorage();
@@ -12596,39 +12638,6 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           }
         });
       });
-    }
-    function applyStatusFilterToGroups(grouped, statuses) {
-      const stats = { kept: 0, dropped: 0, unknown: [], byMedia: {}, applied: false };
-      const out = /* @__PURE__ */ new Map();
-      for (const [group, list] of grouped) {
-        const result = filterItemsByCollectionStatus(list, statuses || {});
-        out.set(group, result.items);
-        stats.kept += result.keptCount;
-        stats.dropped += result.droppedCount;
-        stats.applied = stats.applied || result.applied;
-        for (const u of result.unknown) if (!stats.unknown.some((x) => x.media === u.media && x.raw === u.raw)) stats.unknown.push(u);
-        for (const [media, bucket] of Object.entries(result.byMedia)) {
-          const target = stats.byMedia[media] = stats.byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
-          target.total += bucket.total;
-          target.kept += bucket.kept;
-          target.dropped += bucket.dropped;
-          for (const [slot, n] of Object.entries(bucket.byStatus)) target.byStatus[slot] = (target.byStatus[slot] || 0) + n;
-        }
-      }
-      return { grouped: out, stats };
-    }
-    const BACKUP_DIR_NAMES = {
-      book: "books",
-      movie: "movies",
-      music: "music",
-      note: "notes",
-      broadcast: "broadcasts",
-      misc: "misc"
-    };
-    function byteLengthOfBackupData(data) {
-      if (data instanceof Uint8Array) return data.length;
-      if (typeof Blob !== "undefined" && data instanceof Blob) return data.size;
-      return utf8Bytes(String(data ?? "")).length;
     }
     async function deliverBackup({ state, tasks, people, filter, startedAtMs, abortAll, sourceId, enrichment, repackOnly }) {
       const items = state.items || [];

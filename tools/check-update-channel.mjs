@@ -40,7 +40,7 @@ function readOr(file) {
     fail(`缺少产物 ${file}（先跑 npm run build）`);
     return '';
   }
-  return fs.readFileSync(file, 'utf-8');
+  return fs.readFileSync(file, 'utf-8').replace(/\r\n/g, '\n');
 }
 
 const js = readOr(FILES.js);

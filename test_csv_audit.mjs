@@ -12,6 +12,8 @@
 
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as nb from './src/notion-builder.mjs';
 import {
   parseCsvText,
@@ -39,10 +41,10 @@ async function test(name, fn) {
   }
 }
 
-const TMP = new URL('./.tmp-csv-audit/', import.meta.url).pathname;
+const TMP = fileURLToPath(new URL('./.tmp-csv-audit/', import.meta.url));
 fs.mkdirSync(TMP, { recursive: true });
 const write = (name, text) => {
-  const p = TMP + name;
+  const p = path.join(TMP, name);
   fs.writeFileSync(p, text, 'utf8');
   return p;
 };

@@ -163,7 +163,7 @@ lines.push('');
 const body = `${lines.join('\n')}\n`;
 
 if (check) {
-  const current = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf-8') : '';
+  const current = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf-8').replace(/\r\n/g, '\n') : '';
   if (current !== body) {
     console.error('错误：docs/REAL_PAGE_CHECKLIST.md 与字段表不一致，请运行 npm run docs:checklist');
     process.exit(1);
