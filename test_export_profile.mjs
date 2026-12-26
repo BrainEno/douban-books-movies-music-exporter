@@ -673,7 +673,7 @@ await test('G.6 createDownloads 收到方案产物：只出所选格式、表头
   assert.deepEqual(Object.keys(downloads), ['spreadsheet']);
   const raw = downloads.spreadsheet.content.split('\r\n')[0];
   assert.equal(raw.charCodeAt(0), 0xfeff, 'CSV 仍要带 BOM');
-  assert.equal(raw.slice(1), '标题 / Name,短评');
+  assert.equal(raw.slice(1), '书名,短评');
 });
 
 await test('G.7 未选的格式不产文件、也不构造 Blob（定制省的是真东西）', () => {

@@ -52,6 +52,8 @@ const REQUIRED_IMPORTS = {
     // 第 12 轮：更新通道判定必须在入口接上——没接的话面板就没有版本号与更新状态，
     // 用户照样能用，只是永远不会知道自己那份能不能自动更新（看不见的缺陷）。
     'update-channel',
+    'progress-ui',
+    'platform-bridge',
   ],
   'src/backup-plan.mjs': ['collection-status'],
   'src/export-builder.mjs': [
@@ -78,6 +80,8 @@ const BUNDLE_SYMBOLS = {
     'mediaFieldPlan'],
   'fetch-status-extra': null,
   'xlsx-builder': 'buildXlsx',
+  'progress-ui': ['summarizeBackupStages', 'buildCompletionSummaryData'],
+  'platform-bridge': ['isExtensionRuntime', 'sendExtensionFetch'],
   'zip-builder': 'createZip',
   'docx-builder': 'buildNotesDocx',
   'state': 'createSerializedTask',

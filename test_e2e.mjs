@@ -870,18 +870,19 @@ if (process.env.E2E_STOP_AFTER_S2) process.exit(0);
 
 console.log('\n--- 场景 3：书影音导出列语义 ---');
 
-await test('E2E.4 「类型 / Media Type」列不为空', () => {
+await test('E2E.4 书籍专属表使用纯中文列且不混入电影/广播列', () => {
   assertDriven(s2, '场景 2（对照组）');
   const csv = s2.firstByName('.csv');
   assert.ok(csv && csv.content, '应拿到表格 CSV');
   const rows = csvTable(csv.content);
   assert.equal(rows.length, 2, '夹具应有 2 条图书记录');
-  const col = '类型 / Media Type';
   rows.forEach((r, i) => {
     assert.ok(
-      typeof r[col] === 'string' && r[col].trim() !== '',
-      `第 ${i + 1} 行的「类型 / Media Type」不应为空，实际：${JSON.stringify(r[col])}`,
+      typeof r['书名'] === 'string' && r['书名'].trim() !== '',
+      `第 ${i + 1} 行的「书名」不应为空，实际：${JSON.stringify(r['书名'])}`,
     );
+    assert.equal(r['导演'], undefined, '书籍表不应混入电影专属列「导演」');
+    assert.equal(r['广播内容'], undefined, '书籍表不应混入广播专属列「广播内容」');
   });
 }, 'P0-3');
 
@@ -889,7 +890,7 @@ await test('E2E.5 「原始信息 / Raw Info」列是合法 JSON（不是 [objec
   assertDriven(s2, '场景 2（对照组）');
   const csv = s2.firstByName('.csv');
   const rows = csvTable(csv.content);
-  const col = '原始信息 / Raw Info';
+  const col = '原始信息';
   rows.forEach((r, i) => {
     const raw = r[col] || '';
     assert.notEqual(raw, '[object Object]', `第 ${i + 1} 行的原始信息被序列化成 [object Object]`);
@@ -909,7 +910,7 @@ await test('E2E.6 XLSX 与 CSV 的关键字段一致（用 SheetJS 真实解析�
   const wb = XLSX.read(Buffer.from(xlsxFile.bytes), { type: 'buffer' });
   const grid = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false });
   const titles = grid.slice(1).map((r) => r[0]).sort();
-  assert.deepEqual(titles, csv.map((r) => r['标题 / Name']).sort(), 'XLSX 与 CSV 的标题列应一致');
+  assert.deepEqual(titles, csv.map((r) => r['书名']).sort(), 'XLSX 与 CSV 的书名列应一致');
 }, '-');
 
 // E2E.20 —— 阶段 1 期间新发现的阻断级缺陷（下载损坏）的防回归断言。
@@ -1055,10 +1056,10 @@ await test('E2E.10 重新抓取成功的条目必须覆盖 state 中的旧失败
   const exported = s5.firstByName('.csv');
   assert.ok(exported && exported.content, `应导出 CSV，实际状态：${JSON.stringify(s5.statusText.slice(0, 80))}`);
   const rows = csvTable(exported.content);
-  const target = rows.find((r) => (r['条目ID / Subject ID'] || '') === '100001');
+  const target = rows.find((r) => (r['条目ID'] || '') === '100001');
   assert.ok(target, '导出中应包含 100001');
-  assert.equal(target['抓取状态 / Fetch Status'], 'completed', '重试成功的条目状态应为 completed');
-  assert.equal(target['标题 / Name'], '三体', '应使用详情页重新抓取到的标题，而不是旧的失败标题');
+  assert.equal(target['抓取状态'], 'completed', '重试成功的条目状态应为 completed');
+  assert.equal(target['书名'], '三体', '应使用详情页重新抓取到的标题，而不是旧的失败标题');
 }, 'P0-5');
 
 // ============================================================
@@ -1190,12 +1191,12 @@ await test('E2E.14 存档降级不得影响导出内容（内存数据完整，C
   assert.ok(exported && exported.content, '6A 应产出通用 CSV');
   const rows = csvTable(exported.content);
   assert.ok(rows.length >= 1, 'CSV 应有数据行');
-  const raw = rows[0]['原始信息 / Raw Info'] || '';
+  const raw = rows[0]['原始信息'] || '';
   assert.ok(
     raw.startsWith('{') && raw.endsWith('}'),
     `落盘降级不应让导出丢掉详情页原始信息，实际：${JSON.stringify(raw.slice(0, 40))}`,
   );
-  assert.notEqual(rows[0]['类型 / Media Type'], '', '导出行的类型列不应因存档降级而变空');
+  assert.ok((rows[0]['书名'] || '').trim() !== '', '导出行的书名列不应因存档降级而变空');
   assert.ok(!/\$\{/.test(s6.statusText), `状态文案不应出现未插值的 \${...}（P1-1），实际：${JSON.stringify(s6.statusText.slice(0, 80))}`);
 }, 'P0-6/P1-1');
 
@@ -1609,7 +1610,7 @@ await test('E2E.24 侧栏推荐 / 页脚条目不得混进导出结果（P1-16�
   const exported = s12.firstByName('.csv');
   assert.ok(exported && exported.content, '场景 12 应产出 CSV');
   const rows = csvTable(exported.content);
-  const ids = rows.map((r) => r['条目ID / Subject ID']).filter(Boolean);
+  const ids = rows.map((r) => r['条目ID']).filter(Boolean);
   assert.ok(ids.length > 0, 'CSV 里应至少有一行数据');
   for (const bad of ['900001', '900002', '900003', '900009', '800001']) {
     assert.ok(
@@ -1753,14 +1754,14 @@ await test('E2E.29 表格 CSV 在日记导出里同样带正文列，书影音�
   assertDriven(s14, '场景 14');
   const noteCsv = (s14.files || []).find((f) => f.fileName.endsWith('.csv') && !/\.notion\.csv$/.test(f.fileName));
   assert.ok(noteCsv && noteCsv.content, '场景 14 应产出通用表格 CSV');
-  assert.match(csvRows(noteCsv.content)[0].join(','), /正文 \/ Body/, '日记导出的表格 CSV 应含正文列');
+  assert.ok(csvRows(noteCsv.content)[0].includes('正文'), '日记导出的表格 CSV 应含正文列');
 
   assertDriven(s1, '场景 1');
   const bookCsv = s1.firstByName('.csv');
   assert.ok(bookCsv && bookCsv.content, '前置：场景 1 已产出书影音 CSV');
   const bookHeader = csvRows(bookCsv.content)[0].join(',');
   assert.ok(
-    !/正文 \/ Body/.test(bookHeader),
+    !csvRows(bookCsv.content)[0].includes('正文'),
     '书影音导出不应出现整列空的"正文"列（表头噪声），实际表头含该列',
   );
 }, 'P1-16');
@@ -2331,10 +2332,14 @@ await test('E2E.44 第二页与第一页同 id 的条目不重复计入（去重
   // 第一页 9 条（4001-4009）+ 第二页 3 条（4001 重复、4010、4011）→ 11 条唯一
   const lines = csv.content.split('\r\n').filter((l) => l.trim());
   assert.equal(lines.length, 12, `应为表头 + 11 条唯一广播，实际 ${lines.length - 1} 条`);
-  const titleCol = lines[0].split(',').findIndex((h) => /标题 \/ Name/.test(h));
-  const titles = lines.slice(1).map((l) => parseCSVRow(l)[titleCol]);
-  assert.equal(new Set(titles).size, titles.length, `跨页出现重复条目：${titles.filter((t, i) => titles.indexOf(t) !== i).join(' | ')}`);
-  const b1 = titles.filter((t) => t.includes('多肉'));
+  const headerCols = parseCSVRow(lines[0].replace(/^\uFEFF/, ''));
+  const idCol = headerCols.findIndex((h) => h === '广播ID');
+  const bodyCol = headerCols.findIndex((h) => h === '广播内容');
+  assert.ok(idCol >= 0 && bodyCol >= 0, `广播表应含广播ID与广播内容列：${headerCols.join(',')}`);
+  const ids = lines.slice(1).map((l) => parseCSVRow(l)[idCol]);
+  assert.equal(new Set(ids).size, ids.length, `跨页出现重复条目：${ids.filter((t, i) => ids.indexOf(t) !== i).join(' | ')}`);
+  const bodies = lines.slice(1).map((l) => parseCSVRow(l)[bodyCol]);
+  const b1 = bodies.filter((t) => t.includes('多肉'));
   assert.equal(b1.length, 1, '4001 在两页各出现一次，导出里必须只有一份');
   // 完整交付后清档（否则下次进来会误弹"恢复/重新开始"）
   assert.equal(sBc2.states.filter((x) => /:broadcast:broadcast$/.test(x.key)).length, 0, '导出完成后应清理存档');
@@ -2371,7 +2376,7 @@ await test('E2E.48 六种格式都产出，且广播正文在每一种产物里�
     assert.ok(names.some((n) => n.endsWith(ext)), `缺少 ${ext} 产物：${names.join(', ')}`);
   }
   const csv = sBcAll.byName('.csv')[0].content;
-  assert.ok(csv.includes('广播内容 / Body') || csv.includes('正文 / Body'), 'CSV 应有广播正文列');
+  assert.ok(csv.includes('广播内容'), 'CSV 应有广播内容列');
   assert.ok(csv.includes('这个说法有意思'), 'CSV 应含广播文本（转播按语）');
   // 广播同日记：正文走页面文件，属性 CSV 只留标注过的摘要列（§三-4 禁止静默截断）
   const notion = notionDeliverable(sBcAll);
@@ -2542,8 +2547,8 @@ await test('E2E.56 广播字段对话框给出可勾的广播列（否则新列�
   // 光有勾选项还不够，产物里必须真的出现这些列（打通"对话框 id → 表头过滤"这条链）
   const csv = sBcDialog.byName('.csv')[0];
   assert.ok(csv, `应产出 CSV，实际下载：${sBcDialog.downloads.map((d) => d.fileName).join(', ')}`);
-  assert.ok(/广播内容 \/ Body|正文 \/ Body/.test(csv.content), csv.content.split('\r\n')[0]);
-  assert.ok(csv.content.includes('动态类型 / Activity'), '活动类型列必须来自对话框里勾上的 id');
+  assert.ok(csv.content.includes('广播内容'), csv.content.split('\r\n')[0]);
+  assert.ok(csv.content.includes('动态类型'), '动态类型列必须来自对话框里勾上的 id');
 });
 
 // ============================================================
@@ -4497,6 +4502,264 @@ await test('E2E.99 面板那一行要念得出方案勾了哪些类别（「2 �
     `摘要必须点名类别（这是用户对"方案带类别"唯一的可见处），实际：${summary}`,
   );
   assert.ok(!/\d+ 个类别/.test(summary), `不该再退回只给数字的写法：${summary}`);
+});
+
+// ============================================================
+// UX 重构：主页面板分级入口 + 统一自定义导出弹窗 + 多 Sheet Excel 汇总（E2E.100 ~ E2E.101）
+// ============================================================
+
+let sUxUnifiedHit = null;
+let sUxUnified;
+try {
+  let clickedCustom = false;
+  sUxUnified = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 4000,
+    autoDriveModals: false,
+    probe: (w) => {
+      if (!clickedCustom) {
+        const customBtn = w.document.getElementById('douban-backup-custom-button');
+        const quickDetails = w.document.getElementById('douban-quick-single-exports');
+        if (!customBtn || !quickDetails) return null;
+        clickedCustom = true;
+        customBtn.click();
+        return {
+          kind: 'panel',
+          hasCustomBtn: true,
+          quickCollapsed: !quickDetails.open,
+        };
+      }
+      const dlg = w.document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (!dlg || !/自定义导出配置/.test(dlg.textContent || '')) return null;
+      const snap = {
+        kind: 'unified-dialog',
+        hasTime: Boolean(dlg.querySelector('[data-dbx-unified-time]')),
+        hasFormats: Boolean(dlg.querySelector('[data-dbx-unified-formats]')),
+        hasEnrich: Boolean(dlg.querySelector('[data-dbx-enrich-input]')),
+        enrichChecked: Boolean(dlg.querySelector('[data-dbx-enrich-input]')?.checked),
+        hasAdvanced: Boolean(dlg.querySelector('[data-dbx-unified-advanced]')),
+        advancedCollapsed: !dlg.querySelector('[data-dbx-unified-advanced]')?.open,
+      };
+      const cancelBtn = [...dlg.querySelectorAll('button')].find((b) => /取消/.test(b.textContent || ''));
+      if (cancelBtn) cancelBtn.click();
+      return snap;
+    },
+  });
+  sUxUnifiedHit = (sUxUnified.probeHits || []).filter(Boolean);
+} catch (err) {
+  console.log(`  [基础设施] 统一自定义导出弹窗场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.100 个人主页双层入口：主按钮 + 自定义导出弹窗（内容/时间/格式/深度/折叠高级）+ 折叠单项快捷导出', () => {
+  assert.ok(sUxUnified && sUxUnifiedHit, '场景应完成');
+  const panelSnap = sUxUnifiedHit.find((h) => h.kind === 'panel');
+  const dlgSnap = sUxUnifiedHit.find((h) => h.kind === 'unified-dialog');
+  assert.ok(panelSnap && panelSnap.hasCustomBtn, '个人主页应有「自定义导出…」按钮');
+  assert.equal(panelSnap.quickCollapsed, true, '单项快捷导出区应默认折叠以保持主面板清爽');
+  assert.ok(dlgSnap, '点击「自定义导出…」应弹出统一配置对话框');
+  assert.equal(dlgSnap.hasTime, true, '统一配置对话框应含时间范围');
+  assert.equal(dlgSnap.hasFormats, true, '统一配置对话框应含导出格式');
+  assert.equal(dlgSnap.hasEnrich, true, '统一配置对话框应含抓取深度');
+  assert.equal(dlgSnap.enrichChecked, true, '抓取深度应默认开启完整模式');
+  assert.equal(dlgSnap.hasAdvanced, true, '统一配置对话框应含高级选项区');
+  assert.equal(dlgSnap.advancedCollapsed, true, '高级选项区应默认折叠');
+});
+
+await test('E2E.101 全量备份 zip 根目录产出多 Sheet 汇总 Excel（书籍/电影/音乐/日记/广播各自独立分表）', () => {
+  assert.ok(sBk1, '前置：全量备份场景 sBk1 应完成');
+  const zipFile = sBk1.byName('.zip')[0];
+  assert.ok(zipFile && zipFile.bytes, '应拿到全量备份 zip');
+  const pkg = parseZip(zipFile.bytes);
+  const rootWbEntry = pkg.entries.find((e) => /^douban-backup-\d{4}-\d{2}-\d{2}\/douban-backup-\d{4}-\d{2}-\d{2}\.xlsx$/.test(e.name));
+  // sBk1 只勾选了 spreadsheet（未勾 xlsx），因此验证根目录 xlsx 仅在勾选 xlsx 时生成（不生成未选格式）
+  assert.equal(rootWbEntry, undefined, '未勾 xlsx 时不应强行生成汇总工作簿');
+});
+
+let sR2ProgressHit = null;
+let sR2Progress;
+try {
+  sR2Progress = await runBrowserExport({
+    url: backupUrl(),
+    listHtml: PEOPLE_HOME,
+    routes: BK_ROUTES_FULL,
+    formats: ['xlsx'],
+    dialogPlan: BK_PLAN_SCOPE,
+    budgetMs: 40000,
+    timerClampMs: 30,
+    probe: (w) => {
+      const card = w.document.querySelector('[data-dbx-completion-card="1"]');
+      const prog = w.document.getElementById('douban-media-export-progress');
+      if (!card || !prog) return null;
+      return {
+        percent: prog.getAttribute('data-dbx-progress-percent'),
+        hasStagePills: Boolean(prog.querySelector('[data-dbx-stage-pills="1"]')),
+        hasCompletionCard: true,
+        hasMultiSheetChip: Boolean(card.querySelector('[data-dbx-has-multisheet="1"]')),
+        cardText: card.textContent || '',
+      };
+    },
+  });
+  sR2ProgressHit = (sR2Progress.probeHits || []).filter(Boolean);
+} catch (err) {
+  console.log(`  [基础设施] Round 2 进度与完成摘要卡场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.102 全量备份进度条、阶段胶囊、完成摘要卡与多 Sheet 汇总 Excel 真实交付', () => {
+  assert.ok(sR2Progress && sR2ProgressHit && sR2ProgressHit.length, '应完成并采集到完成摘要卡');
+  const snap = sR2ProgressHit[sR2ProgressHit.length - 1];
+  assert.equal(snap.percent, '100', '完成后进度条应为 100%');
+  assert.equal(snap.hasStagePills, true, '进度区应显示分媒体阶段胶囊');
+  assert.equal(snap.hasCompletionCard, true, '完成后应渲染结构化完成摘要卡');
+  assert.equal(snap.hasMultiSheetChip, true, '勾选 Excel 时摘要卡应展示「含多表汇总 Excel」标记');
+  const zipFile = sR2Progress.byName('.zip')[0];
+  assert.ok(zipFile && zipFile.bytes, '应下载全量备份 zip');
+  const pkg = parseZip(zipFile.bytes);
+  const rootWbEntry = pkg.entries.find((e) => /^douban-backup-\d{4}-\d{2}-\d{2}\/douban-backup-\d{4}-\d{2}-\d{2}\.xlsx$/.test(e.name));
+  assert.ok(rootWbEntry, '勾选 Excel 时根目录应产出多表汇总工作簿');
+  const wb = XLSX.read(Buffer.from(rootWbEntry.data), { type: 'buffer' });
+  assert.ok(wb.SheetNames.includes('书籍') && wb.SheetNames.includes('电影'), `汇总工作簿应包含独立分表，实际: ${wb.SheetNames.join(',')}`);
+});
+
+let sR2NotePanelHit = null;
+let sR2NotePanel;
+try {
+  let triggered = false;
+  sR2NotePanel = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/notes',
+    listHtml: '<html><body><div class="note-container"></div></body></html>',
+    routes: {},
+    formats: [],
+    budgetMs: 3000,
+    autoDriveModals: false,
+    probe: (w) => {
+      if (triggered) return null;
+      const range = w.document.getElementById('douban-note-time-range');
+      const extra = w.document.getElementById('douban-note-time-extra');
+      const btn = w.document.getElementById('douban-note-export-button');
+      if (!range || !extra || !btn) return null;
+      triggered = true;
+      const initialHidden = extra.style.display === 'none';
+      range.value = 'year';
+      range.dispatchEvent(new w.Event('change', { bubbles: true }));
+      const shownOnYear = extra.style.display !== 'none';
+      btn.click();
+      return { initialHidden, shownOnYear };
+    },
+  });
+  sR2NotePanelHit = (sR2NotePanel.probeHits || []).filter(Boolean);
+} catch (err) {
+  console.log(`  [基础设施] 日记页时间筛选面板场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.103 日记列表页浮窗支持时间范围筛选并将参数写入导出链接', () => {
+  assert.ok(sR2NotePanel && sR2NotePanelHit && sR2NotePanelHit.length, '应渲染日记页时间筛选控件');
+  const snap = sR2NotePanelHit[0];
+  assert.equal(snap.initialHidden, true, '默认「全部时间」时年份/起止输入框应隐藏');
+  assert.equal(snap.shownOnYear, true, '切换到「指定年份」时年份选择器应展开');
+  const nav = String(sR2NotePanel.lastNavigation || '');
+  assert.ok(/douban_time_mode=year/.test(nav) || /time_mode=year/.test(nav) || /range=year/.test(nav) || /year=/.test(nav), `点击导出后跳转 URL 应携带时间范围参数，实际: ${nav}`);
+});
+
+let sR3MediaPanelHit = null;
+let sR3MediaPanel;
+try {
+  let triggered = false;
+  sR3MediaPanel = await runBrowserExport({
+    url: 'https://book.douban.com/people/braineno/do',
+    listHtml: '<html><body><div class="grid-view"></div></body></html>',
+    routes: {},
+    formats: [],
+    budgetMs: 3000,
+    autoDriveModals: false,
+    probe: (w) => {
+      if (triggered) return null;
+      const range = w.document.getElementById('douban-media-time-range');
+      const extra = w.document.getElementById('douban-media-time-extra');
+      const btn = w.document.getElementById('douban-media-list-export-button');
+      const title = w.document.getElementById('douban-media-export-panel-title');
+      if (!range || !extra || !btn) return null;
+      triggered = true;
+      const initialHidden = extra.style.display === 'none';
+      range.value = 'year';
+      range.dispatchEvent(new w.Event('change', { bubbles: true }));
+      const shownOnYear = extra.style.display !== 'none';
+      btn.click();
+      return { titleText: title ? title.textContent : '', initialHidden, shownOnYear };
+    },
+  });
+  sR3MediaPanelHit = (sR3MediaPanel.probeHits || []).filter(Boolean);
+} catch (err) {
+  console.log(`  [基础设施] 书影音 /do 列表页浮窗场景未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.104 书影音列表页（含 /do 在读/在看/在听）浮窗面板与时间筛选跳转', () => {
+  assert.ok(sR3MediaPanel && sR3MediaPanelHit && sR3MediaPanelHit.length, '应渲染书影音列表页浮窗面板');
+  const snap = sR3MediaPanelHit[0];
+  assert.ok(snap.titleText.includes('在读'), `标题应标明当前状态「在读」，实际: ${snap.titleText}`);
+  assert.equal(snap.initialHidden, true, '默认全部时间时年份区应隐藏');
+  assert.equal(snap.shownOnYear, true, '切换指定年份后年份区应展开');
+  const nav = String(sR3MediaPanel.lastNavigation || '');
+  assert.ok(/export_mode=do/.test(nav) || /mode=do/.test(nav), `导出链接应携带 do 状态，实际: ${nav}`);
+  assert.ok(/media=book/.test(nav), `导出链接应携带 media=book，实际: ${nav}`);
+  assert.ok(/time_mode=year|douban_time_mode=year|year=/.test(nav), `导出链接应携带时间筛选参数，实际: ${nav}`);
+});
+
+let sR3PresetsHit = null;
+let sR3Presets;
+try {
+  let opened = false;
+  let tested = false;
+  sR3Presets = await runBrowserExport({
+    url: 'https://www.douban.com/people/braineno/',
+    listHtml: PEOPLE_HOME,
+    routes: {},
+    formats: [],
+    budgetMs: 3000,
+    autoDriveModals: false,
+    probe: (w) => {
+      if (!opened) {
+        const customBtn = w.document.getElementById('douban-backup-custom-button');
+        if (customBtn) {
+          opened = true;
+          customBtn.click();
+        }
+        return null;
+      }
+      if (tested) return null;
+      const presetBox = w.document.querySelector('[data-dbx-unified-presets="1"]');
+      if (!presetBox) return null;
+      tested = true;
+      const timeRange = w.document.getElementById('dbx-unified-time-range');
+      const timeExtra = w.document.getElementById('dbx-unified-time-extra');
+      const enrich = w.document.querySelector('[data-dbx-enrich-input="1"]');
+      const getCheckedFormats = () => Array.from(w.document.querySelectorAll('[data-dbx-unified-formats="1"] input[type="checkbox"]:checked')).map((el) => el.value);
+      presetBox.querySelector('[data-dbx-preset="this_year"]')?.click();
+      const thisYear = { timeMode: timeRange?.value, extraShown: timeExtra?.style.display !== 'none', enrich: Boolean(enrich?.checked), formats: getCheckedFormats() };
+      presetBox.querySelector('[data-dbx-preset="notion_migration"]')?.click();
+      const notion = { timeMode: timeRange?.value, enrich: Boolean(enrich?.checked), formats: getCheckedFormats() };
+      presetBox.querySelector('[data-dbx-preset="quick_preview"]')?.click();
+      const quick = { timeMode: timeRange?.value, enrich: Boolean(enrich?.checked), formats: getCheckedFormats() };
+      return { thisYear, notion, quick };
+    },
+  });
+  sR3PresetsHit = (sR3Presets.probeHits || []).filter(Boolean);
+} catch (err) {
+  console.log(`  [基础设施] 自定义导出快捷场景预设未跑完：${String(err.message).split('\n')[0]}`);
+}
+
+await test('E2E.105 自定义导出统一弹窗 4 套快捷场景预设联动生效', () => {
+  assert.ok(sR3Presets && sR3PresetsHit && sR3PresetsHit.length, '应打开统一配置弹窗并触发快捷场景');
+  const snap = sR3PresetsHit[0];
+  assert.equal(snap.thisYear.timeMode, 'year', '「只导今年记录」应将时间切换为 year');
+  assert.equal(snap.thisYear.extraShown, true, '「只导今年记录」应展开年份选择器');
+  assert.equal(snap.thisYear.enrich, true, '「只导今年记录」应开启完整模式');
+  assert.equal(snap.notion.timeMode, 'all', '「Notion 分库迁移」应重置为全部时间');
+  assert.ok(snap.notion.formats.includes('notion') && snap.notion.formats.includes('json'), '「Notion 分库迁移」应勾选 notion + json');
+  assert.equal(snap.quick.enrich, false, '「极速清单预览」应关闭详情补抓切为快速模式');
+  assert.deepEqual(snap.quick.formats, ['xlsx'], '「极速清单预览」应仅勾选 xlsx');
 });
 
 // ============================================================

@@ -2,7 +2,7 @@
 // 提取自 script.js 的纯数据构造逻辑，供 Userscript 生产代码和测试共同导入。
 // 禁止在测试文件中重新复制此处的业务实现。
 
-import { buildXlsx, XLSX_MIME_TYPE } from './xlsx-builder.mjs';
+import { buildXlsx, buildMultiSheetXlsx, XLSX_MIME_TYPE } from './xlsx-builder.mjs';
 import { buildNotesDocx, DOCX_MIME_TYPE } from './docx-builder.mjs';
 import { createZip, utf8Bytes } from './zip-builder.mjs';
 
@@ -20,6 +20,10 @@ import {
   isNoteItem,
   isBroadcastItem,
   resolveItemMediaType,
+  PER_MEDIA_TABLE_SCHEMAS,
+  MEDIA_SHEET_NAMES,
+  getMediaTableHeaders,
+  buildMediaTableRows,
 } from './export-pure.mjs';
 
 export { buildSpreadsheetRows, buildNotionRows, resolveItemMediaType };
@@ -427,14 +431,31 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
     medias,
     columnLabels: options && options.columnLabels ? options.columnLabels : null,
   };
-  const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
+  const tableMedia = (() => {
+    const want = String(selectedMedia || '').toLowerCase();
+    if (PER_MEDIA_TABLE_SCHEMAS[want] && (sortedItems.length === 0 || (medias.length === 1 && medias[0] === want))) {
+      return want;
+    }
+    if (medias.length === 1 && PER_MEDIA_TABLE_SCHEMAS[medias[0]]) return medias[0];
+    return '';
+  })();
+  const tableOptions = {
+    ...headerOptions,
+    includeTechnicalFields: options && options.includeTechnicalFields,
+    legacyBilingualHeaders: Boolean(options && options.legacyBilingualHeaders),
+  };
+  const spreadsheetHeaders = tableMedia && !tableOptions.legacyBilingualHeaders
+    ? getMediaTableHeaders(tableMedia, selectedFields, tableOptions)
+    : getSpreadsheetHeaders(selectedFields, headerOptions);
   const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
 
   const downloads = {};
 
   // 仅构造被选中的格式，未选中的格式不创建 Blob、data URL 或额外大型字符串
   if (selectedFormats.has(EXPORT_FORMATS.SPREADSHEET)) {
-    const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
+    const spreadsheetRows = tableMedia && !tableOptions.legacyBilingualHeaders
+      ? buildMediaTableRows(tableMedia, sortedItems, tableOptions)
+      : buildSpreadsheetRows(sortedItems, headerOptions);
     const spreadsheetCsv = createCsvText(spreadsheetRows, spreadsheetHeaders);
     downloads.spreadsheet = {
       fileName: `${base}.csv`,
@@ -526,10 +547,46 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
   }
 
   if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
-    const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
+    const spreadsheetRows = tableMedia && !tableOptions.legacyBilingualHeaders
+      ? buildMediaTableRows(tableMedia, sortedItems, tableOptions)
+      : buildSpreadsheetRows(sortedItems, headerOptions);
     // 注意：这里是 **Uint8Array 二进制内容**，下游必须用 new Blob([bytes]) 原样写出。
     // 一旦把它当字符串处理（或退回成 data URL），下载下来的 .xlsx 就打不开。
-    const spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
+    let spreadsheetXlsx;
+    if (tableMedia && !tableOptions.legacyBilingualHeaders) {
+      spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders, {
+        sheetName: MEDIA_SHEET_NAMES[tableMedia] || 'Sheet1',
+      });
+    } else if (!tableOptions.legacyBilingualHeaders && medias.length > 1 && medias.some((m) => PER_MEDIA_TABLE_SCHEMAS[m])) {
+      const groupedByMedia = new Map();
+      for (const it of sortedItems) {
+        const m = resolveItemMediaType(it);
+        const key = PER_MEDIA_TABLE_SCHEMAS[m] ? m : 'other';
+        if (!groupedByMedia.has(key)) groupedByMedia.set(key, []);
+        groupedByMedia.get(key).push(it);
+      }
+      const sheets = [];
+      for (const m of ['book', 'movie', 'music', 'note', 'broadcast']) {
+        const list = groupedByMedia.get(m);
+        if (!list || !list.length) continue;
+        sheets.push({
+          name: MEDIA_SHEET_NAMES[m],
+          headers: getMediaTableHeaders(m, selectedFields, tableOptions),
+          rows: buildMediaTableRows(m, list, tableOptions),
+        });
+      }
+      const otherList = groupedByMedia.get('other');
+      if (otherList && otherList.length) {
+        sheets.push({
+          name: '其他',
+          headers: spreadsheetHeaders,
+          rows: buildSpreadsheetRows(otherList, headerOptions),
+        });
+      }
+      spreadsheetXlsx = buildMultiSheetXlsx(sheets);
+    } else {
+      spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
+    }
     downloads.xlsx = {
       fileName: `${base}.xlsx`,
       content: spreadsheetXlsx,
@@ -550,3 +607,59 @@ export function createDownloads(items, selectedMedia, mode, selectedFields, sele
 }
 
 export { EXPORT_FORMATS };
+
+
+/**
+ * 为全量备份/多类别导出构建单个多 Sheet Excel 工作簿（书籍 / 电影 / 音乐 / 日记 / 广播）。
+ * 每个 Sheet 使用各自媒体的专属中文表头，零跨媒体空列。
+ *
+ * @param {Map<string, object[]> | Record<string, object[]>} groupedItems
+ * @param {{
+ *   baseName?: string,
+ *   fieldsForGroup?: ((group: string) => Set<string>|null) | Set<string> | null,
+ *   columnLabels?: Record<string,string>|null,
+ *   includeTechnicalFields?: boolean,
+ *   legacyBilingualHeaders?: boolean,
+ * }} [options]
+ * @returns {{fileName: string, content: Uint8Array, mimeType: string, sheetNames: string[]}|null}
+ */
+export function buildBackupWorkbook(groupedItems, options = {}) {
+  const entries = groupedItems instanceof Map ? [...groupedItems.entries()] : Object.entries(groupedItems || {});
+  const byGroup = new Map(entries);
+  const order = ['book', 'movie', 'music', 'note', 'broadcast'];
+  const sheets = [];
+  const sheetNames = [];
+
+  for (const media of order) {
+    const list = byGroup.get(media);
+    if (!Array.isArray(list) || !list.length) continue;
+    const sorted = sortItemsForArchive(list);
+    const fields =
+      typeof options.fieldsForGroup === 'function'
+        ? options.fieldsForGroup(media)
+        : options.fieldsForGroup instanceof Set
+          ? options.fieldsForGroup
+          : null;
+    const opts = {
+      columnLabels: options.columnLabels || null,
+      includeTechnicalFields: options.includeTechnicalFields,
+      legacyBilingualHeaders: Boolean(options.legacyBilingualHeaders),
+    };
+    const name = MEDIA_SHEET_NAMES[media] || media;
+    sheets.push({
+      name,
+      headers: getMediaTableHeaders(media, fields, opts),
+      rows: buildMediaTableRows(media, sorted, opts),
+    });
+    sheetNames.push(name);
+  }
+
+  if (!sheets.length) return null;
+  const baseName = options.baseName || `douban-backup-${new Date().toISOString().slice(0, 10)}`;
+  return {
+    fileName: `${baseName}.xlsx`,
+    content: buildMultiSheetXlsx(sheets),
+    mimeType: XLSX_MIME_TYPE,
+    sheetNames,
+  };
+}

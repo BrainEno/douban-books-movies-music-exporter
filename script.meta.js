@@ -38,10 +38,13 @@
 // @match        https://www.douban.com/people/*/notes*
 // @match        https://book.douban.com/people/*/collect*
 // @match        https://book.douban.com/people/*/wish*
+// @match        https://book.douban.com/people/*/do*
 // @match        https://movie.douban.com/people/*/collect*
 // @match        https://movie.douban.com/people/*/wish*
+// @match        https://movie.douban.com/people/*/do*
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
+// @match        https://music.douban.com/people/*/do*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue

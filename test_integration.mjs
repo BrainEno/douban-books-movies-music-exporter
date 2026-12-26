@@ -326,11 +326,13 @@ await test('I.4 只选择 XLSX 格式导出不发生异常', () => {
     downloads.xlsx.content[0] === 0x50 && downloads.xlsx.content[1] === 0x4b,
     'XLSX 产物应以 ZIP 魔数 PK 开头',
   );
-  assertEqual(data.length, 5, 'XLSX 应有表头 + 4 行数据');
+  const wb = XLSX.read(downloads.xlsx.content, { type: 'array' });
+  assertEqual(wb.SheetNames.join(','), '书籍,日记', '混装 XLSX 应按媒体分出 书籍 / 日记 两个工作表');
+  assertEqual(data.length, 3, '书籍工作表应有表头 + 2 行图书数据');
   assertEqual(data[1][0], '平凡的世界', 'XLSX 第一行标题正确');
   // 查找 identifier 列的索引
   const headerRow = data[0];
-  const identifierIdx = headerRow.indexOf('ISBN/条形码/IMDb / Identifier');
+  const identifierIdx = headerRow.indexOf('ISBN');
   assertOk(identifierIdx >= 0, '应找到 identifier 列');
   assertEqual(data[1][identifierIdx], '9787530211439', 'XLSX ISBN 应保留');
 
@@ -534,7 +536,7 @@ await test('I.11 XLSX ISBN 前导零集成验证', () => {
 
   const data = parseXlsxDataUrl(downloads.xlsx.content);
   const headerRow = data[0];
-  const identifierIdx = headerRow.indexOf('ISBN/条形码/IMDb / Identifier');
+  const identifierIdx = headerRow.indexOf('ISBN');
   assertOk(identifierIdx >= 0, '应找到 identifier 列');
   assertEqual(data[1][identifierIdx], '0012345678905', 'ISBN 前导零必须在 XLSX 中保留');
 });
@@ -640,7 +642,10 @@ await test('I.6 只有一篇 Markdown 时不打包（多解一层 zip 是倒退�
 await test('I.7 日记导出的 CSV 表头含正文列；Notion 走分库中文列', () => {
   const noteOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet', 'notion']));
   const noteCsv = noteOut.spreadsheet.content;
-  assert.match(noteCsv, /正文 \/ Body/, '通用 CSV 仍是双语表头（Book Management System 依赖它，不能动）');
+  assert.match(noteCsv, /正文/, '日记专属 CSV 表头应含中文正文列');
+  assert.ok(!noteCsv.split('\r\n')[0].includes('ISBN'), '日记专属 CSV 不应混入书籍 ISBN 列');
+  const legacyOut = createDownloads([NOTE_A], 'note', 'note', defaultFields(), new Set(['spreadsheet']), { legacyBilingualHeaders: true });
+  assert.match(legacyOut.spreadsheet.content, /正文 \/ Body/, '开启 legacyBilingualHeaders 时仍保留旧版双语表头');
   assert.match(noteCsv, /箱子/, 'CSV 里应有正文内容');
   // Notion 侧改了口径（任务书 §五-5「列名不该是 标题 / Name 这种中英混排」）：
   // 日记库现在只出自己的列，且文件名就是库名，导入即可当数据库用。
@@ -676,7 +681,7 @@ await test('I.8 用户取消勾选"正文"后，正文列就真的不出现（�
   const picked = new Set(FIELD_SCHEMA_FOR_TEST.filter((id) => id !== 'bodyMarkdown'));
   const out = createDownloads([NOTE_A], 'note', 'note', picked, new Set(['spreadsheet']));
   assert.ok(!/正文 \/ Body/.test(out.spreadsheet.content), '取消勾选后仍导出正文 = 字段选择形同虚设');
-  assert.match(out.spreadsheet.content, /三体|标题 \/ Name/);
+  assert.match(out.spreadsheet.content, /标题/);
 });
 
 await test('I.9 混排（日记+书影音）时 Word 文档分两节且统计正确', () => {
