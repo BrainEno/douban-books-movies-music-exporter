@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.9.0
+// @version      2.10.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -61,6 +61,443 @@
 // ==/UserScript==
 
 var doubanExporter = (() => {
+  // src/text-encoding.mjs
+  var CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+  var CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+  var WIN1252_CHAR_TO_BYTE = /* @__PURE__ */ new Map([
+    [8364, 128],
+    // €
+    [8218, 130],
+    // ‚
+    [402, 131],
+    // ƒ
+    [8222, 132],
+    // „
+    [8230, 133],
+    // …
+    [8224, 134],
+    // †
+    [8225, 135],
+    // ‡
+    [710, 136],
+    // ˆ
+    [8240, 137],
+    // ‰
+    [352, 138],
+    // Š
+    [8249, 139],
+    // ‹
+    [338, 140],
+    // Œ
+    [381, 142],
+    // Ž
+    [8216, 145],
+    // ‘
+    [8217, 146],
+    // ’
+    [8220, 147],
+    // “
+    [8221, 148],
+    // ”
+    [8226, 149],
+    // •
+    [8211, 150],
+    // –
+    [8212, 151],
+    // —
+    [732, 152],
+    // ˜
+    [8482, 153],
+    // ™
+    [353, 154],
+    // š
+    [8250, 155],
+    // ›
+    [339, 156],
+    // œ
+    [382, 158],
+    // ž
+    [376, 159]
+    // Ÿ
+  ]);
+  var TYPOGRAPHIC_PUNCT_SET = /* @__PURE__ */ new Set([8216, 8217, 8220, 8221, 8211, 8212, 8230]);
+  var NAMED_HTML_ENTITIES = Object.freeze({
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    hellip: "\u2026",
+    lsquo: "\u2018",
+    rsquo: "\u2019",
+    ldquo: "\u201C",
+    rdquo: "\u201D",
+    middot: "\xB7",
+    copy: "\xA9",
+    reg: "\xAE",
+    trade: "\u2122"
+  });
+  var HTML_ENTITY_RE = /&(?:#(\d{1,7})|#x([0-9a-fA-F]{1,6})|([a-zA-Z]{2,10}));/g;
+  var MOJIBAKE_LATIN1_RE = /(?:Ã[\u0080-\u00BF\u2018-\u2026\u20AC\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC]|Â[\u00A0-\u00BF]|â[\u0080-\u009F\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018-\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178][\u0080-\u00BF\u2018-\u2026\u20AC\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u2122]|锟斤拷|烫烫烫)/;
+  function toWin1252Byte(code) {
+    if (code >= 0 && code <= 255) return code;
+    const mapped = WIN1252_CHAR_TO_BYTE.get(code);
+    return mapped === void 0 ? -1 : mapped;
+  }
+  function isContinuationByte(b) {
+    return b >= 128 && b <= 191;
+  }
+  function decodeHtmlEntities(text) {
+    let str = String(text ?? "");
+    if (!str || !str.includes("&")) return str;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const next = str.replace(HTML_ENTITY_RE, (full, dec, hex, named) => {
+        if (named) {
+          const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+          return mapped !== void 0 ? mapped : full;
+        }
+        const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 1114111) return full;
+        if (code >= 55296 && code <= 57343) return full;
+        if (code >= 0 && code <= 8 || code === 11 || code === 12 || code >= 14 && code <= 31 || code >= 127 && code <= 159) {
+          return full;
+        }
+        try {
+          return String.fromCodePoint(code);
+        } catch (_) {
+          return full;
+        }
+      });
+      if (next === str) break;
+      str = next;
+    }
+    return str;
+  }
+  function repairUtf8AsLatin1Mojibake(text) {
+    const str = String(text ?? "");
+    if (!str) return "";
+    let hasCandidate = false;
+    for (let i2 = 0; i2 < str.length; i2 += 1) {
+      const c = str.charCodeAt(i2);
+      if (c >= 194 && c <= 244) {
+        hasCandidate = true;
+        break;
+      }
+    }
+    if (!hasCandidate) return str;
+    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: true }) : null;
+    if (!decoder) return str;
+    let out = "";
+    let i = 0;
+    let changed = false;
+    while (i < str.length) {
+      const c0 = str.charCodeAt(i);
+      const b0 = toWin1252Byte(c0);
+      if ((b0 === 194 || b0 === 195) && i + 1 < str.length) {
+        const b1 = toWin1252Byte(str.charCodeAt(i + 1));
+        if (isContinuationByte(b1) && (b0 === 195 || b1 >= 160)) {
+          try {
+            const decoded = decoder.decode(Uint8Array.of(b0, b1));
+            if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+              out += decoded;
+              i += 2;
+              changed = true;
+              continue;
+            }
+          } catch (_) {
+          }
+        }
+      }
+      if (b0 >= 224 && b0 <= 239 && i + 2 < str.length) {
+        const c1 = str.charCodeAt(i + 1);
+        const c2 = str.charCodeAt(i + 2);
+        const b1 = toWin1252Byte(c1);
+        const b2 = toWin1252Byte(c2);
+        if (isContinuationByte(b1) && isContinuationByte(b2)) {
+          const isAccentedLetter = b0 >= 228 && b0 <= 233;
+          const bothTypoPunct = TYPOGRAPHIC_PUNCT_SET.has(c1) && TYPOGRAPHIC_PUNCT_SET.has(c2);
+          if (!(isAccentedLetter && bothTypoPunct)) {
+            try {
+              const decoded = decoder.decode(Uint8Array.of(b0, b1, b2));
+              if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+                out += decoded;
+                i += 3;
+                changed = true;
+                continue;
+              }
+            } catch (_) {
+            }
+          }
+        }
+      }
+      if (b0 >= 240 && b0 <= 244 && i + 3 < str.length) {
+        const b1 = toWin1252Byte(str.charCodeAt(i + 1));
+        const b2 = toWin1252Byte(str.charCodeAt(i + 2));
+        const b3 = toWin1252Byte(str.charCodeAt(i + 3));
+        if (isContinuationByte(b1) && isContinuationByte(b2) && isContinuationByte(b3)) {
+          try {
+            const decoded = decoder.decode(Uint8Array.of(b0, b1, b2, b3));
+            if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+              out += decoded;
+              i += 4;
+              changed = true;
+              continue;
+            }
+          } catch (_) {
+          }
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    return changed ? out : str;
+  }
+  function hasMojibakePattern(text) {
+    const str = String(text || "");
+    if (!str) return false;
+    return MOJIBAKE_LATIN1_RE.test(str);
+  }
+  function cleanDoubanText(text, options = {}) {
+    const { repairMojibake = true, decodeEntities = true } = options;
+    let str = String(text ?? "");
+    if (!str) return "";
+    if (repairMojibake) str = repairUtf8AsLatin1Mojibake(str);
+    if (decodeEntities) str = decodeHtmlEntities(str);
+    if (typeof str.normalize === "function") {
+      str = str.normalize("NFC");
+    }
+    return str.replace(CONTROL_CHAR_GLOBAL_RE, "").replace(/[\uFEFF\u00AD]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function normalizeCharsetLabel(raw) {
+    const label = String(raw || "").trim().toLowerCase().replace(/^['"]|['"]$/g, "");
+    if (!label) return "";
+    if (label === "utf8" || label === "utf-8") return "utf-8";
+    if (label === "gb2312" || label === "gbk" || label === "gb_2312" || label === "gb_2312-80" || label === "x-gbk" || label === "gb18030") {
+      return "gb18030";
+    }
+    if (label === "shift_jis" || label === "shift-jis" || label === "sjis" || label === "x-sjis" || label === "ms932" || label === "windows-31j") {
+      return "shift_jis";
+    }
+    if (label === "euc-jp" || label === "euc_jp") return "euc-jp";
+    if (label === "big5" || label === "big5-hkscs") return "big5";
+    if (label === "euc-kr" || label === "ks_c_5601-1987") return "euc-kr";
+    if (label === "iso-8859-1" || label === "latin1" || label === "latin-1" || label === "windows-1252" || label === "cp1252") {
+      return "windows-1252";
+    }
+    return label;
+  }
+  function extractCharsetFromContentType(contentType) {
+    const match = String(contentType || "").match(/charset\s*=\s*["']?([a-zA-Z0-9._-]+)["']?/i);
+    return match ? normalizeCharsetLabel(match[1]) : "";
+  }
+  function sniffCharsetFromHtmlHead(bytes) {
+    const limit = Math.min(bytes.length, 4096);
+    let head = "";
+    for (let i = 0; i < limit; i += 1) {
+      head += String.fromCharCode(bytes[i] < 128 ? bytes[i] : 32);
+    }
+    const m1 = head.match(/<meta\s+[^>]*charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i);
+    if (m1) return normalizeCharsetLabel(m1[1]);
+    const m2 = head.match(/<meta\s+[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i);
+    if (m2) return normalizeCharsetLabel(m2[1]);
+    return "";
+  }
+  function tryDecode(bytes, charset, fatal) {
+    try {
+      return new TextDecoder(charset, { fatal }).decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+  function decodeHtmlBytes(input, contentType = "") {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input || 0);
+    if (!bytes.length) return { text: "", charset: "utf-8", fallbackUsed: false };
+    if (bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) {
+      const text = tryDecode(bytes.subarray(3), "utf-8", false) || "";
+      return { text, charset: "utf-8", fallbackUsed: false };
+    }
+    if (bytes.length >= 2 && bytes[0] === 255 && bytes[1] === 254) {
+      const text = tryDecode(bytes.subarray(2), "utf-16le", false) || "";
+      return { text, charset: "utf-16le", fallbackUsed: false };
+    }
+    if (bytes.length >= 2 && bytes[0] === 254 && bytes[1] === 255) {
+      const text = tryDecode(bytes.subarray(2), "utf-16be", false) || "";
+      return { text, charset: "utf-16be", fallbackUsed: false };
+    }
+    const headerCharset = extractCharsetFromContentType(contentType);
+    const metaCharset = sniffCharsetFromHtmlHead(bytes);
+    const declared = headerCharset || metaCharset;
+    const explicitNonUtf8Cjk = declared && declared !== "utf-8" && declared !== "windows-1252";
+    if (explicitNonUtf8Cjk) {
+      const strictDeclared = tryDecode(bytes, declared, true);
+      if (strictDeclared !== null) {
+        return { text: strictDeclared, charset: declared, fallbackUsed: false };
+      }
+    }
+    const strictUtf8 = tryDecode(bytes, "utf-8", true);
+    if (strictUtf8 !== null) {
+      return { text: strictUtf8, charset: "utf-8", fallbackUsed: Boolean(declared && declared !== "utf-8") };
+    }
+    const fallbacks = [];
+    if (declared && declared !== "utf-8") fallbacks.push(declared);
+    for (const cand of ["gb18030", "shift_jis", "big5"]) {
+      if (!fallbacks.includes(cand)) fallbacks.push(cand);
+    }
+    for (const cs of fallbacks) {
+      const strict = tryDecode(bytes, cs, true);
+      if (strict !== null) {
+        return { text: strict, charset: cs, fallbackUsed: true };
+      }
+    }
+    const loose = declared && tryDecode(bytes, declared, false) || tryDecode(bytes, "utf-8", false) || "";
+    return { text: loose, charset: declared || "utf-8", fallbackUsed: true };
+  }
+  var TITLE_NOISE_SELECTOR = ".year, .pl, .badge, .tag, .playable, .new, .edit, a.edit, small, sup, script, style";
+  var DOUBAN_TITLE_SUFFIX_RE = /\s*(?:[（(]\s*豆瓣\s*[)）]|[-–—|]\s*豆瓣(?:音乐|读书|电影|书影音)?)\s*$/;
+  function stripDoubanSiteSuffix(text) {
+    return String(text || "").replace(DOUBAN_TITLE_SUFFIX_RE, "").trim();
+  }
+  function extractCleanElementText(el) {
+    if (!el) return "";
+    if (typeof el.cloneNode === "function") {
+      const clone = el.cloneNode(true);
+      if (typeof clone.querySelectorAll === "function") {
+        clone.querySelectorAll(TITLE_NOISE_SELECTOR).forEach((n) => n.remove());
+      }
+      return String(clone.textContent || "");
+    }
+    return String(el.textContent || "");
+  }
+  function extractJsonLdTitle(doc) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return "";
+    const scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
+    for (const script of scripts) {
+      const raw = String(script.textContent || "").trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const obj of list) {
+          if (obj && typeof obj.name === "string" && obj.name.trim()) {
+            return obj.name;
+          }
+        }
+      } catch (_) {
+      }
+    }
+    return "";
+  }
+  function extractListItemTitle(anchor, itemContainer = null) {
+    if (!anchor) return "";
+    const href = anchor.getAttribute ? anchor.getAttribute("href") : "";
+    const subjectMatch = String(href || "").match(/subject\/(\d+)/);
+    const subjectId = subjectMatch ? subjectMatch[1] : "";
+    let targetAnchor = anchor;
+    const rawAnchorText = String(anchor.textContent || "").trim();
+    if (!rawAnchorText && itemContainer && typeof itemContainer.querySelectorAll === "function") {
+      const titleAnchors = Array.from(
+        itemContainer.querySelectorAll('li.title a[href*="/subject/"], .title a[href*="/subject/"], h2 a[href*="/subject/"], h3 a[href*="/subject/"]')
+      );
+      const matched = titleAnchors.find((a) => {
+        if (!subjectId) return true;
+        const h = a.getAttribute ? a.getAttribute("href") : "";
+        return String(h || "").includes(`subject/${subjectId}`);
+      });
+      if (matched) targetAnchor = matched;
+    }
+    let raw = extractCleanElementText(targetAnchor);
+    if (!cleanDoubanText(raw)) {
+      raw = targetAnchor.getAttribute && targetAnchor.getAttribute("title") || "";
+    }
+    if (!cleanDoubanText(raw) && typeof targetAnchor.querySelector === "function") {
+      const img = targetAnchor.querySelector("img[alt]");
+      raw = img && img.getAttribute && img.getAttribute("alt") || "";
+    }
+    if (!cleanDoubanText(raw) && anchor !== targetAnchor) {
+      raw = anchor.getAttribute && anchor.getAttribute("title") || "";
+    }
+    return cleanDoubanText(raw);
+  }
+  function hasUnresolvedEncodingProblem(text) {
+    const str = String(text || "");
+    return /\uFFFD/.test(str) || CONTROL_CHAR_RE.test(str) || hasMojibakePattern(str);
+  }
+  function extractDetailTitle(doc, fallbackTitle = "") {
+    const cleanFallback = cleanDoubanText(fallbackTitle);
+    const candidates = [];
+    const pushCandidate = (source, rawText) => {
+      const raw = String(rawText || "");
+      if (!raw.trim()) return;
+      candidates.push({ source, raw });
+    };
+    if (doc && typeof doc.querySelector === "function") {
+      const itemReviewed = doc.querySelector('#wrapper h1 span[property="v:itemreviewed"]') || doc.querySelector('h1 span[property="v:itemreviewed"]');
+      if (itemReviewed) pushCandidate("h1-itemreviewed", itemReviewed.textContent);
+      const spans = [
+        ...Array.from(doc.querySelectorAll("#wrapper h1 > span")),
+        ...Array.from(doc.querySelectorAll("h1 > span"))
+      ];
+      for (const sp of spans) {
+        if (typeof sp.matches === "function" && sp.matches(TITLE_NOISE_SELECTOR)) continue;
+        const txt = extractCleanElementText(sp);
+        if (txt.trim()) {
+          pushCandidate("h1-span", txt);
+          break;
+        }
+      }
+      const h1 = doc.querySelector("#wrapper h1") || doc.querySelector("h1");
+      if (h1) pushCandidate("h1", extractCleanElementText(h1));
+      const ldTitle = extractJsonLdTitle(doc);
+      if (ldTitle) pushCandidate("json-ld", ldTitle);
+      const ogTitle = doc.querySelector('meta[property="og:title"]')?.getAttribute("content") || "";
+      if (ogTitle) pushCandidate("og-title", stripDoubanSiteSuffix(ogTitle));
+      if (doc.title) pushCandidate("doc-title", stripDoubanSiteSuffix(doc.title));
+    }
+    let bestBroken = null;
+    for (const cand of candidates) {
+      const rawHasIssue = hasUnresolvedEncodingProblem(cand.raw);
+      const cleaned = cleanDoubanText(cand.raw);
+      if (!cleaned) continue;
+      const cleanedHasIssue = hasUnresolvedEncodingProblem(cleaned);
+      if (!cleanedHasIssue) {
+        return {
+          title: cleaned,
+          rawTitleText: cand.raw,
+          encodingStatus: rawHasIssue ? "repaired" : "ok",
+          source: cand.source
+        };
+      }
+      if (!bestBroken) {
+        bestBroken = { title: cleaned, rawTitleText: cand.raw, source: cand.source };
+      }
+    }
+    if (cleanFallback && !hasUnresolvedEncodingProblem(cleanFallback)) {
+      return {
+        title: cleanFallback,
+        rawTitleText: bestBroken ? bestBroken.rawTitleText : fallbackTitle,
+        encodingStatus: bestBroken ? "suspected-mojibake" : "ok",
+        source: "list-fallback"
+      };
+    }
+    if (bestBroken) {
+      return {
+        title: bestBroken.title,
+        rawTitleText: bestBroken.rawTitleText,
+        encodingStatus: "suspected-mojibake",
+        source: bestBroken.source
+      };
+    }
+    return {
+      title: cleanFallback,
+      rawTitleText: String(fallbackTitle || ""),
+      encodingStatus: hasUnresolvedEncodingProblem(cleanFallback) ? "suspected-mojibake" : "ok",
+      source: "fallback"
+    };
+  }
+
   // src/export-pure.mjs
   var FORMULA_PREFIXES = ["=", "+", "-", "@"];
   function startsWithFormulaTrigger(value) {
@@ -80,14 +517,16 @@ var doubanExporter = (() => {
     const str = String(text || "");
     const hasReplacement = /\uFFFD/.test(str);
     const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
+    const hasMojibake = hasMojibakePattern(str);
     return {
-      hasIssues: hasReplacement || hasControl,
+      hasIssues: hasReplacement || hasControl || hasMojibake,
       hasReplacementChar: hasReplacement,
-      hasControlChar: hasControl
+      hasControlChar: hasControl,
+      hasMojibakePattern: hasMojibake
     };
   }
   function normalizeText(text) {
-    return String(text || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "").replace(/\s+/g, " ").trim();
+    return cleanDoubanText(text);
   }
   function normalizeMarkedAtText(value) {
     const text = normalizeText(value);
@@ -9343,7 +9782,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.9.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.10.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -10596,11 +11035,9 @@ ${storageNotice}` : message;
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
         const actualMedia = detectMediaFromSubjectUrl(link);
-        const title = normalizeText(
-          anchor.textContent || anchor.getAttribute("title")
-        );
-        if (!title) return;
         const node = findItemContainer(anchor, doc) || anchor;
+        const title = extractListItemTitle(anchor, node);
+        if (!title) return;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -10722,7 +11159,8 @@ ${storageNotice}` : message;
               `HTTP ${resp.status}${retryAfter ? ` retry-after:${retryAfter}` : ""}`
             );
           }
-          return resp.text();
+          const contentType = resp.headers.get("content-type") || "";
+          return resp.arrayBuffer().then((buf) => decodeHtmlBytes(new Uint8Array(buf), contentType).text);
         }).then((text) => {
           try {
             const doc = new DOMParser().parseFromString(text, "text/html");
@@ -11434,23 +11872,8 @@ ${storageNotice}` : message;
     }
     function parseDetailByMedia(media, item, doc) {
       const infoMap = extractInfoMap(doc);
-      const rawTitleEl = qs(
-        "#wrapper h1 span",
-        doc
-      ) || qs(
-        "h1 span",
-        doc
-      ) || qs(
-        "h1",
-        doc
-      ) || // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
-      qs(
-        "h1 a",
-        doc
-      );
-      const rawTitleText = rawTitleEl?.textContent || item.title || "";
-      const titleEncoding = detectEncodingIssues(rawTitleText);
-      const title = normalizeText(rawTitleText) || item.title;
+      const titleResult = extractDetailTitle(doc, item.title || "");
+      const title = titleResult.title || item.title;
       const cover = qs(
         "#mainpic img",
         doc
@@ -11469,6 +11892,19 @@ ${storageNotice}` : message;
           doc
         )?.textContent
       ) || "";
+      const pickSafeIndentSummary = () => {
+        const candidates = qsa(".related_info .indent", doc);
+        for (const el of candidates) {
+          if (el.closest && el.closest("#comments-section, .comment-list, .track-list, #reviews")) continue;
+          if (el.querySelector && el.querySelector(".comment-item, .comment-info, .comment-vote")) continue;
+          const hiddenAll = qs("span.all.hidden", el);
+          const raw = (hiddenAll || el).textContent || "";
+          if (/\d+\s+有用\s+\S+\s+\d{4}-\d{2}-\d{2}/.test(raw)) continue;
+          const cleaned = normalizeText(raw);
+          if (cleaned) return cleaned;
+        }
+        return "";
+      };
       const summary = normalizeText(
         qs(
           "#link-report-intra span.all.hidden",
@@ -11477,22 +11913,13 @@ ${storageNotice}` : message;
           '#link-report span[property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent span.all.hidden",
-          doc
-        )?.textContent || qs(
-          ".related_info .indent",
-          doc
-        )?.textContent || // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
-        // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
-        // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
-        qs(
           '#link-report [property="v:summary"]',
           doc
         )?.textContent || qs(
           '[property="v:summary"]',
           doc
         )?.textContent
-      ) || "";
+      ) || pickSafeIndentSummary();
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -11660,7 +12087,16 @@ ${storageNotice}` : message;
             "\u827A\u672F\u5BB6",
             "\u4F5C\u8005"
           ]
-        ) || item.intro || "";
+        ) || parseListIntroFallback("music", item.intro).creators || item.intro || "";
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u53C8\u540D",
+            "\u522B\u540D",
+            "\u526F\u6807\u9898",
+            "\u539F\u4F5C\u540D"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -11759,7 +12195,7 @@ ${storageNotice}` : message;
         // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
         fetchStatus: "skipped",
         fetchError: "",
-        encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
+        encodingStatus: titleResult.encodingStatus === "ok" && detectEncodingIssues(`${creators} ${summary}`).hasIssues ? "suspected-mojibake" : titleResult.encodingStatus
       };
     }
     async function enrichItem(item) {

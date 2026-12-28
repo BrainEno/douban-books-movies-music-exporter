@@ -1,4 +1,5 @@
 // 豆瓣书影音导出工具 - 纯逻辑模块
+import { cleanDoubanText, hasMojibakePattern } from './text-encoding.mjs';
 // 所有函数均不依赖浏览器 DOM / GM_xmlhttpRequest / localStorage，
 // 可直接在 Node.js 中导入测试，不需要复制生产代码。
 
@@ -41,18 +42,17 @@ export function detectEncodingIssues(text) {
   const str = String(text || '');
   const hasReplacement = /\uFFFD/.test(str);
   const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
+  const hasMojibake = hasMojibakePattern(str);
   return {
-    hasIssues: hasReplacement || hasControl,
+    hasIssues: hasReplacement || hasControl || hasMojibake,
     hasReplacementChar: hasReplacement,
     hasControlChar: hasControl,
+    hasMojibakePattern: hasMojibake,
   };
 }
 
 export function normalizeText(text) {
-  return String(text || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return cleanDoubanText(text);
 }
 
 /**

@@ -54,6 +54,7 @@ const REQUIRED_IMPORTS = {
     'update-channel',
     'progress-ui',
     'platform-bridge',
+    'text-encoding',
   ],
   'src/backup-plan.mjs': ['collection-status'],
   'src/export-builder.mjs': [
@@ -82,6 +83,7 @@ const BUNDLE_SYMBOLS = {
   'xlsx-builder': 'buildXlsx',
   'progress-ui': ['summarizeBackupStages', 'buildCompletionSummaryData'],
   'platform-bridge': ['isExtensionRuntime', 'sendExtensionFetch'],
+  'text-encoding': ['decodeHtmlBytes', 'extractDetailTitle', 'extractListItemTitle', 'repairUtf8AsLatin1Mojibake', 'decodeHtmlEntities'],
   'zip-builder': 'createZip',
   'docx-builder': 'buildNotesDocx',
   'state': 'createSerializedTask',

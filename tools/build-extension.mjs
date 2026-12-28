@@ -214,8 +214,24 @@ async function buildExtension() {
       process.exit(1);
     }
 
-    // 复制扩展壳文件
-    for (const fileName of ['background.js', 'popup.html', 'popup.js']) {
+    // 打包 Service Worker（使 background.js 共享 src/text-encoding.mjs 的字节级防乱码解码器）
+    const bgResult = await esbuild.build({
+      entryPoints: [path.join(EXT_SRC_DIR, 'background.js')],
+      outfile: path.join(OUT_DIR, 'background.js'),
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      legalComments: 'none',
+      minify: false,
+      sourcemap: false,
+    });
+    if (bgResult.errors.length > 0) {
+      for (const err of bgResult.errors) console.error(err.text);
+      process.exit(1);
+    }
+
+    // 复制扩展弹窗静态壳文件
+    for (const fileName of ['popup.html', 'popup.js']) {
       fs.copyFileSync(path.join(EXT_SRC_DIR, fileName), path.join(OUT_DIR, fileName));
     }
 

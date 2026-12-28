@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.9.0
+// @version      2.10.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -69,6 +69,11 @@ import {
   isBlockedResponse,
   PARSE_STATUS,
 } from './note-parser.mjs';
+import {
+  decodeHtmlBytes,
+  extractListItemTitle,
+  extractDetailTitle,
+} from './text-encoding.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -1667,15 +1672,13 @@ import {
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
         const actualMedia = detectMediaFromSubjectUrl(link);
-        const title = normalizeText(
-          anchor.textContent || anchor.getAttribute("title")
-        );
-        if (!title) return;
         // 第 14 轮 P1b：旧代码在这里「命中任意选择器就 break」，而选择器里有 li——
         // 豆瓣书/影/音列表是 div.item > div.info > ul.title > li > a，于是停在 li，
         // 而 .date（标记日期 + 评分）和 .comment（简评）是 ul.title 的兄弟，读不到。
         // 现在交给 findItemContainer：优先就近的条目级强容器，li 只作兜底。
         const node = findItemContainer(anchor, doc) || anchor;
+        const title = extractListItemTitle(anchor, node);
+        if (!title) return;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -1802,7 +1805,8 @@ import {
               `HTTP ${resp.status}${retryAfter ? ` retry-after:${retryAfter}` : ""}`
             );
           }
-          return resp.text();
+          const contentType = resp.headers.get("content-type") || "";
+          return resp.arrayBuffer().then((buf) => decodeHtmlBytes(new Uint8Array(buf), contentType).text);
         }).then((text) => {
           try {
             const doc = new DOMParser().parseFromString(text, "text/html");
@@ -2577,23 +2581,8 @@ import {
     }
     function parseDetailByMedia(media, item, doc) {
       const infoMap = extractInfoMap(doc);
-      const rawTitleEl = qs(
-        "#wrapper h1 span",
-        doc
-      ) || qs(
-        "h1 span",
-        doc
-      ) || qs(
-        "h1",
-        doc
-      ) || // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
-      qs(
-        "h1 a",
-        doc
-      );
-      const rawTitleText = rawTitleEl?.textContent || item.title || "";
-      const titleEncoding = detectEncodingIssues(rawTitleText);
-      const title = normalizeText(rawTitleText) || item.title;
+      const titleResult = extractDetailTitle(doc, item.title || "");
+      const title = titleResult.title || item.title;
       const cover = qs(
         "#mainpic img",
         doc
@@ -2612,6 +2601,20 @@ import {
           doc
         )?.textContent
       ) || "";
+      const pickSafeIndentSummary = () => {
+        const candidates = qsa(".related_info .indent", doc);
+        for (const el of candidates) {
+          if (el.closest && el.closest("#comments-section, .comment-list, .track-list, #reviews")) continue;
+          if (el.querySelector && el.querySelector(".comment-item, .comment-info, .comment-vote")) continue;
+          const hiddenAll = qs("span.all.hidden", el);
+          const raw = (hiddenAll || el).textContent || "";
+          // 防护：豆瓣音乐无官方简介时，.related_info .indent 可能落到短评区（含“N 有用 昵称 YYYY-MM-DD”）
+          if (/\d+\s+有用\s+\S+\s+\d{4}-\d{2}-\d{2}/.test(raw)) continue;
+          const cleaned = normalizeText(raw);
+          if (cleaned) return cleaned;
+        }
+        return "";
+      };
       const summary = normalizeText(
         qs(
           "#link-report-intra span.all.hidden",
@@ -2620,23 +2623,13 @@ import {
           '#link-report span[property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent span.all.hidden",
+          '#link-report [property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent",
+          '[property="v:summary"]',
           doc
-        )?.textContent ||
-          // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
-          // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
-          // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
-          qs(
-            '#link-report [property="v:summary"]',
-            doc
-          )?.textContent || qs(
-            '[property="v:summary"]',
-            doc
-          )?.textContent
-        ) || "";
+        )?.textContent
+      ) || pickSafeIndentSummary();
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -2811,7 +2804,16 @@ import {
             "\u827A\u672F\u5BB6",
             "\u4F5C\u8005"
           ]
-        ) || item.intro || "";
+        ) || parseListIntroFallback("music", item.intro).creators || item.intro || "";
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u53C8\u540D",
+            "\u522B\u540D",
+            "\u526F\u6807\u9898",
+            "\u539F\u4F5C\u540D"
+          ]
+        );
         // P1-17：旧实现把「介质」当国家/地区，导出里该列会变成 "CD"/"磁带"。
         countryOrRegion = getInfoValue(
           infoMap,
@@ -2911,7 +2913,9 @@ import {
         // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
         fetchStatus: "skipped",
         fetchError: "",
-        encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
+        encodingStatus: titleResult.encodingStatus === "ok" && detectEncodingIssues(`${creators} ${summary}`).hasIssues
+          ? "suspected-mojibake"
+          : titleResult.encodingStatus
       };
     }
     async function enrichItem(item) {

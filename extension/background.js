@@ -1,6 +1,8 @@
 // Chrome / Edge MV3 Service Worker：仅负责为豆瓣页面 Content Script 代发跨域 GET 请求。
 // 不收集、不上传任何用户数据；仅放行豆瓣主站与子域（及只读更新源）。
 
+import { decodeHtmlBytes } from '../src/text-encoding.mjs';
+
 const EXT_FETCH_MESSAGE_TYPE = 'DBX_FETCH_TEXT';
 
 function isAllowedUrl(rawUrl) {
@@ -56,11 +58,17 @@ async function handleFetchText(msg) {
         error: `HTTP ${resp.status}`,
       };
     }
-    const text = await resp.text();
+    const buf = await resp.arrayBuffer();
+    const decoded = decodeHtmlBytes(
+      new Uint8Array(buf),
+      resp.headers.get('Content-Type') || ''
+    );
+    const text = decoded.text;
     return {
       ok: true,
       status: resp.status,
       text,
+      charset: decoded.charset,
       retryAfter,
       finalUrl: resp.url || url,
     };
