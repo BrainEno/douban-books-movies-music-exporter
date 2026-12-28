@@ -1920,6 +1920,1122 @@ var doubanExporter = (() => {
     return Boolean(gate);
   }
 
+  // src/fetch-status.mjs
+  var FETCH_STATUSES = Object.freeze(["pending", "running", "completed", "failed", "skipped"]);
+  var FETCH_STATUS_MEANING = Object.freeze({
+    pending: "\u5DF2\u767B\u8BB0\uFF0C\u5C1A\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF08\u6392\u961F\u4E2D\u6216\u672C\u8F6E\u672A\u5F00\u59CB\uFF09",
+    running: "\u8BE6\u60C5\u9875\u8BF7\u6C42\u5DF2\u53D1\u51FA\u4F46\u672C\u8F6E\u672A\u7ED3\u675F\uFF08\u5237\u65B0/\u5173\u95ED\u540E\u89C6\u4E3A\u672A\u5B8C\u6210\uFF0C\u7EED\u6293\u4F1A\u91CD\u6765\uFF09",
+    completed: "\u8BE6\u60C5\u9875\u5DF2\u6293\u53D6\u4E14\u89E3\u6790\u6210\u529F\uFF0C\u5143\u6570\u636E\u53EF\u4FE1",
+    failed: "\u8BE6\u60C5\u9875\u6293\u53D6\u6216\u89E3\u6790\u5931\u8D25\uFF0C\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF1B\u7EDD\u4E0D\u7528\u7A7A\u503C\u5192\u5145\u6210\u529F",
+    skipped: "\u672C\u8F6E\u6309\u7528\u6237\u9009\u62E9\u53EA\u5907\u4EFD\u5217\u8868\u9875\uFF0C\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF1B\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\uFF0C\u4E0D\u662F\u6545\u969C"
+  });
+  var FETCH_STATUS_LABELS = Object.freeze({
+    pending: "\u5F85\u8865\u6293\u8BE6\u60C5",
+    running: "\u8865\u6293\u4E2D",
+    completed: "\u5DF2\u8865\u8BE6\u60C5",
+    failed: "\u8865\u6293\u5931\u8D25",
+    skipped: "\u4EC5\u5217\u8868\u9875\uFF08\u672A\u8865\u8BE6\u60C5\uFF09"
+  });
+  var FETCH_STATUS_RANK2 = Object.freeze({
+    unknown: -1,
+    running: 0,
+    pending: 0,
+    skipped: 1,
+    failed: 2,
+    completed: 3
+  });
+  function normalizeFetchStatus(value) {
+    const v = String(value || "").trim().toLowerCase();
+    return FETCH_STATUSES.includes(v) ? v : "pending";
+  }
+  function fetchStatusLabel(value) {
+    return FETCH_STATUS_LABELS[normalizeFetchStatus(value)];
+  }
+  function fetchStatusRank(value) {
+    const v = normalizeFetchStatus(value);
+    return FETCH_STATUS_RANK2[v] ?? -1;
+  }
+  function isDetailFetched(item) {
+    return normalizeFetchStatus(item && item.fetchStatus) === "completed";
+  }
+  function isDetailEnrichable(item) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    return media !== "note" && media !== "broadcast";
+  }
+  function markEnrichmentSkipped(items, reason = "enrich_off") {
+    let changed = 0;
+    for (const item of items || []) {
+      if (!item || !isDetailEnrichable(item)) continue;
+      const status = normalizeFetchStatus(item.fetchStatus);
+      if (status === "completed" || status === "failed") continue;
+      item.fetchStatus = "skipped";
+      item.fetchSkipReason = reason;
+      changed += 1;
+    }
+    return changed;
+  }
+  function markEnrichmentRunning(item) {
+    if (!item || !isDetailEnrichable(item)) return false;
+    if (isDetailFetched(item)) return false;
+    item.fetchStatus = "running";
+    return true;
+  }
+  function summarizeDetailStatuses(items) {
+    return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
+  }
+  var PERMANENT_VISIBILITIES = Object.freeze(["deleted", "empty", "unavailable"]);
+  var PERMANENT_ERROR_PATTERN = /(已删除|已被删除|已被作者删除|不可见|仅作者|仅.*可见|没有可提取的内容|无权访问|需要登录才能查看|原帖不存)/;
+  function classifyFetchFailure(item) {
+    if (!item) return "";
+    if (normalizeFetchStatus(item.fetchStatus) !== "failed") return "";
+    if (item.fetchFailureKind === "permanent" || item.fetchFailureKind === "retryable") return item.fetchFailureKind;
+    const visibility = String(item.visibility || "").trim().toLowerCase();
+    if (PERMANENT_VISIBILITIES.includes(visibility)) return "permanent";
+    return PERMANENT_ERROR_PATTERN.test(String(item.fetchError || "")) ? "permanent" : "retryable";
+  }
+  function summarizeFetchStatuses(items) {
+    const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
+    const reasons = /* @__PURE__ */ new Map();
+    const failureKinds = { permanent: 0, retryable: 0 };
+    let total = 0;
+    for (const item of items || []) {
+      if (!item) continue;
+      total += 1;
+      const raw = String(item.fetchStatus || "").trim().toLowerCase();
+      const key = FETCH_STATUSES.includes(raw) ? raw : "unknown";
+      counts[key] += 1;
+      if (key === "failed") {
+        const reason = String(item.fetchError || "\u672A\u8BB0\u5F55\u539F\u56E0").replace(/\s+/g, " ").slice(0, 120);
+        reasons.set(reason, (reasons.get(reason) || 0) + 1);
+        const kind = classifyFetchFailure(item);
+        if (kind) failureKinds[kind] += 1;
+      }
+    }
+    const attempted = counts.completed + counts.failed + counts.running;
+    return {
+      counts,
+      total,
+      attempted,
+      // 成功率只对"真的发过请求"的条目算；把没抓的算进分母等于自证失败
+      successRate: attempted ? counts.completed / attempted : null,
+      listOnly: counts.skipped,
+      topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+      // 失败里"重抓能补回来"与"重抓也没用"各多少条；没有失败时都是 0
+      failureKinds,
+      // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
+      balanced: counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total
+    };
+  }
+  function fetchStatusNote(summary) {
+    if (!summary) return "";
+    const parts = [];
+    if (summary.listOnly) {
+      parts.push(
+        `${summary.listOnly} \u4E2A\u6761\u76EE\u7684\u5143\u6570\u636E\u4E3A\u7A7A\uFF0C\u662F\u56E0\u4E3A\u672C\u8F6E\u53EA\u5907\u4EFD\u4E86\u5217\u8868\u9875\uFF08\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF09\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002\u518D\u8DD1\u4E00\u6B21\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\u5373\u53EF\u589E\u91CF\u8865\u9F50\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002`
+      );
+    }
+    if (summary.counts.failed) {
+      const kinds = summary.failureKinds || null;
+      const permanent = kinds ? kinds.permanent : 0;
+      const retryable = kinds ? kinds.retryable : 0;
+      if (permanent && permanent === summary.counts.failed) {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u4E0D\u5230\u5185\u5BB9\uFF0C\u662F\u539F\u5E16\u5DF2\u88AB\u5220\u9664 / \u4EC5\u4F5C\u8005\u672C\u4EBA\u53EF\u89C1 / \u9875\u9762\u672C\u8EAB\u5C31\u662F\u7A7A\u58F3\uFF08\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\u4E0E\u300C\u53EF\u89C1\u6027\u300D\u5217\uFF09\uFF0C\u91CD\u6293\u4E0D\u4F1A\u5E26\u56DE\u5185\u5BB9\uFF0C\u4E0D\u5FC5\u4E3A\u6B64\u91CD\u8DD1\u3002`
+        );
+      } else if (permanent && retryable) {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u53D6\u5931\u8D25\uFF1A\u5176\u4E2D ${permanent} \u6761\u662F\u539F\u5E16\u5DF2\u5220\u9664\u6216\u4EC5\u6743\u9650\u53EF\u89C1\uFF08\u91CD\u6293\u4E5F\u6CA1\u7528\uFF09\uFF0C${retryable} \u6761\u53EF\u4EE5\u91CD\u65B0\u8FD0\u884C\u8865\u6293\u3002`
+        );
+      } else {
+        parts.push(
+          `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
+        );
+      }
+    }
+    if (summary.counts.pending || summary.counts.running) {
+      parts.push(
+        `${summary.counts.pending + summary.counts.running} \u4E2A\u6761\u76EE\u8FD8\u6CA1\u6293\u5B8C\uFF08\u6392\u961F\u4E2D\u6216\u88AB\u4E2D\u65AD\uFF09\uFF0C\u4E0B\u6B21\u8FD0\u884C\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
+      );
+    }
+    return parts.join(" ");
+  }
+  function formatFetchSummary(summary) {
+    if (!summary) return "";
+    const c = summary.counts;
+    const rate = summary.successRate === null ? "\u2014" : `${Math.round(summary.successRate * 100)}%`;
+    return `\u5DF2\u8865\u8BE6\u60C5 ${c.completed} / \u8865\u6293\u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865\u6293 ${c.pending + c.running}\uFF08\u53D1\u8FC7\u8BF7\u6C42\u7684\u6761\u76EE\u6210\u529F\u7387 ${rate}\uFF0C\u5171 ${summary.total} \u6761\uFF09`;
+  }
+
+  // src/collection-status.mjs
+  var STATUS_CODES = Object.freeze(["wish", "do", "collect"]);
+  var STATUS_MEDIA = Object.freeze(["book", "movie", "music"]);
+  var MEDIA_STATUSES = Object.freeze({
+    book: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u8BFB", path: "wish", legacy: ["mark", "want", "to-read", "\u60F3\u8AAD"] }),
+      Object.freeze({ code: "do", label: "\u5728\u8BFB", path: "do", legacy: ["reading", "\u5728\u8BFB\u4E2D", "\u6B63\u5728\u8BFB"] }),
+      Object.freeze({ code: "collect", label: "\u8BFB\u8FC7", path: "collect", legacy: ["finished", "\u8BFB\u8FC7\u4E86", "\u5DF2\u8BFB"] })
+    ]),
+    movie: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u770B", path: "wish", legacy: ["mark", "want", "\u60F3\u770B\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u770B", path: "do", legacy: ["watching", "\u6B63\u5728\u770B", "\u5728\u770B\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u770B\u8FC7", path: "collect", legacy: ["finished", "\u770B\u8FC7\u4E86", "\u5DF2\u770B"] })
+    ]),
+    music: Object.freeze([
+      Object.freeze({ code: "wish", label: "\u60F3\u542C", path: "wish", legacy: ["mark", "want", "\u60F3\u542C\u7684"] }),
+      Object.freeze({ code: "do", label: "\u5728\u542C", path: "do", legacy: ["listening", "\u6B63\u5728\u542C", "\u5728\u542C\u4E2D"] }),
+      Object.freeze({ code: "collect", label: "\u542C\u8FC7", path: "collect", legacy: ["finished", "\u542C\u8FC7\u4E86", "\u5DF2\u542C"] })
+    ])
+  });
+  var STATUS_MEDIA_LABEL = Object.freeze({ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" });
+  var SPECIAL_STATUS_LABELS = Object.freeze({ \u8C46\u5217: "doulist" });
+  function isStatusMedia(media) {
+    return Object.prototype.hasOwnProperty.call(MEDIA_STATUSES, String(media || "").toLowerCase());
+  }
+  function statusesOf(media) {
+    return MEDIA_STATUSES[String(media || "").toLowerCase()] || [];
+  }
+  function statusCodesOf(media) {
+    return statusesOf(media).map((s) => s.code);
+  }
+  function statusLabelsOf(media) {
+    return statusesOf(media).map((s) => s.label);
+  }
+  function labelForCode(media, code) {
+    const hit = statusesOf(media).find((s) => s.code === code);
+    return hit ? hit.label : "";
+  }
+  function codeForLabel(media, raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    const list = statusesOf(media);
+    const exact = list.find((s) => s.label === value);
+    if (exact) return exact.code;
+    const alias = list.find((s) => (s.legacy || []).includes(value) || s.code === value);
+    if (alias) return alias.code;
+    const folded = value.toLowerCase();
+    const byCode = list.find((s) => s.code === folded);
+    return byCode ? byCode.code : "";
+  }
+  function normalizeCollectionStatus(media, raw) {
+    const m = String(media || "").toLowerCase();
+    const value = String(raw === void 0 || raw === null ? "" : raw).trim();
+    const base = { media: m, code: "", label: "", known: false, raw: value, reason: "" };
+    if (!isStatusMedia(m)) {
+      return { ...base, reason: SPECIAL_STATUS_LABELS[value] ? "not-media-media-status" : "media-without-status" };
+    }
+    if (!value) return { ...base, reason: "empty-status" };
+    if (SPECIAL_STATUS_LABELS[value]) return { ...base, reason: "doulist-status" };
+    const code = codeForLabel(m, value);
+    if (code) {
+      return { ...base, code, label: labelForCode(m, code), known: true, reason: "" };
+    }
+    const other = STATUS_MEDIA.filter((x) => x !== m).find((x) => codeForLabel(x, value));
+    return { ...base, reason: other ? `status-belongs-to-${other}` : "unrecognized-status" };
+  }
+  function statusTaskKey(media, code) {
+    return `${media}-${code}`;
+  }
+  function resolveStatusSelection(media, selection) {
+    const m = String(media || "").toLowerCase();
+    const all = statusCodesOf(m);
+    const unknown = [];
+    let codes = [];
+    if (selection === "all" || selection === null || selection === void 0 || selection === "") {
+      codes = [...all];
+    } else if (Array.isArray(selection)) {
+      for (const v of selection) {
+        const code = codeForLabel(m, v);
+        if (code) codes.push(code);
+        else if (String(v).trim()) unknown.push(String(v));
+      }
+    } else if (typeof selection === "object") {
+      for (const [k, on] of Object.entries(selection)) {
+        if (!on) continue;
+        const code = codeForLabel(m, k);
+        if (code) codes.push(code);
+        else unknown.push(String(k));
+      }
+    } else {
+      const code = codeForLabel(m, selection);
+      if (code) codes.push(code);
+      else unknown.push(String(selection));
+    }
+    const ordered = all.filter((c) => codes.includes(c));
+    return { codes: [...new Set(ordered)], labels: ordered.map((c) => labelForCode(m, c)), unknown };
+  }
+  function itemMatchesStatusSelection(item, selectionByMedia) {
+    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+    if (!isStatusMedia(media)) return { keep: true, note: "" };
+    const selection = selectionByMedia && selectionByMedia[media];
+    if (!selection || !selection.codes || !selection.codes.length) return { keep: true, note: "" };
+    const norm = normalizeCollectionStatus(media, item.status);
+    if (!norm.known) {
+      return { keep: true, note: norm.reason ? `${media}:${norm.raw || "(\u7A7A)"}:${norm.reason}` : "" };
+    }
+    return { keep: selection.codes.includes(norm.code), note: "" };
+  }
+  function describeStatusDistribution(items) {
+    const out = {};
+    const unknown = [];
+    for (const item of items || []) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      if (!isStatusMedia(media)) continue;
+      const norm = normalizeCollectionStatus(media, item.status);
+      const bucket = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known) unknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      out[media] = out[media] || {};
+      out[media][bucket] = (out[media][bucket] || 0) + 1;
+    }
+    return { distribution: out, unknown };
+  }
+  function filterItemsByCollectionStatus(items, statusesByMedia) {
+    const list = Array.isArray(items) ? items : [];
+    const selection = {};
+    const unknown = [];
+    let applied = false;
+    for (const media of STATUS_MEDIA) {
+      if (!statusesByMedia || !(media in statusesByMedia)) continue;
+      const picked = resolveStatusSelection(media, statusesByMedia[media]);
+      selection[media] = picked;
+      for (const raw of picked.unknown) unknown.push({ media, raw });
+      if (picked.codes.length) applied = true;
+    }
+    const byMedia = {};
+    const kept = [];
+    const itemStatusUnknown = [];
+    for (const item of list) {
+      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
+      const bucket = byMedia[media] = byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
+      bucket.total += 1;
+      const norm = normalizeCollectionStatus(media, item && item.status);
+      const slot = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
+      if (!norm.known && norm.raw) {
+        itemStatusUnknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
+      }
+      bucket.byStatus[slot] = (bucket.byStatus[slot] || 0) + 1;
+      if (!isStatusMedia(media)) {
+        kept.push(item);
+        bucket.kept += 1;
+        continue;
+      }
+      const verdict = itemMatchesStatusSelection(item, selection);
+      if (verdict.keep) {
+        kept.push(item);
+        bucket.kept += 1;
+      } else {
+        bucket.dropped += 1;
+      }
+    }
+    const droppedCount = list.length - kept.length;
+    for (const u of itemStatusUnknown) {
+      if (!unknown.some((x) => x.media === u.media && x.raw === u.raw)) unknown.push(u);
+    }
+    return { items: kept, keptCount: kept.length, droppedCount, unknown, itemStatusUnknown, byMedia, applied };
+  }
+  function describeStatusFilter(selection, stats) {
+    const parts = [];
+    for (const media of STATUS_MEDIA) {
+      const raw = selection && selection[media];
+      if (raw === void 0 || raw === null) continue;
+      const picked = Array.isArray(raw) || typeof raw === "string" ? resolveStatusSelection(media, raw) : raw;
+      const labels = picked.labels && picked.labels.length ? picked.labels : (picked.codes || []).map((code) => labelForCode(media, code) || code).filter(Boolean);
+      const nothingDropped = !stats || !(Number(stats.droppedCount ?? stats.dropped) > 0);
+      if (!labels.length) parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A\u672A\u9009\uFF08\u8BE5\u7C7B\u4E0D\u7B5B\uFF09`);
+      else if (labels.length >= statusCodesOf(media).length && nothingDropped) continue;
+      else parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A${labels.join("+")}`);
+    }
+    if (!parts.length) return "\u672A\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u5168\u90E8\u5BFC\u51FA\uFF09";
+    const kept = stats ? stats.keptCount !== void 0 ? stats.keptCount : stats.kept : "?";
+    const droppedCount = stats ? stats.droppedCount !== void 0 ? stats.droppedCount : stats.dropped : 0;
+    const dropped = droppedCount ? `\uFF0C\u7B5B\u6389 ${droppedCount} \u6761` : "";
+    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${kept} \u6761${dropped}`;
+  }
+
+  // src/dedupe.mjs
+  function buildStatusRank() {
+    const out = {};
+    for (const media of ["book", "movie", "music"]) {
+      const table = {};
+      statusesOf(media).forEach((s, i) => {
+        table[s.label] = i + 1;
+      });
+      out[media] = Object.freeze(table);
+    }
+    return Object.freeze(out);
+  }
+  var STATUS_RANK = buildStatusRank();
+  function isStatusValidForMedia(media, status) {
+    const table = STATUS_RANK[String(media || "").toLowerCase()];
+    const value = String(status || "").trim();
+    if (!value) return true;
+    if (!table) return true;
+    return statusRank(media, value) > 0;
+  }
+  function statusRank(media, status) {
+    const m = String(media || "").toLowerCase();
+    const table = STATUS_RANK[m];
+    const value = String(status || "").trim();
+    if (!table) return -1;
+    if (Object.prototype.hasOwnProperty.call(table, value)) return table[value];
+    const norm = normalizeCollectionStatus(m, value);
+    if (!norm.known) return -1;
+    return Object.prototype.hasOwnProperty.call(table, norm.label) ? table[norm.label] : -1;
+  }
+  function subjectIdFromLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    const m = raw.match(/\/(?:subject|movie|music|book)\/(\d{5,})(?=[/?#]|$)/);
+    return m ? m[1] : "";
+  }
+  function normalizeSubjectLink(link) {
+    const raw = String(link || "").trim();
+    if (!raw) return "";
+    return raw.split("#")[0].split("?")[0].replace(/\/+$/, "");
+  }
+  function dedupeKey(item) {
+    if (!item) return "";
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const id = String(item.subjectId || subjectIdFromLink(item.link) || "").trim();
+    if (id) return `${media}#id:${id}`;
+    const link = normalizeSubjectLink(item.link);
+    if (link) return `${media}#url:${link}`;
+    return "";
+  }
+  function normalizeTitle(title) {
+    return String(title || "").trim().toLowerCase().replace(/[《》【】\[\]()（）"'’‘“”，,。．·、!！?？:：;;\s\-—_~]/g, "");
+  }
+  var USER_DATA_FIELDS = Object.freeze(["myRating", "comment", "markedAt", "tags", "labels", "privateNote", "status", "statusHistory"]);
+  var IDENTITY_FIELDS = Object.freeze([
+    "subjectId",
+    "title",
+    "originalTitle",
+    "link",
+    "isbn",
+    "identifier",
+    "publisherOrStudio",
+    "binding",
+    "edition",
+    "year",
+    "dateText",
+    "medium",
+    "discCount",
+    "media"
+  ]);
+  var DESCRIPTIVE_FIELDS = Object.freeze([
+    "creators",
+    "author",
+    "director",
+    "writers",
+    "casts",
+    "artist",
+    "album",
+    "label",
+    "countryOrRegion",
+    "doubanRating",
+    "ratingCount",
+    "price",
+    "pages",
+    "series",
+    "subtitle",
+    "genre",
+    "summary",
+    "intro",
+    "cover",
+    "language",
+    "imdb",
+    "awards",
+    "trackList",
+    "rawInfo",
+    "fetchError"
+  ]);
+  var VERSION_FIELDS = Object.freeze({
+    book: Object.freeze(["subjectId", "isbn", "publisherOrStudio", "year", "dateText", "edition", "binding", "author", "creators", "originalTitle"]),
+    movie: Object.freeze(["subjectId", "originalTitle", "title", "director", "year", "dateText", "countryOrRegion"]),
+    music: Object.freeze(["subjectId", "artist", "creators", "album", "title", "year", "dateText", "label", "publisherOrStudio", "medium", "discCount"])
+  });
+  function versionKey(item) {
+    const media = String(resolveItemMediaType(item) || "").toLowerCase();
+    const fields = VERSION_FIELDS[media] || [];
+    const parts = [];
+    for (const field of fields) {
+      const raw = item && item[field];
+      const value = Array.isArray(raw) ? raw.join("|") : String(raw === void 0 || raw === null ? "" : raw).trim();
+      if (value) parts.push(`${field}=${value.slice(0, 80)}`);
+    }
+    return parts.join(";");
+  }
+  function versionConflict(a, b) {
+    const media = String(resolveItemMediaType(a) || resolveItemMediaType(b) || "").toLowerCase();
+    const out = [];
+    for (const field of VERSION_FIELDS[media] || []) {
+      if (field === "subjectId") continue;
+      const x = String(a && a[field] || "").trim();
+      const y = String(b && b[field] || "").trim();
+      if (x && y && x !== y && !isVersionFieldCompatible(field, x, y)) out.push({ field, values: [x.slice(0, 80), y.slice(0, 80)] });
+    }
+    return out;
+  }
+  function isVersionFieldCompatible(field, a, b) {
+    if (field === "year" || field === "dateText") {
+      const ya = String(a).match(/\d{4}/);
+      const yb = String(b).match(/\d{4}/);
+      return !!(ya && yb && ya[0] === yb[0]);
+    }
+    return false;
+  }
+  function isEmpty(value) {
+    return value === void 0 || value === null || String(value).trim() === "";
+  }
+  function canMergeById(a, b) {
+    const idA = String(a && a.subjectId || "").trim();
+    const idB = String(b && b.subjectId || "").trim();
+    if (idA && idB) return idA === idB ? { ok: true } : { ok: false, reason: "different-subject-id", values: [idA, idB] };
+    const linkA = normalizeSubjectLink(a && a.link || "");
+    const linkB = normalizeSubjectLink(b && b.link || "");
+    if (linkA && linkB) return linkA === linkB ? { ok: true } : { ok: false, reason: "different-link", values: [linkA, linkB] };
+    if (!idA && !linkA) return { ok: false, reason: "missing-key-left" };
+    if (!idB && !linkB) return { ok: false, reason: "missing-key-right" };
+    return { ok: true };
+  }
+  function stampOf(item) {
+    return Date.parse(String(item && (item.updatedAt || item.timestamp || item.markedAt) || "")) || 0;
+  }
+  function metadataTrust(existing, incoming) {
+    const rankA = fetchStatusRank(existing && existing.fetchStatus);
+    const rankB = fetchStatusRank(incoming && incoming.fetchStatus);
+    if (rankA !== rankB) return rankB > rankA ? 1 : -1;
+    const tA = stampOf(existing);
+    const tB = stampOf(incoming);
+    if (tA !== tB) return tB > tA ? 1 : -1;
+    return 0;
+  }
+  function mergeSameIdItem(existing, incoming) {
+    const guard = canMergeById(existing, incoming);
+    if (!guard.ok) {
+      return {
+        item: existing,
+        rejected: true,
+        conflicts: [
+          {
+            kind: "merge-rejected",
+            media: String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase(),
+            subjectId: existing.subjectId || incoming.subjectId || "",
+            title: existing.title || incoming.title || "",
+            values: [existing.subjectId || existing.link || "(\u65E0ID)", incoming.subjectId || incoming.link || "(\u65E0ID)"],
+            decision: "kept-separate",
+            rule: guard.reason
+          }
+        ]
+      };
+    }
+    const media = String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase();
+    const conflicts = [];
+    const keepRank = fetchStatusRank(existing.fetchStatus);
+    const inRank = fetchStatusRank(incoming.fetchStatus);
+    const winner = inRank > keepRank ? incoming : existing;
+    const loser = winner === incoming ? existing : incoming;
+    const trust = metadataTrust(existing, incoming);
+    const merged = { ...loser, ...pruneEmpty(winner) };
+    merged.media = media || merged.media;
+    for (const violation of versionConflict(existing, incoming)) {
+      conflicts.push({
+        kind: "version",
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: violation.values,
+        decision: String(existing[violation.field] ?? incoming[violation.field] ?? ""),
+        rule: "identity-keep-existing-needs-review",
+        field: violation.field
+      });
+    }
+    merged.fetchStatus = normalizeFetchStatus(winner.fetchStatus);
+    if (merged.fetchStatus === "completed") {
+      merged.fetchError = "";
+    } else {
+      merged.fetchError = winner.fetchError || loser.fetchError || merged.fetchError || "";
+    }
+    merged.fetchAttempts = Math.max(Number(existing.fetchAttempts) || 0, Number(incoming.fetchAttempts) || 0);
+    const rankA = statusRank(media, existing.status);
+    const rankB = statusRank(media, incoming.status);
+    const normA = normalizeCollectionStatus(media, existing.status);
+    const normB = normalizeCollectionStatus(media, incoming.status);
+    if (!normA.known && String(existing.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: existing.subjectId || "", title: existing.title || "", values: [existing.status, ""], decision: existing.status, rule: "keep-as-is-unrecognized" });
+    }
+    if (!normB.known && String(incoming.status || "").trim()) {
+      conflicts.push({ kind: "status-unknown", media, subjectId: incoming.subjectId || "", title: incoming.title || "", values: ["", incoming.status], decision: incoming.status, rule: "keep-as-is-unrecognized" });
+    }
+    if (rankA >= 0 && rankB >= 0 && existing.status !== incoming.status) {
+      merged.status = rankB > rankA ? incoming.status : existing.status;
+      conflicts.push({
+        kind: "status",
+        media,
+        subjectId: existing.subjectId || incoming.subjectId || "",
+        title: existing.title || incoming.title || "",
+        values: [existing.status, incoming.status],
+        decision: merged.status,
+        rule: "terminal-status-wins"
+      });
+    } else if (rankB > rankA && !isEmpty(incoming.status)) {
+      merged.status = incoming.status;
+    } else if (isEmpty(merged.status)) {
+      merged.status = existing.status || incoming.status || "";
+    }
+    let history = [];
+    for (const h of [...asArray(existing.statusHistory), ...asArray(incoming.statusHistory)]) {
+      if (h && h.status && !history.some((x) => x.status === h.status)) history.push(h);
+    }
+    history = history.sort((x, y) => (stampFromString(x.seenAt) || 0) - (stampFromString(y.seenAt) || 0));
+    for (const st of [existing.status, incoming.status]) {
+      if (String(st || "").trim() && !history.some((h) => h.status === st)) history.push({ status: st, seenAt: existing.markedAt || incoming.markedAt || "" });
+    }
+    if (history.length) merged.statusHistory = history;
+    for (const field of USER_DATA_FIELDS) {
+      if (field === "status" || field === "statusHistory") continue;
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (sameValue(a, b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (field === "markedAt") {
+        const ta = Date.parse(String(a)) || Infinity;
+        const tb = Date.parse(String(b)) || Infinity;
+        merged[field] = tb < ta ? b : a;
+        conflicts.push({
+          kind: "markedAt",
+          media,
+          subjectId: merged.subjectId || "",
+          title: merged.title || "",
+          values: [a, b],
+          decision: merged[field],
+          rule: "earliest-mark-wins"
+        });
+        continue;
+      }
+      merged[field] = a;
+      conflicts.push({
+        kind: field,
+        media,
+        subjectId: merged.subjectId || "",
+        title: merged.title || "",
+        values: [a, b],
+        decision: a,
+        rule: "user-data-keep-existing-needs-review"
+      });
+    }
+    for (const field of IDENTITY_FIELDS) {
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        conflicts.push({ kind: "identity", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: ["", b], decision: b, rule: "fill-empty" });
+        continue;
+      }
+      if (!isEmpty(a)) merged[field] = a;
+      if (isEmpty(merged[field])) merged[field] = winner[field] ?? "";
+    }
+    for (const field of DESCRIPTIVE_FIELDS) {
+      if (field === "fetchError") continue;
+      const a = existing[field];
+      const b = incoming[field];
+      if (isEmpty(a) && !isEmpty(b)) {
+        merged[field] = b;
+        continue;
+      }
+      if (!isEmpty(a) && isEmpty(b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (isEmpty(a) && isEmpty(b)) continue;
+      if (sameValue(a, b)) {
+        merged[field] = a;
+        continue;
+      }
+      if (trust > 0) {
+        merged[field] = b;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: b, rule: "fresher-more-credible-wins" });
+      } else if (trust < 0) {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "fresher-more-credible-wins" });
+      } else {
+        merged[field] = a;
+        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "equal-credibility-keep-existing-needs-review" });
+      }
+    }
+    if (isEmpty(merged.cover)) merged.cover = existing.cover || incoming.cover || "";
+    if (isEmpty(merged.link)) merged.link = existing.link || incoming.link || "";
+    if (merged.link) merged.link = String(merged.link).split("#")[0];
+    if (isEmpty(merged.title)) merged.title = existing.title || incoming.title || "";
+    const sources = [
+      ...asArray(existing.dedupeMergedFrom),
+      ...asArray(incoming.dedupeMergedFrom),
+      existing.source,
+      incoming.source
+    ].filter(Boolean);
+    merged.dedupeMergedFrom = [...new Set(sources)];
+    return { item: merged, conflicts, rejected: false };
+  }
+  function stampFromString(value) {
+    return Date.parse(String(value || "")) || 0;
+  }
+  function sameValue(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return asArray(a).map(String).join("|") === asArray(b).map(String).join("|");
+    }
+    if (a && typeof a === "object") return JSON.stringify(a) === JSON.stringify(b);
+    return String(a).trim() === String(b).trim();
+  }
+  function asArray(v) {
+    return Array.isArray(v) ? v : v ? [v] : [];
+  }
+  function pruneEmpty(obj) {
+    const out = {};
+    for (const [k, v] of Object.entries(obj || {})) if (!isEmpty(v)) out[k] = v;
+    return out;
+  }
+  function dedupeItems(items) {
+    const byKey = /* @__PURE__ */ new Map();
+    const anon = [];
+    const conflicts = [];
+    const mergeTally = /* @__PURE__ */ new Map();
+    let mergedCount = 0;
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const item = { ...raw };
+      if (!item.subjectId && item.link) {
+        const id = subjectIdFromLink(item.link);
+        if (id) item.subjectId = id;
+      }
+      const key = dedupeKey(item);
+      if (!key) {
+        anon.push(item);
+        continue;
+      }
+      if (!byKey.has(key)) {
+        byKey.set(key, item);
+        continue;
+      }
+      const prev = byKey.get(key);
+      const { item: merged, conflicts: c } = mergeSameIdItem(prev, item);
+      byKey.set(key, merged);
+      conflicts.push(...c);
+      mergedCount += 1;
+      const tally = mergeTally.get(key) || { count: 1, media: "", title: "", subjectId: "", statuses: [], sources: [] };
+      tally.count += 1;
+      tally.media = merged.media || tally.media;
+      tally.title = merged.title || tally.title;
+      tally.subjectId = merged.subjectId || tally.subjectId;
+      tally.statuses.push(prev.status, item.status);
+      tally.sources.push(...merged.dedupeMergedFrom || []);
+      tally.versionKey = versionKey(merged);
+      mergeTally.set(key, tally);
+    }
+    const kept = [...byKey.values(), ...anon];
+    const titleGroups = /* @__PURE__ */ new Map();
+    for (const item of kept) {
+      const t = normalizeTitle(item.title);
+      if (!t) continue;
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      const gk = `${media}|${t}`;
+      if (!titleGroups.has(gk)) titleGroups.set(gk, []);
+      titleGroups.get(gk).push(item);
+    }
+    const sameTitleGroups = [...titleGroups.values()].filter((g) => g.length > 1).map((g) => ({
+      media: String(resolveItemMediaType(g[0]) || "").toLowerCase(),
+      title: g[0].title,
+      subjectIds: g.map((x) => x.subjectId || "(\u65E0ID)"),
+      links: g.map((x) => x.link || ""),
+      statuses: g.map((x) => x.status || ""),
+      fetchStatuses: g.map((x) => normalizeFetchStatus(x.fetchStatus)),
+      markedAt: g.map((x) => x.markedAt || ""),
+      action: "kept-separate",
+      reason: "Subject ID \u4E0D\u540C\uFF1A\u53EF\u80FD\u662F\u4E0D\u540C\u7248\u672C/\u8BD1\u540D\uFF0C\u811A\u672C\u4E0D\u6309\u6807\u9898\u731C\u6D4B\u5408\u5E76"
+    }));
+    const statusViolations = [];
+    for (const item of kept) {
+      const media = String(resolveItemMediaType(item) || "").toLowerCase();
+      if (!isStatusValidForMedia(media, item.status)) {
+        statusViolations.push({
+          media,
+          subjectId: item.subjectId || "",
+          title: item.title || "",
+          status: item.status,
+          // 报告只列标准状态词（别名不算"允许值"，否则清单看不懂）
+          allowed: statusLabelsOf(media)
+        });
+      }
+    }
+    const mergedGroups = [...mergeTally.entries()].map(([key, t]) => ({
+      key,
+      subjectId: t.subjectId,
+      title: t.title,
+      media: t.media,
+      mergedTimes: t.count - 1,
+      sources: [...new Set(t.sources.filter(Boolean))],
+      seenStatuses: [...new Set(t.statuses.filter(Boolean))],
+      status: t.statuses[t.statuses.length - 1] || "",
+      fetchStatus: normalizeFetchStatus(byKey.get(key) && byKey.get(key).fetchStatus)
+    }));
+    return {
+      items: kept,
+      report: {
+        inputCount: (items || []).length,
+        outputCount: kept.length,
+        mergedCount,
+        mergedGroups,
+        conflicts,
+        sameTitleGroups,
+        statusViolations,
+        unkeyedKept: anon.length
+      }
+    };
+  }
+  function renderDedupeReport(report, options = {}) {
+    const lines = [];
+    lines.push(`# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A \xB7 ${options.scope || "\u672C\u6B21\u5BFC\u51FA"}`);
+    lines.push("");
+    lines.push("- \u552F\u4E00\u952E\uFF1A`\u5A92\u4F53\u7C7B\u578B + Subject ID`\uFF08\u65E0 ID \u65F6\u9000\u5230\u89C4\u8303\u5316\u7684\u8C46\u74E3\u94FE\u63A5\uFF09\uFF1B**\u6807\u9898\u6C38\u4E0D\u53C2\u4E0E\u5408\u5E76**\u3002");
+    lines.push('- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F / \u6807\u7B7E\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF0C\u4E5F\u4E0D\u4F1A\u88AB"\u66F4\u65B0\u7684\u4E00\u6B21\u6293\u53D6"\u6539\u5199\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002');
+    lines.push("- \u8EAB\u4EFD/\u7248\u672C\u5B57\u6BB5\uFF08ISBN / \u51FA\u7248\u793E / \u88C5\u5E27 / \u7248\u6B21 / \u539F\u4F5C\u540D / \u5E74\u4EFD / \u4ECB\u8D28 / \u5531\u7247\u6570\uFF09\u53EA\u586B\u7A7A\u3001\u4E0D\u8986\u76D6\uFF1A\u540C\u4E00\u6761\u76EE\u4E24\u4FA7\u6253\u67B6\uFF0C\u901A\u5E38\u662F\u89E3\u6790\u4E32\u4E86\u6761\u76EE\uFF0C\u5B81\u53EF\u7559\u65E7\u503C\u4E5F\u8981\u62A5\u8B66\u3002");
+    lines.push("- \u63CF\u8FF0\u6027\u5143\u6570\u636E\uFF08\u7B80\u4ECB / \u8C46\u74E3\u8BC4\u5206 / \u5C01\u9762 / \u5BFC\u6F14\u4E3B\u6F14 / \u7C7B\u578B\u2026\uFF09\u5141\u8BB8\u88AB**\u66F4\u53EF\u4FE1\u7684\u4E00\u6B21\u6293\u53D6**\u4FEE\u6B63\uFF1A\u6293\u53D6\u72B6\u6001\u66F4\u9AD8\u3001\u6216\u540C\u7EA7\u4F46\u65F6\u95F4\u66F4\u65B0\u7684\u4E00\u65B9\u80DC\u51FA\uFF0C\u6BCF\u6B21\u8986\u76D6\u90FD\u8BB0\u8FDB\u4E0B\u8868\u3002");
+    lines.push("");
+    lines.push(
+      `\u8F93\u5165 ${report.inputCount} \u6761 \u2192 \u8F93\u51FA ${report.outputCount} \u6761\uFF1B\u540C ID \u5408\u5E76 ${report.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${report.sameTitleGroups.length} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${report.conflicts.length} \u9879\uFF1B\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3 ${report.statusViolations.length} \u6761\uFF1B\u65E0 ID \u65E0\u94FE\u63A5\uFF08\u539F\u6837\u4FDD\u7559\uFF09${report.unkeyedKept} \u6761\u3002`
+    );
+    lines.push("");
+    if (report.mergedGroups.length) {
+      lines.push("## \u5DF2\u5408\u5E76\u7684\u540C ID \u6761\u76EE");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 | \u7248\u672C\u6307\u7EB9 |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+      for (const g of report.mergedGroups) {
+        lines.push(
+          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} | ${cell(g.versionKey)} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.conflicts.length) {
+      lines.push("## \u5F85\u4EBA\u5DE5\u88C1\u5B9A\uFF08\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u540C\uFF09");
+      lines.push("");
+      lines.push("| \u5B57\u6BB5 | \u5A92\u4F53 | \u6807\u9898 | \u51B2\u7A81\u503C | \u672C\u6B21\u91C7\u7528 | \u89C4\u5219 |");
+      lines.push("| --- | --- | --- | --- | --- | --- |");
+      for (const c of report.conflicts) {
+        lines.push(
+          `| ${c.kind} | ${c.media} | ${cell(c.title)} | ${cell((c.values || []).join(" \u2194 "))} | ${cell(String(c.decision ?? ""))} | ${c.rule} |`
+        );
+      }
+      lines.push("");
+    }
+    if (report.sameTitleGroups.length) {
+      lines.push("## \u540C\u540D\u4F46 Subject ID \u4E0D\u540C\uFF08**\u6309\u8BBE\u8BA1\u4FDD\u7559\u591A\u6761**\uFF09");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406\uFF08\u4E3A\u4EC0\u4E48\u7559\u591A\u6761\uFF09 |");
+      lines.push("| --- | --- | --- | --- | --- |");
+      for (const g of report.sameTitleGroups) {
+        lines.push(
+          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action}\uFF1A${cell(g.reason)} |`
+        );
+      }
+      lines.push("");
+      lines.push("\u8C46\u74E3\u4E0A\u540C\u540D\u6761\u76EE\u5F80\u5F80\u662F\u4E0D\u540C\u7248\u672C\uFF08\u7CBE\u88C5/\u5E73\u88C5/\u4E0D\u540C\u5E74\u4EE3\u8868\u8FF0/\u4E0D\u540C\u8BD1\u540D\uFF09\u3002\u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u731C\uFF0C\u786E\u8BA4\u662F\u540C\u4E00\u90E8\u4F5C\u54C1\u8BF7\u5728 Notion \u91CC\u624B\u52A8\u5408\u5E76\uFF0C\u6216\u544A\u8BC9\u6211\u6309\u4F60\u7684\u89C4\u5219\u52A0\u4E00\u6761\u767D\u540D\u5355\u3002");
+      lines.push("");
+    }
+    if (report.statusViolations.length) {
+      lines.push("## \u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\uFF08\u72B6\u6001\u8BCD\u4E0D\u5C5E\u4E8E\u8BE5\u5A92\u4F53\uFF0C\u5DF2\u539F\u6837\u4FDD\u7559\u5E76\u5217\u51FA\uFF09");
+      lines.push("");
+      for (const v of report.statusViolations) {
+        lines.push(`- ${v.media}\xB7${cell(v.title)}\uFF08${v.subjectId}\uFF09\u72B6\u6001\u300C${v.status}\u300D\u4E0D\u5728 ${v.allowed.join("/")} \u4E4B\u5185`);
+      }
+      lines.push("");
+    }
+    if (!report.mergedGroups.length && !report.conflicts.length && !report.sameTitleGroups.length && !report.statusViolations.length) {
+      lines.push("\u672C\u6B21\u672A\u53D1\u73B0\u91CD\u590D\u3001\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002");
+    }
+    return lines.join("\n");
+  }
+  function cell(text) {
+    return String(text === void 0 || text === null ? "" : text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+  }
+
+  // src/incremental-sync.mjs
+  var INCREMENTAL_MUTABLE_FIELDS = Object.freeze([
+    "status",
+    "myRating",
+    "comment",
+    "markedAt",
+    "tags",
+    "visibility",
+    "publishedAt",
+    "bodyMarkdown"
+  ]);
+  var PRESERVABLE_DETAIL_FIELDS = Object.freeze([
+    "summary",
+    "doubanRating",
+    "creators",
+    "author",
+    "director",
+    "writers",
+    "casts",
+    "countryOrRegion",
+    "language",
+    "dateText",
+    "year",
+    "publisherOrStudio",
+    "publisher",
+    "identifier",
+    "isbn",
+    "imdb",
+    "price",
+    "priceValue",
+    "genre",
+    "originalTitle",
+    "binding",
+    "pages",
+    "series",
+    "edition",
+    "medium",
+    "discCount",
+    "cover",
+    "rawInfo",
+    "images",
+    "videos",
+    "embeddedLinks",
+    "fetchStatus",
+    "fetchError",
+    "encodingStatus"
+  ]);
+  function normalizeFieldValue(field, value) {
+    if (field === "tags") {
+      if (!Array.isArray(value)) return "";
+      return [...new Set(value.map((t) => String(t || "").trim()).filter(Boolean))].sort().join("|");
+    }
+    return String(value ?? "").replace(/\s+/g, " ").trim();
+  }
+  function incrementalItemKey(item) {
+    if (!item || typeof item !== "object") return "";
+    const key = dedupeKey(item);
+    if (key) return key;
+    const media = resolveItemMediaType(item);
+    const broadcastId = String(item.broadcastId || "").trim();
+    if (media === "broadcast" && broadcastId) return `broadcast#bid:${broadcastId}`;
+    return "";
+  }
+  function parseBaselineJson(raw) {
+    let parsed = raw;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return { ok: false, items: [], count: 0, error: "\u57FA\u7EBF JSON \u5185\u5BB9\u4E3A\u7A7A" };
+      }
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        return { ok: false, items: [], count: 0, error: `JSON \u89E3\u6790\u5931\u8D25\uFF1A${err.message}` };
+      }
+    }
+    let items = null;
+    if (Array.isArray(parsed)) {
+      items = parsed;
+    } else if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.items)) {
+        items = parsed.items;
+      } else if (Array.isArray(parsed.data)) {
+        items = parsed.data;
+      } else if (parsed.itemsByMedia && typeof parsed.itemsByMedia === "object") {
+        items = [];
+        for (const list of Object.values(parsed.itemsByMedia)) {
+          if (Array.isArray(list)) items.push(...list);
+        }
+      }
+    }
+    if (!Array.isArray(items)) {
+      return { ok: false, items: [], count: 0, error: "\u672A\u5728 JSON \u4E2D\u627E\u5230\u6761\u76EE\u6570\u7EC4\uFF08\u652F\u6301\u9876\u5C42\u6570\u7EC4\u6216 items \u5B57\u6BB5\uFF09" };
+    }
+    const valid = items.filter((item) => item && typeof item === "object");
+    return { ok: true, items: valid, count: valid.length, error: "" };
+  }
+  function buildBaselineIndex(items) {
+    const index = /* @__PURE__ */ new Map();
+    if (!Array.isArray(items)) return index;
+    for (const item of items) {
+      const key = incrementalItemKey(item);
+      if (!key) continue;
+      const prev = index.get(key);
+      if (!prev || prev.fetchStatus !== "completed" && item.fetchStatus === "completed") {
+        index.set(key, item);
+      }
+    }
+    return index;
+  }
+  function extractSyncSignature(item) {
+    const sig = {};
+    for (const field of INCREMENTAL_MUTABLE_FIELDS) {
+      sig[field] = normalizeFieldValue(field, item ? item[field] : "");
+    }
+    return sig;
+  }
+  function compareWithBaseline(item, baselineIndex) {
+    if (!baselineIndex || !(baselineIndex instanceof Map) || baselineIndex.size === 0) {
+      return { status: "new", changedFields: [], baselineItem: null };
+    }
+    const key = incrementalItemKey(item);
+    if (!key || !baselineIndex.has(key)) {
+      return { status: "new", changedFields: [], baselineItem: null };
+    }
+    const baselineItem = baselineIndex.get(key);
+    const oldSig = extractSyncSignature(baselineItem);
+    const newSig = extractSyncSignature(item);
+    const changedFields = [];
+    for (const field of INCREMENTAL_MUTABLE_FIELDS) {
+      if (field === "bodyMarkdown" && !newSig[field] && oldSig[field]) continue;
+      if ((field === "publishedAt" || field === "visibility") && !newSig[field] && oldSig[field]) continue;
+      if (oldSig[field] !== newSig[field]) {
+        changedFields.push(field);
+      }
+    }
+    if (changedFields.length === 0) {
+      return { status: "unchanged", changedFields: [], baselineItem };
+    }
+    return { status: "changed", changedFields, baselineItem };
+  }
+  function decideIncrementalStop(input = {}) {
+    const {
+      pageItems = [],
+      baselineIndex = null,
+      consecutiveUnchangedPages = 0,
+      requiredUnchangedPages = 1,
+      enabled = true
+    } = input;
+    const stats = { total: 0, fresh: 0, changed: 0, unchanged: 0 };
+    if (!enabled || !baselineIndex || !(baselineIndex instanceof Map) || baselineIndex.size === 0) {
+      return { stop: false, consecutiveUnchangedPages: 0, reason: "disabled-or-empty", stats };
+    }
+    if (!Array.isArray(pageItems) || pageItems.length === 0) {
+      return { stop: false, consecutiveUnchangedPages, reason: "empty-page", stats };
+    }
+    for (const item of pageItems) {
+      stats.total += 1;
+      const cmp = compareWithBaseline(item, baselineIndex);
+      if (cmp.status === "new") stats.fresh += 1;
+      else if (cmp.status === "changed") stats.changed += 1;
+      else stats.unchanged += 1;
+    }
+    const allUnchanged = stats.total > 0 && stats.fresh === 0 && stats.changed === 0 && stats.unchanged === stats.total;
+    const nextStreak = allUnchanged ? consecutiveUnchangedPages + 1 : 0;
+    const threshold = Math.max(1, Number(requiredUnchangedPages) || 1);
+    if (nextStreak >= threshold) {
+      return {
+        stop: true,
+        consecutiveUnchangedPages: nextStreak,
+        reason: `all-unchanged-${nextStreak}-page`,
+        stats
+      };
+    }
+    return {
+      stop: false,
+      consecutiveUnchangedPages: nextStreak,
+      reason: allUnchanged ? "streak-building" : "has-new-or-changed",
+      stats
+    };
+  }
+  function mergeIncrementalItem(baselineItem, incomingItem, options = {}) {
+    const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
+    const tempIndex = /* @__PURE__ */ new Map();
+    const key = incrementalItemKey(baselineItem);
+    if (key) tempIndex.set(key, baselineItem);
+    const cmp = compareWithBaseline(incomingItem, tempIndex);
+    const merged = Object.assign({}, baselineItem, incomingItem);
+    for (const field of PRESERVABLE_DETAIL_FIELDS) {
+      const oldVal = baselineItem[field];
+      const newVal = incomingItem[field];
+      const oldHas = oldVal !== void 0 && oldVal !== null && oldVal !== "" && !(Array.isArray(oldVal) && oldVal.length === 0) && !(typeof oldVal === "object" && !Array.isArray(oldVal) && Object.keys(oldVal).length === 0);
+      const newHas = newVal !== void 0 && newVal !== null && newVal !== "" && !(Array.isArray(newVal) && newVal.length === 0) && !(typeof newVal === "object" && !Array.isArray(newVal) && Object.keys(newVal).length === 0);
+      if (field === "fetchStatus") {
+        if (baselineItem.fetchStatus === "completed" && incomingItem.fetchStatus !== "completed") {
+          merged.fetchStatus = "completed";
+        }
+        continue;
+      }
+      if (oldHas && !newHas) {
+        merged[field] = oldVal;
+      }
+    }
+    if (!merged.bodyMarkdown && baselineItem.bodyMarkdown) {
+      merged.bodyMarkdown = baselineItem.bodyMarkdown;
+    }
+    if (!merged.publishedAt && baselineItem.publishedAt) {
+      merged.publishedAt = baselineItem.publishedAt;
+    }
+    if (!merged.visibility && baselineItem.visibility) {
+      merged.visibility = baselineItem.visibility;
+    }
+    const existingHistory = Array.isArray(baselineItem.history) ? baselineItem.history.slice() : [];
+    if (cmp.status === "changed" && cmp.changedFields.length > 0) {
+      const previous = {};
+      for (const field of cmp.changedFields) {
+        previous[field] = baselineItem[field] ?? "";
+      }
+      existingHistory.push({
+        at: now,
+        changedFields: cmp.changedFields.slice(),
+        previous
+      });
+      merged.history = existingHistory;
+      merged.updatedAt = now;
+    } else if (existingHistory.length > 0) {
+      merged.history = existingHistory;
+    }
+    return {
+      item: merged,
+      status: cmp.status === "changed" ? "changed" : "unchanged",
+      changedFields: cmp.changedFields
+    };
+  }
+  function mergeBaselineItems(currentItems, baselineIndex, options = {}) {
+    const stats = { added: 0, updated: 0, unchanged: 0, carriedOver: 0, total: 0 };
+    const safeCurrent = Array.isArray(currentItems) ? currentItems : [];
+    if (!baselineIndex || !(baselineIndex instanceof Map) || baselineIndex.size === 0) {
+      stats.added = safeCurrent.length;
+      stats.total = safeCurrent.length;
+      return { items: safeCurrent.slice(), stats };
+    }
+    const out = [];
+    const seenKeys = /* @__PURE__ */ new Set();
+    for (const item of safeCurrent) {
+      const key = incrementalItemKey(item);
+      if (key && baselineIndex.has(key)) {
+        seenKeys.add(key);
+        const merged = mergeIncrementalItem(baselineIndex.get(key), item, options);
+        out.push(merged.item);
+        if (merged.status === "changed") stats.updated += 1;
+        else stats.unchanged += 1;
+      } else {
+        if (key) seenKeys.add(key);
+        out.push(item);
+        stats.added += 1;
+      }
+    }
+    for (const [key, baselineItem] of baselineIndex.entries()) {
+      if (seenKeys.has(key)) continue;
+      out.push(baselineItem);
+      stats.carriedOver += 1;
+    }
+    stats.total = out.length;
+    return { items: out, stats };
+  }
+
   // src/broadcast-parser.mjs
   var BROADCAST_ITEM_SELECTORS = Object.freeze([
     "div.stream-items div.new-status.status-wrapper",
@@ -3001,337 +4117,6 @@ var doubanExporter = (() => {
       issueDetails,
       categories
     };
-  }
-
-  // src/fetch-status.mjs
-  var FETCH_STATUSES = Object.freeze(["pending", "running", "completed", "failed", "skipped"]);
-  var FETCH_STATUS_MEANING = Object.freeze({
-    pending: "\u5DF2\u767B\u8BB0\uFF0C\u5C1A\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF08\u6392\u961F\u4E2D\u6216\u672C\u8F6E\u672A\u5F00\u59CB\uFF09",
-    running: "\u8BE6\u60C5\u9875\u8BF7\u6C42\u5DF2\u53D1\u51FA\u4F46\u672C\u8F6E\u672A\u7ED3\u675F\uFF08\u5237\u65B0/\u5173\u95ED\u540E\u89C6\u4E3A\u672A\u5B8C\u6210\uFF0C\u7EED\u6293\u4F1A\u91CD\u6765\uFF09",
-    completed: "\u8BE6\u60C5\u9875\u5DF2\u6293\u53D6\u4E14\u89E3\u6790\u6210\u529F\uFF0C\u5143\u6570\u636E\u53EF\u4FE1",
-    failed: "\u8BE6\u60C5\u9875\u6293\u53D6\u6216\u89E3\u6790\u5931\u8D25\uFF0C\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF1B\u7EDD\u4E0D\u7528\u7A7A\u503C\u5192\u5145\u6210\u529F",
-    skipped: "\u672C\u8F6E\u6309\u7528\u6237\u9009\u62E9\u53EA\u5907\u4EFD\u5217\u8868\u9875\uFF0C\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF1B\u5143\u6570\u636E\u4E3A\u7A7A\u662F\u9884\u671F\uFF0C\u4E0D\u662F\u6545\u969C"
-  });
-  var FETCH_STATUS_LABELS = Object.freeze({
-    pending: "\u5F85\u8865\u6293\u8BE6\u60C5",
-    running: "\u8865\u6293\u4E2D",
-    completed: "\u5DF2\u8865\u8BE6\u60C5",
-    failed: "\u8865\u6293\u5931\u8D25",
-    skipped: "\u4EC5\u5217\u8868\u9875\uFF08\u672A\u8865\u8BE6\u60C5\uFF09"
-  });
-  var FETCH_STATUS_RANK2 = Object.freeze({
-    unknown: -1,
-    running: 0,
-    pending: 0,
-    skipped: 1,
-    failed: 2,
-    completed: 3
-  });
-  function normalizeFetchStatus(value) {
-    const v = String(value || "").trim().toLowerCase();
-    return FETCH_STATUSES.includes(v) ? v : "pending";
-  }
-  function fetchStatusLabel(value) {
-    return FETCH_STATUS_LABELS[normalizeFetchStatus(value)];
-  }
-  function fetchStatusRank(value) {
-    const v = normalizeFetchStatus(value);
-    return FETCH_STATUS_RANK2[v] ?? -1;
-  }
-  function isDetailFetched(item) {
-    return normalizeFetchStatus(item && item.fetchStatus) === "completed";
-  }
-  function isDetailEnrichable(item) {
-    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
-    return media !== "note" && media !== "broadcast";
-  }
-  function markEnrichmentSkipped(items, reason = "enrich_off") {
-    let changed = 0;
-    for (const item of items || []) {
-      if (!item || !isDetailEnrichable(item)) continue;
-      const status = normalizeFetchStatus(item.fetchStatus);
-      if (status === "completed" || status === "failed") continue;
-      item.fetchStatus = "skipped";
-      item.fetchSkipReason = reason;
-      changed += 1;
-    }
-    return changed;
-  }
-  function markEnrichmentRunning(item) {
-    if (!item || !isDetailEnrichable(item)) return false;
-    if (isDetailFetched(item)) return false;
-    item.fetchStatus = "running";
-    return true;
-  }
-  function summarizeDetailStatuses(items) {
-    return summarizeFetchStatuses((items || []).filter(isDetailEnrichable));
-  }
-  var PERMANENT_VISIBILITIES = Object.freeze(["deleted", "empty", "unavailable"]);
-  var PERMANENT_ERROR_PATTERN = /(已删除|已被删除|已被作者删除|不可见|仅作者|仅.*可见|没有可提取的内容|无权访问|需要登录才能查看|原帖不存)/;
-  function classifyFetchFailure(item) {
-    if (!item) return "";
-    if (normalizeFetchStatus(item.fetchStatus) !== "failed") return "";
-    if (item.fetchFailureKind === "permanent" || item.fetchFailureKind === "retryable") return item.fetchFailureKind;
-    const visibility = String(item.visibility || "").trim().toLowerCase();
-    if (PERMANENT_VISIBILITIES.includes(visibility)) return "permanent";
-    return PERMANENT_ERROR_PATTERN.test(String(item.fetchError || "")) ? "permanent" : "retryable";
-  }
-  function summarizeFetchStatuses(items) {
-    const counts = { pending: 0, running: 0, completed: 0, failed: 0, skipped: 0, unknown: 0 };
-    const reasons = /* @__PURE__ */ new Map();
-    const failureKinds = { permanent: 0, retryable: 0 };
-    let total = 0;
-    for (const item of items || []) {
-      if (!item) continue;
-      total += 1;
-      const raw = String(item.fetchStatus || "").trim().toLowerCase();
-      const key = FETCH_STATUSES.includes(raw) ? raw : "unknown";
-      counts[key] += 1;
-      if (key === "failed") {
-        const reason = String(item.fetchError || "\u672A\u8BB0\u5F55\u539F\u56E0").replace(/\s+/g, " ").slice(0, 120);
-        reasons.set(reason, (reasons.get(reason) || 0) + 1);
-        const kind = classifyFetchFailure(item);
-        if (kind) failureKinds[kind] += 1;
-      }
-    }
-    const attempted = counts.completed + counts.failed + counts.running;
-    return {
-      counts,
-      total,
-      attempted,
-      // 成功率只对"真的发过请求"的条目算；把没抓的算进分母等于自证失败
-      successRate: attempted ? counts.completed / attempted : null,
-      listOnly: counts.skipped,
-      topReasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
-      // 失败里"重抓能补回来"与"重抓也没用"各多少条；没有失败时都是 0
-      failureKinds,
-      // 不变量：分桶之和必须等于总数（测试会钉住，任何漏桶的改动都会变红）
-      balanced: counts.pending + counts.running + counts.completed + counts.failed + counts.skipped + counts.unknown === total
-    };
-  }
-  function fetchStatusNote(summary) {
-    if (!summary) return "";
-    const parts = [];
-    if (summary.listOnly) {
-      parts.push(
-        `${summary.listOnly} \u4E2A\u6761\u76EE\u7684\u5143\u6570\u636E\u4E3A\u7A7A\uFF0C\u662F\u56E0\u4E3A\u672C\u8F6E\u53EA\u5907\u4EFD\u4E86\u5217\u8868\u9875\uFF08\u672A\u53D1\u8D77\u8BE6\u60C5\u9875\u8BF7\u6C42\uFF09\uFF0C\u4E0D\u662F\u6293\u53D6\u5931\u8D25\u3002\u518D\u8DD1\u4E00\u6B21\u5E76\u52FE\u9009\u300C\u8865\u5168\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\u300D\u5373\u53EF\u589E\u91CF\u8865\u9F50\uFF0C\u5DF2\u8865\u8FC7\u7684\u6761\u76EE\u4E0D\u4F1A\u91CD\u6293\u3002`
-      );
-    }
-    if (summary.counts.failed) {
-      const kinds = summary.failureKinds || null;
-      const permanent = kinds ? kinds.permanent : 0;
-      const retryable = kinds ? kinds.retryable : 0;
-      if (permanent && permanent === summary.counts.failed) {
-        parts.push(
-          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u4E0D\u5230\u5185\u5BB9\uFF0C\u662F\u539F\u5E16\u5DF2\u88AB\u5220\u9664 / \u4EC5\u4F5C\u8005\u672C\u4EBA\u53EF\u89C1 / \u9875\u9762\u672C\u8EAB\u5C31\u662F\u7A7A\u58F3\uFF08\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\u4E0E\u300C\u53EF\u89C1\u6027\u300D\u5217\uFF09\uFF0C\u91CD\u6293\u4E0D\u4F1A\u5E26\u56DE\u5185\u5BB9\uFF0C\u4E0D\u5FC5\u4E3A\u6B64\u91CD\u8DD1\u3002`
-        );
-      } else if (permanent && retryable) {
-        parts.push(
-          `${summary.counts.failed} \u4E2A\u6761\u76EE\u6293\u53D6\u5931\u8D25\uFF1A\u5176\u4E2D ${permanent} \u6761\u662F\u539F\u5E16\u5DF2\u5220\u9664\u6216\u4EC5\u6743\u9650\u53EF\u89C1\uFF08\u91CD\u6293\u4E5F\u6CA1\u7528\uFF09\uFF0C${retryable} \u6761\u53EF\u4EE5\u91CD\u65B0\u8FD0\u884C\u8865\u6293\u3002`
-        );
-      } else {
-        parts.push(
-          `${summary.counts.failed} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\u6293\u53D6\u5931\u8D25\uFF08\u539F\u56E0\u89C1\u300C\u6293\u53D6\u9519\u8BEF\u300D\u5217\uFF09\uFF0C\u91CD\u65B0\u8FD0\u884C\u53EA\u8865\u8FD9\u4E9B\u6761\u76EE\u3002`
-        );
-      }
-    }
-    if (summary.counts.pending || summary.counts.running) {
-      parts.push(
-        `${summary.counts.pending + summary.counts.running} \u4E2A\u6761\u76EE\u8FD8\u6CA1\u6293\u5B8C\uFF08\u6392\u961F\u4E2D\u6216\u88AB\u4E2D\u65AD\uFF09\uFF0C\u4E0B\u6B21\u8FD0\u884C\u4F1A\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002`
-      );
-    }
-    return parts.join(" ");
-  }
-  function formatFetchSummary(summary) {
-    if (!summary) return "";
-    const c = summary.counts;
-    const rate = summary.successRate === null ? "\u2014" : `${Math.round(summary.successRate * 100)}%`;
-    return `\u5DF2\u8865\u8BE6\u60C5 ${c.completed} / \u8865\u6293\u5931\u8D25 ${c.failed} / \u4EC5\u5217\u8868\u9875 ${c.skipped} / \u5F85\u8865\u6293 ${c.pending + c.running}\uFF08\u53D1\u8FC7\u8BF7\u6C42\u7684\u6761\u76EE\u6210\u529F\u7387 ${rate}\uFF0C\u5171 ${summary.total} \u6761\uFF09`;
-  }
-
-  // src/collection-status.mjs
-  var STATUS_CODES = Object.freeze(["wish", "do", "collect"]);
-  var STATUS_MEDIA = Object.freeze(["book", "movie", "music"]);
-  var MEDIA_STATUSES = Object.freeze({
-    book: Object.freeze([
-      Object.freeze({ code: "wish", label: "\u60F3\u8BFB", path: "wish", legacy: ["mark", "want", "to-read", "\u60F3\u8AAD"] }),
-      Object.freeze({ code: "do", label: "\u5728\u8BFB", path: "do", legacy: ["reading", "\u5728\u8BFB\u4E2D", "\u6B63\u5728\u8BFB"] }),
-      Object.freeze({ code: "collect", label: "\u8BFB\u8FC7", path: "collect", legacy: ["finished", "\u8BFB\u8FC7\u4E86", "\u5DF2\u8BFB"] })
-    ]),
-    movie: Object.freeze([
-      Object.freeze({ code: "wish", label: "\u60F3\u770B", path: "wish", legacy: ["mark", "want", "\u60F3\u770B\u7684"] }),
-      Object.freeze({ code: "do", label: "\u5728\u770B", path: "do", legacy: ["watching", "\u6B63\u5728\u770B", "\u5728\u770B\u4E2D"] }),
-      Object.freeze({ code: "collect", label: "\u770B\u8FC7", path: "collect", legacy: ["finished", "\u770B\u8FC7\u4E86", "\u5DF2\u770B"] })
-    ]),
-    music: Object.freeze([
-      Object.freeze({ code: "wish", label: "\u60F3\u542C", path: "wish", legacy: ["mark", "want", "\u60F3\u542C\u7684"] }),
-      Object.freeze({ code: "do", label: "\u5728\u542C", path: "do", legacy: ["listening", "\u6B63\u5728\u542C", "\u5728\u542C\u4E2D"] }),
-      Object.freeze({ code: "collect", label: "\u542C\u8FC7", path: "collect", legacy: ["finished", "\u542C\u8FC7\u4E86", "\u5DF2\u542C"] })
-    ])
-  });
-  var STATUS_MEDIA_LABEL = Object.freeze({ book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" });
-  var SPECIAL_STATUS_LABELS = Object.freeze({ \u8C46\u5217: "doulist" });
-  function isStatusMedia(media) {
-    return Object.prototype.hasOwnProperty.call(MEDIA_STATUSES, String(media || "").toLowerCase());
-  }
-  function statusesOf(media) {
-    return MEDIA_STATUSES[String(media || "").toLowerCase()] || [];
-  }
-  function statusCodesOf(media) {
-    return statusesOf(media).map((s) => s.code);
-  }
-  function statusLabelsOf(media) {
-    return statusesOf(media).map((s) => s.label);
-  }
-  function labelForCode(media, code) {
-    const hit = statusesOf(media).find((s) => s.code === code);
-    return hit ? hit.label : "";
-  }
-  function codeForLabel(media, raw) {
-    const value = String(raw || "").trim();
-    if (!value) return "";
-    const list = statusesOf(media);
-    const exact = list.find((s) => s.label === value);
-    if (exact) return exact.code;
-    const alias = list.find((s) => (s.legacy || []).includes(value) || s.code === value);
-    if (alias) return alias.code;
-    const folded = value.toLowerCase();
-    const byCode = list.find((s) => s.code === folded);
-    return byCode ? byCode.code : "";
-  }
-  function normalizeCollectionStatus(media, raw) {
-    const m = String(media || "").toLowerCase();
-    const value = String(raw === void 0 || raw === null ? "" : raw).trim();
-    const base = { media: m, code: "", label: "", known: false, raw: value, reason: "" };
-    if (!isStatusMedia(m)) {
-      return { ...base, reason: SPECIAL_STATUS_LABELS[value] ? "not-media-media-status" : "media-without-status" };
-    }
-    if (!value) return { ...base, reason: "empty-status" };
-    if (SPECIAL_STATUS_LABELS[value]) return { ...base, reason: "doulist-status" };
-    const code = codeForLabel(m, value);
-    if (code) {
-      return { ...base, code, label: labelForCode(m, code), known: true, reason: "" };
-    }
-    const other = STATUS_MEDIA.filter((x) => x !== m).find((x) => codeForLabel(x, value));
-    return { ...base, reason: other ? `status-belongs-to-${other}` : "unrecognized-status" };
-  }
-  function statusTaskKey(media, code) {
-    return `${media}-${code}`;
-  }
-  function resolveStatusSelection(media, selection) {
-    const m = String(media || "").toLowerCase();
-    const all = statusCodesOf(m);
-    const unknown = [];
-    let codes = [];
-    if (selection === "all" || selection === null || selection === void 0 || selection === "") {
-      codes = [...all];
-    } else if (Array.isArray(selection)) {
-      for (const v of selection) {
-        const code = codeForLabel(m, v);
-        if (code) codes.push(code);
-        else if (String(v).trim()) unknown.push(String(v));
-      }
-    } else if (typeof selection === "object") {
-      for (const [k, on] of Object.entries(selection)) {
-        if (!on) continue;
-        const code = codeForLabel(m, k);
-        if (code) codes.push(code);
-        else unknown.push(String(k));
-      }
-    } else {
-      const code = codeForLabel(m, selection);
-      if (code) codes.push(code);
-      else unknown.push(String(selection));
-    }
-    const ordered = all.filter((c) => codes.includes(c));
-    return { codes: [...new Set(ordered)], labels: ordered.map((c) => labelForCode(m, c)), unknown };
-  }
-  function itemMatchesStatusSelection(item, selectionByMedia) {
-    const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
-    if (!isStatusMedia(media)) return { keep: true, note: "" };
-    const selection = selectionByMedia && selectionByMedia[media];
-    if (!selection || !selection.codes || !selection.codes.length) return { keep: true, note: "" };
-    const norm = normalizeCollectionStatus(media, item.status);
-    if (!norm.known) {
-      return { keep: true, note: norm.reason ? `${media}:${norm.raw || "(\u7A7A)"}:${norm.reason}` : "" };
-    }
-    return { keep: selection.codes.includes(norm.code), note: "" };
-  }
-  function describeStatusDistribution(items) {
-    const out = {};
-    const unknown = [];
-    for (const item of items || []) {
-      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
-      if (!isStatusMedia(media)) continue;
-      const norm = normalizeCollectionStatus(media, item.status);
-      const bucket = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
-      if (!norm.known) unknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
-      out[media] = out[media] || {};
-      out[media][bucket] = (out[media][bucket] || 0) + 1;
-    }
-    return { distribution: out, unknown };
-  }
-  function filterItemsByCollectionStatus(items, statusesByMedia) {
-    const list = Array.isArray(items) ? items : [];
-    const selection = {};
-    const unknown = [];
-    let applied = false;
-    for (const media of STATUS_MEDIA) {
-      if (!statusesByMedia || !(media in statusesByMedia)) continue;
-      const picked = resolveStatusSelection(media, statusesByMedia[media]);
-      selection[media] = picked;
-      for (const raw of picked.unknown) unknown.push({ media, raw });
-      if (picked.codes.length) applied = true;
-    }
-    const byMedia = {};
-    const kept = [];
-    const itemStatusUnknown = [];
-    for (const item of list) {
-      const media = String(item && (item.media || item.mediaType) || "").toLowerCase();
-      const bucket = byMedia[media] = byMedia[media] || { total: 0, kept: 0, dropped: 0, byStatus: {} };
-      bucket.total += 1;
-      const norm = normalizeCollectionStatus(media, item && item.status);
-      const slot = norm.known ? norm.code : "(\u65E0\u6CD5\u8BC6\u522B)";
-      if (!norm.known && norm.raw) {
-        itemStatusUnknown.push({ media, raw: norm.raw, reason: norm.reason, subjectId: String(item && item.subjectId || "") });
-      }
-      bucket.byStatus[slot] = (bucket.byStatus[slot] || 0) + 1;
-      if (!isStatusMedia(media)) {
-        kept.push(item);
-        bucket.kept += 1;
-        continue;
-      }
-      const verdict = itemMatchesStatusSelection(item, selection);
-      if (verdict.keep) {
-        kept.push(item);
-        bucket.kept += 1;
-      } else {
-        bucket.dropped += 1;
-      }
-    }
-    const droppedCount = list.length - kept.length;
-    for (const u of itemStatusUnknown) {
-      if (!unknown.some((x) => x.media === u.media && x.raw === u.raw)) unknown.push(u);
-    }
-    return { items: kept, keptCount: kept.length, droppedCount, unknown, itemStatusUnknown, byMedia, applied };
-  }
-  function describeStatusFilter(selection, stats) {
-    const parts = [];
-    for (const media of STATUS_MEDIA) {
-      const raw = selection && selection[media];
-      if (raw === void 0 || raw === null) continue;
-      const picked = Array.isArray(raw) || typeof raw === "string" ? resolveStatusSelection(media, raw) : raw;
-      const labels = picked.labels && picked.labels.length ? picked.labels : (picked.codes || []).map((code) => labelForCode(media, code) || code).filter(Boolean);
-      const nothingDropped = !stats || !(Number(stats.droppedCount ?? stats.dropped) > 0);
-      if (!labels.length) parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A\u672A\u9009\uFF08\u8BE5\u7C7B\u4E0D\u7B5B\uFF09`);
-      else if (labels.length >= statusCodesOf(media).length && nothingDropped) continue;
-      else parts.push(`${STATUS_MEDIA_LABEL[media] || media}\uFF1A${labels.join("+")}`);
-    }
-    if (!parts.length) return "\u672A\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009\uFF08\u5168\u90E8\u5BFC\u51FA\uFF09";
-    const kept = stats ? stats.keptCount !== void 0 ? stats.keptCount : stats.kept : "?";
-    const droppedCount = stats ? stats.droppedCount !== void 0 ? stats.droppedCount : stats.dropped : 0;
-    const dropped = droppedCount ? `\uFF0C\u7B5B\u6389 ${droppedCount} \u6761` : "";
-    return `\u6309\u6536\u85CF\u72B6\u6001\u7B5B\u9009 ${parts.join(" / ")}\uFF0C\u4FDD\u7559 ${kept} \u6761${dropped}`;
   }
 
   // src/backup-plan.mjs
@@ -6153,524 +6938,6 @@ var doubanExporter = (() => {
       /** 导出层用：把方案变成 {fields, formats, tasks, time, enrich, columnLabels, notes} */
       planForRun: () => activePlan().plan
     };
-  }
-
-  // src/dedupe.mjs
-  function buildStatusRank() {
-    const out = {};
-    for (const media of ["book", "movie", "music"]) {
-      const table = {};
-      statusesOf(media).forEach((s, i) => {
-        table[s.label] = i + 1;
-      });
-      out[media] = Object.freeze(table);
-    }
-    return Object.freeze(out);
-  }
-  var STATUS_RANK = buildStatusRank();
-  function isStatusValidForMedia(media, status) {
-    const table = STATUS_RANK[String(media || "").toLowerCase()];
-    const value = String(status || "").trim();
-    if (!value) return true;
-    if (!table) return true;
-    return statusRank(media, value) > 0;
-  }
-  function statusRank(media, status) {
-    const m = String(media || "").toLowerCase();
-    const table = STATUS_RANK[m];
-    const value = String(status || "").trim();
-    if (!table) return -1;
-    if (Object.prototype.hasOwnProperty.call(table, value)) return table[value];
-    const norm = normalizeCollectionStatus(m, value);
-    if (!norm.known) return -1;
-    return Object.prototype.hasOwnProperty.call(table, norm.label) ? table[norm.label] : -1;
-  }
-  function subjectIdFromLink(link) {
-    const raw = String(link || "").trim();
-    if (!raw) return "";
-    const m = raw.match(/\/(?:subject|movie|music|book)\/(\d{5,})(?=[/?#]|$)/);
-    return m ? m[1] : "";
-  }
-  function normalizeSubjectLink(link) {
-    const raw = String(link || "").trim();
-    if (!raw) return "";
-    return raw.split("#")[0].split("?")[0].replace(/\/+$/, "");
-  }
-  function dedupeKey(item) {
-    if (!item) return "";
-    const media = String(resolveItemMediaType(item) || "").toLowerCase();
-    const id = String(item.subjectId || subjectIdFromLink(item.link) || "").trim();
-    if (id) return `${media}#id:${id}`;
-    const link = normalizeSubjectLink(item.link);
-    if (link) return `${media}#url:${link}`;
-    return "";
-  }
-  function normalizeTitle(title) {
-    return String(title || "").trim().toLowerCase().replace(/[《》【】\[\]()（）"'’‘“”，,。．·、!！?？:：;;\s\-—_~]/g, "");
-  }
-  var USER_DATA_FIELDS = Object.freeze(["myRating", "comment", "markedAt", "tags", "labels", "privateNote", "status", "statusHistory"]);
-  var IDENTITY_FIELDS = Object.freeze([
-    "subjectId",
-    "title",
-    "originalTitle",
-    "link",
-    "isbn",
-    "identifier",
-    "publisherOrStudio",
-    "binding",
-    "edition",
-    "year",
-    "dateText",
-    "medium",
-    "discCount",
-    "media"
-  ]);
-  var DESCRIPTIVE_FIELDS = Object.freeze([
-    "creators",
-    "author",
-    "director",
-    "writers",
-    "casts",
-    "artist",
-    "album",
-    "label",
-    "countryOrRegion",
-    "doubanRating",
-    "ratingCount",
-    "price",
-    "pages",
-    "series",
-    "subtitle",
-    "genre",
-    "summary",
-    "intro",
-    "cover",
-    "language",
-    "imdb",
-    "awards",
-    "trackList",
-    "rawInfo",
-    "fetchError"
-  ]);
-  var VERSION_FIELDS = Object.freeze({
-    book: Object.freeze(["subjectId", "isbn", "publisherOrStudio", "year", "dateText", "edition", "binding", "author", "creators", "originalTitle"]),
-    movie: Object.freeze(["subjectId", "originalTitle", "title", "director", "year", "dateText", "countryOrRegion"]),
-    music: Object.freeze(["subjectId", "artist", "creators", "album", "title", "year", "dateText", "label", "publisherOrStudio", "medium", "discCount"])
-  });
-  function versionKey(item) {
-    const media = String(resolveItemMediaType(item) || "").toLowerCase();
-    const fields = VERSION_FIELDS[media] || [];
-    const parts = [];
-    for (const field of fields) {
-      const raw = item && item[field];
-      const value = Array.isArray(raw) ? raw.join("|") : String(raw === void 0 || raw === null ? "" : raw).trim();
-      if (value) parts.push(`${field}=${value.slice(0, 80)}`);
-    }
-    return parts.join(";");
-  }
-  function versionConflict(a, b) {
-    const media = String(resolveItemMediaType(a) || resolveItemMediaType(b) || "").toLowerCase();
-    const out = [];
-    for (const field of VERSION_FIELDS[media] || []) {
-      if (field === "subjectId") continue;
-      const x = String(a && a[field] || "").trim();
-      const y = String(b && b[field] || "").trim();
-      if (x && y && x !== y && !isVersionFieldCompatible(field, x, y)) out.push({ field, values: [x.slice(0, 80), y.slice(0, 80)] });
-    }
-    return out;
-  }
-  function isVersionFieldCompatible(field, a, b) {
-    if (field === "year" || field === "dateText") {
-      const ya = String(a).match(/\d{4}/);
-      const yb = String(b).match(/\d{4}/);
-      return !!(ya && yb && ya[0] === yb[0]);
-    }
-    return false;
-  }
-  function isEmpty(value) {
-    return value === void 0 || value === null || String(value).trim() === "";
-  }
-  function canMergeById(a, b) {
-    const idA = String(a && a.subjectId || "").trim();
-    const idB = String(b && b.subjectId || "").trim();
-    if (idA && idB) return idA === idB ? { ok: true } : { ok: false, reason: "different-subject-id", values: [idA, idB] };
-    const linkA = normalizeSubjectLink(a && a.link || "");
-    const linkB = normalizeSubjectLink(b && b.link || "");
-    if (linkA && linkB) return linkA === linkB ? { ok: true } : { ok: false, reason: "different-link", values: [linkA, linkB] };
-    if (!idA && !linkA) return { ok: false, reason: "missing-key-left" };
-    if (!idB && !linkB) return { ok: false, reason: "missing-key-right" };
-    return { ok: true };
-  }
-  function stampOf(item) {
-    return Date.parse(String(item && (item.updatedAt || item.timestamp || item.markedAt) || "")) || 0;
-  }
-  function metadataTrust(existing, incoming) {
-    const rankA = fetchStatusRank(existing && existing.fetchStatus);
-    const rankB = fetchStatusRank(incoming && incoming.fetchStatus);
-    if (rankA !== rankB) return rankB > rankA ? 1 : -1;
-    const tA = stampOf(existing);
-    const tB = stampOf(incoming);
-    if (tA !== tB) return tB > tA ? 1 : -1;
-    return 0;
-  }
-  function mergeSameIdItem(existing, incoming) {
-    const guard = canMergeById(existing, incoming);
-    if (!guard.ok) {
-      return {
-        item: existing,
-        rejected: true,
-        conflicts: [
-          {
-            kind: "merge-rejected",
-            media: String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase(),
-            subjectId: existing.subjectId || incoming.subjectId || "",
-            title: existing.title || incoming.title || "",
-            values: [existing.subjectId || existing.link || "(\u65E0ID)", incoming.subjectId || incoming.link || "(\u65E0ID)"],
-            decision: "kept-separate",
-            rule: guard.reason
-          }
-        ]
-      };
-    }
-    const media = String(resolveItemMediaType(existing) || resolveItemMediaType(incoming) || "").toLowerCase();
-    const conflicts = [];
-    const keepRank = fetchStatusRank(existing.fetchStatus);
-    const inRank = fetchStatusRank(incoming.fetchStatus);
-    const winner = inRank > keepRank ? incoming : existing;
-    const loser = winner === incoming ? existing : incoming;
-    const trust = metadataTrust(existing, incoming);
-    const merged = { ...loser, ...pruneEmpty(winner) };
-    merged.media = media || merged.media;
-    for (const violation of versionConflict(existing, incoming)) {
-      conflicts.push({
-        kind: "version",
-        media,
-        subjectId: merged.subjectId || "",
-        title: merged.title || "",
-        values: violation.values,
-        decision: String(existing[violation.field] ?? incoming[violation.field] ?? ""),
-        rule: "identity-keep-existing-needs-review",
-        field: violation.field
-      });
-    }
-    merged.fetchStatus = normalizeFetchStatus(winner.fetchStatus);
-    if (merged.fetchStatus === "completed") {
-      merged.fetchError = "";
-    } else {
-      merged.fetchError = winner.fetchError || loser.fetchError || merged.fetchError || "";
-    }
-    merged.fetchAttempts = Math.max(Number(existing.fetchAttempts) || 0, Number(incoming.fetchAttempts) || 0);
-    const rankA = statusRank(media, existing.status);
-    const rankB = statusRank(media, incoming.status);
-    const normA = normalizeCollectionStatus(media, existing.status);
-    const normB = normalizeCollectionStatus(media, incoming.status);
-    if (!normA.known && String(existing.status || "").trim()) {
-      conflicts.push({ kind: "status-unknown", media, subjectId: existing.subjectId || "", title: existing.title || "", values: [existing.status, ""], decision: existing.status, rule: "keep-as-is-unrecognized" });
-    }
-    if (!normB.known && String(incoming.status || "").trim()) {
-      conflicts.push({ kind: "status-unknown", media, subjectId: incoming.subjectId || "", title: incoming.title || "", values: ["", incoming.status], decision: incoming.status, rule: "keep-as-is-unrecognized" });
-    }
-    if (rankA >= 0 && rankB >= 0 && existing.status !== incoming.status) {
-      merged.status = rankB > rankA ? incoming.status : existing.status;
-      conflicts.push({
-        kind: "status",
-        media,
-        subjectId: existing.subjectId || incoming.subjectId || "",
-        title: existing.title || incoming.title || "",
-        values: [existing.status, incoming.status],
-        decision: merged.status,
-        rule: "terminal-status-wins"
-      });
-    } else if (rankB > rankA && !isEmpty(incoming.status)) {
-      merged.status = incoming.status;
-    } else if (isEmpty(merged.status)) {
-      merged.status = existing.status || incoming.status || "";
-    }
-    let history = [];
-    for (const h of [...asArray(existing.statusHistory), ...asArray(incoming.statusHistory)]) {
-      if (h && h.status && !history.some((x) => x.status === h.status)) history.push(h);
-    }
-    history = history.sort((x, y) => (stampFromString(x.seenAt) || 0) - (stampFromString(y.seenAt) || 0));
-    for (const st of [existing.status, incoming.status]) {
-      if (String(st || "").trim() && !history.some((h) => h.status === st)) history.push({ status: st, seenAt: existing.markedAt || incoming.markedAt || "" });
-    }
-    if (history.length) merged.statusHistory = history;
-    for (const field of USER_DATA_FIELDS) {
-      if (field === "status" || field === "statusHistory") continue;
-      const a = existing[field];
-      const b = incoming[field];
-      if (isEmpty(a) && !isEmpty(b)) {
-        merged[field] = b;
-        continue;
-      }
-      if (!isEmpty(a) && isEmpty(b)) {
-        merged[field] = a;
-        continue;
-      }
-      if (isEmpty(a) && isEmpty(b)) continue;
-      if (sameValue(a, b)) {
-        merged[field] = a;
-        continue;
-      }
-      if (field === "markedAt") {
-        const ta = Date.parse(String(a)) || Infinity;
-        const tb = Date.parse(String(b)) || Infinity;
-        merged[field] = tb < ta ? b : a;
-        conflicts.push({
-          kind: "markedAt",
-          media,
-          subjectId: merged.subjectId || "",
-          title: merged.title || "",
-          values: [a, b],
-          decision: merged[field],
-          rule: "earliest-mark-wins"
-        });
-        continue;
-      }
-      merged[field] = a;
-      conflicts.push({
-        kind: field,
-        media,
-        subjectId: merged.subjectId || "",
-        title: merged.title || "",
-        values: [a, b],
-        decision: a,
-        rule: "user-data-keep-existing-needs-review"
-      });
-    }
-    for (const field of IDENTITY_FIELDS) {
-      const a = existing[field];
-      const b = incoming[field];
-      if (isEmpty(a) && !isEmpty(b)) {
-        merged[field] = b;
-        conflicts.push({ kind: "identity", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: ["", b], decision: b, rule: "fill-empty" });
-        continue;
-      }
-      if (!isEmpty(a)) merged[field] = a;
-      if (isEmpty(merged[field])) merged[field] = winner[field] ?? "";
-    }
-    for (const field of DESCRIPTIVE_FIELDS) {
-      if (field === "fetchError") continue;
-      const a = existing[field];
-      const b = incoming[field];
-      if (isEmpty(a) && !isEmpty(b)) {
-        merged[field] = b;
-        continue;
-      }
-      if (!isEmpty(a) && isEmpty(b)) {
-        merged[field] = a;
-        continue;
-      }
-      if (isEmpty(a) && isEmpty(b)) continue;
-      if (sameValue(a, b)) {
-        merged[field] = a;
-        continue;
-      }
-      if (trust > 0) {
-        merged[field] = b;
-        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: b, rule: "fresher-more-credible-wins" });
-      } else if (trust < 0) {
-        merged[field] = a;
-        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "fresher-more-credible-wins" });
-      } else {
-        merged[field] = a;
-        conflicts.push({ kind: "metadata", field, media, subjectId: merged.subjectId || "", title: merged.title || "", values: [a, b], decision: a, rule: "equal-credibility-keep-existing-needs-review" });
-      }
-    }
-    if (isEmpty(merged.cover)) merged.cover = existing.cover || incoming.cover || "";
-    if (isEmpty(merged.link)) merged.link = existing.link || incoming.link || "";
-    if (merged.link) merged.link = String(merged.link).split("#")[0];
-    if (isEmpty(merged.title)) merged.title = existing.title || incoming.title || "";
-    const sources = [
-      ...asArray(existing.dedupeMergedFrom),
-      ...asArray(incoming.dedupeMergedFrom),
-      existing.source,
-      incoming.source
-    ].filter(Boolean);
-    merged.dedupeMergedFrom = [...new Set(sources)];
-    return { item: merged, conflicts, rejected: false };
-  }
-  function stampFromString(value) {
-    return Date.parse(String(value || "")) || 0;
-  }
-  function sameValue(a, b) {
-    if (Array.isArray(a) || Array.isArray(b)) {
-      return asArray(a).map(String).join("|") === asArray(b).map(String).join("|");
-    }
-    if (a && typeof a === "object") return JSON.stringify(a) === JSON.stringify(b);
-    return String(a).trim() === String(b).trim();
-  }
-  function asArray(v) {
-    return Array.isArray(v) ? v : v ? [v] : [];
-  }
-  function pruneEmpty(obj) {
-    const out = {};
-    for (const [k, v] of Object.entries(obj || {})) if (!isEmpty(v)) out[k] = v;
-    return out;
-  }
-  function dedupeItems(items) {
-    const byKey = /* @__PURE__ */ new Map();
-    const anon = [];
-    const conflicts = [];
-    const mergeTally = /* @__PURE__ */ new Map();
-    let mergedCount = 0;
-    for (const raw of items || []) {
-      if (!raw) continue;
-      const item = { ...raw };
-      if (!item.subjectId && item.link) {
-        const id = subjectIdFromLink(item.link);
-        if (id) item.subjectId = id;
-      }
-      const key = dedupeKey(item);
-      if (!key) {
-        anon.push(item);
-        continue;
-      }
-      if (!byKey.has(key)) {
-        byKey.set(key, item);
-        continue;
-      }
-      const prev = byKey.get(key);
-      const { item: merged, conflicts: c } = mergeSameIdItem(prev, item);
-      byKey.set(key, merged);
-      conflicts.push(...c);
-      mergedCount += 1;
-      const tally = mergeTally.get(key) || { count: 1, media: "", title: "", subjectId: "", statuses: [], sources: [] };
-      tally.count += 1;
-      tally.media = merged.media || tally.media;
-      tally.title = merged.title || tally.title;
-      tally.subjectId = merged.subjectId || tally.subjectId;
-      tally.statuses.push(prev.status, item.status);
-      tally.sources.push(...merged.dedupeMergedFrom || []);
-      tally.versionKey = versionKey(merged);
-      mergeTally.set(key, tally);
-    }
-    const kept = [...byKey.values(), ...anon];
-    const titleGroups = /* @__PURE__ */ new Map();
-    for (const item of kept) {
-      const t = normalizeTitle(item.title);
-      if (!t) continue;
-      const media = String(resolveItemMediaType(item) || "").toLowerCase();
-      const gk = `${media}|${t}`;
-      if (!titleGroups.has(gk)) titleGroups.set(gk, []);
-      titleGroups.get(gk).push(item);
-    }
-    const sameTitleGroups = [...titleGroups.values()].filter((g) => g.length > 1).map((g) => ({
-      media: String(resolveItemMediaType(g[0]) || "").toLowerCase(),
-      title: g[0].title,
-      subjectIds: g.map((x) => x.subjectId || "(\u65E0ID)"),
-      links: g.map((x) => x.link || ""),
-      statuses: g.map((x) => x.status || ""),
-      fetchStatuses: g.map((x) => normalizeFetchStatus(x.fetchStatus)),
-      markedAt: g.map((x) => x.markedAt || ""),
-      action: "kept-separate",
-      reason: "Subject ID \u4E0D\u540C\uFF1A\u53EF\u80FD\u662F\u4E0D\u540C\u7248\u672C/\u8BD1\u540D\uFF0C\u811A\u672C\u4E0D\u6309\u6807\u9898\u731C\u6D4B\u5408\u5E76"
-    }));
-    const statusViolations = [];
-    for (const item of kept) {
-      const media = String(resolveItemMediaType(item) || "").toLowerCase();
-      if (!isStatusValidForMedia(media, item.status)) {
-        statusViolations.push({
-          media,
-          subjectId: item.subjectId || "",
-          title: item.title || "",
-          status: item.status,
-          // 报告只列标准状态词（别名不算"允许值"，否则清单看不懂）
-          allowed: statusLabelsOf(media)
-        });
-      }
-    }
-    const mergedGroups = [...mergeTally.entries()].map(([key, t]) => ({
-      key,
-      subjectId: t.subjectId,
-      title: t.title,
-      media: t.media,
-      mergedTimes: t.count - 1,
-      sources: [...new Set(t.sources.filter(Boolean))],
-      seenStatuses: [...new Set(t.statuses.filter(Boolean))],
-      status: t.statuses[t.statuses.length - 1] || "",
-      fetchStatus: normalizeFetchStatus(byKey.get(key) && byKey.get(key).fetchStatus)
-    }));
-    return {
-      items: kept,
-      report: {
-        inputCount: (items || []).length,
-        outputCount: kept.length,
-        mergedCount,
-        mergedGroups,
-        conflicts,
-        sameTitleGroups,
-        statusViolations,
-        unkeyedKept: anon.length
-      }
-    };
-  }
-  function renderDedupeReport(report, options = {}) {
-    const lines = [];
-    lines.push(`# \u53BB\u91CD\u4E0E\u51B2\u7A81\u5904\u7406\u62A5\u544A \xB7 ${options.scope || "\u672C\u6B21\u5BFC\u51FA"}`);
-    lines.push("");
-    lines.push("- \u552F\u4E00\u952E\uFF1A`\u5A92\u4F53\u7C7B\u578B + Subject ID`\uFF08\u65E0 ID \u65F6\u9000\u5230\u89C4\u8303\u5316\u7684\u8C46\u74E3\u94FE\u63A5\uFF09\uFF1B**\u6807\u9898\u6C38\u4E0D\u53C2\u4E0E\u5408\u5E76**\u3002");
-    lines.push('- \u7528\u6237\u6570\u636E\uFF08\u6211\u7684\u8BC4\u5206 / \u6211\u7684\u7B80\u8BC4 / \u6807\u8BB0\u65E5\u671F / \u6807\u7B7E\uFF09\u5728\u4EFB\u4F55\u5408\u5E76\u91CC\u90FD\u4E0D\u4F1A\u88AB\u7A7A\u503C\u8986\u76D6\uFF0C\u4E5F\u4E0D\u4F1A\u88AB"\u66F4\u65B0\u7684\u4E00\u6B21\u6293\u53D6"\u6539\u5199\uFF1B\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u4E00\u81F4\u65F6\u4FDD\u7559\u65E2\u6709\u503C\u5E76\u5217\u5165\u300C\u5F85\u4EBA\u5DE5\u88C1\u5B9A\u300D\u3002');
-    lines.push("- \u8EAB\u4EFD/\u7248\u672C\u5B57\u6BB5\uFF08ISBN / \u51FA\u7248\u793E / \u88C5\u5E27 / \u7248\u6B21 / \u539F\u4F5C\u540D / \u5E74\u4EFD / \u4ECB\u8D28 / \u5531\u7247\u6570\uFF09\u53EA\u586B\u7A7A\u3001\u4E0D\u8986\u76D6\uFF1A\u540C\u4E00\u6761\u76EE\u4E24\u4FA7\u6253\u67B6\uFF0C\u901A\u5E38\u662F\u89E3\u6790\u4E32\u4E86\u6761\u76EE\uFF0C\u5B81\u53EF\u7559\u65E7\u503C\u4E5F\u8981\u62A5\u8B66\u3002");
-    lines.push("- \u63CF\u8FF0\u6027\u5143\u6570\u636E\uFF08\u7B80\u4ECB / \u8C46\u74E3\u8BC4\u5206 / \u5C01\u9762 / \u5BFC\u6F14\u4E3B\u6F14 / \u7C7B\u578B\u2026\uFF09\u5141\u8BB8\u88AB**\u66F4\u53EF\u4FE1\u7684\u4E00\u6B21\u6293\u53D6**\u4FEE\u6B63\uFF1A\u6293\u53D6\u72B6\u6001\u66F4\u9AD8\u3001\u6216\u540C\u7EA7\u4F46\u65F6\u95F4\u66F4\u65B0\u7684\u4E00\u65B9\u80DC\u51FA\uFF0C\u6BCF\u6B21\u8986\u76D6\u90FD\u8BB0\u8FDB\u4E0B\u8868\u3002");
-    lines.push("");
-    lines.push(
-      `\u8F93\u5165 ${report.inputCount} \u6761 \u2192 \u8F93\u51FA ${report.outputCount} \u6761\uFF1B\u540C ID \u5408\u5E76 ${report.mergedCount} \u6B21\uFF1B\u540C\u540D\u4E0D\u540C ID \u4FDD\u7559 ${report.sameTitleGroups.length} \u7EC4\uFF1B\u5F85\u4EBA\u5DE5\u88C1\u5B9A ${report.conflicts.length} \u9879\uFF1B\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3 ${report.statusViolations.length} \u6761\uFF1B\u65E0 ID \u65E0\u94FE\u63A5\uFF08\u539F\u6837\u4FDD\u7559\uFF09${report.unkeyedKept} \u6761\u3002`
-    );
-    lines.push("");
-    if (report.mergedGroups.length) {
-      lines.push("## \u5DF2\u5408\u5E76\u7684\u540C ID \u6761\u76EE");
-      lines.push("");
-      lines.push("| \u5A92\u4F53 | Subject ID | \u6807\u9898 | \u5408\u5E76\u6B21\u6570 | \u89C1\u8FC7\u7684\u72B6\u6001 | \u7ED3\u679C\u72B6\u6001 | \u6293\u53D6\u72B6\u6001 | \u7248\u672C\u6307\u7EB9 |");
-      lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
-      for (const g of report.mergedGroups) {
-        lines.push(
-          `| ${g.media} | ${g.subjectId} | ${cell(g.title)} | ${g.mergedTimes} | ${(g.seenStatuses || []).join(" / ") || "\u2014"} | ${cell(g.status)} | ${g.fetchStatus} | ${cell(g.versionKey)} |`
-        );
-      }
-      lines.push("");
-    }
-    if (report.conflicts.length) {
-      lines.push("## \u5F85\u4EBA\u5DE5\u88C1\u5B9A\uFF08\u4E24\u8FB9\u90FD\u6709\u503C\u4E14\u4E0D\u540C\uFF09");
-      lines.push("");
-      lines.push("| \u5B57\u6BB5 | \u5A92\u4F53 | \u6807\u9898 | \u51B2\u7A81\u503C | \u672C\u6B21\u91C7\u7528 | \u89C4\u5219 |");
-      lines.push("| --- | --- | --- | --- | --- | --- |");
-      for (const c of report.conflicts) {
-        lines.push(
-          `| ${c.kind} | ${c.media} | ${cell(c.title)} | ${cell((c.values || []).join(" \u2194 "))} | ${cell(String(c.decision ?? ""))} | ${c.rule} |`
-        );
-      }
-      lines.push("");
-    }
-    if (report.sameTitleGroups.length) {
-      lines.push("## \u540C\u540D\u4F46 Subject ID \u4E0D\u540C\uFF08**\u6309\u8BBE\u8BA1\u4FDD\u7559\u591A\u6761**\uFF09");
-      lines.push("");
-      lines.push("| \u5A92\u4F53 | \u6807\u9898 | Subject ID | \u72B6\u6001 | \u5904\u7406\uFF08\u4E3A\u4EC0\u4E48\u7559\u591A\u6761\uFF09 |");
-      lines.push("| --- | --- | --- | --- | --- |");
-      for (const g of report.sameTitleGroups) {
-        lines.push(
-          `| ${g.media} | ${cell(g.title)} | ${g.subjectIds.join(" / ")} | ${(g.statuses || []).join(" / ")} | ${g.action}\uFF1A${cell(g.reason)} |`
-        );
-      }
-      lines.push("");
-      lines.push("\u8C46\u74E3\u4E0A\u540C\u540D\u6761\u76EE\u5F80\u5F80\u662F\u4E0D\u540C\u7248\u672C\uFF08\u7CBE\u88C5/\u5E73\u88C5/\u4E0D\u540C\u5E74\u4EE3\u8868\u8FF0/\u4E0D\u540C\u8BD1\u540D\uFF09\u3002\u811A\u672C\u4E0D\u4F1A\u66FF\u4F60\u731C\uFF0C\u786E\u8BA4\u662F\u540C\u4E00\u90E8\u4F5C\u54C1\u8BF7\u5728 Notion \u91CC\u624B\u52A8\u5408\u5E76\uFF0C\u6216\u544A\u8BC9\u6211\u6309\u4F60\u7684\u89C4\u5219\u52A0\u4E00\u6761\u767D\u540D\u5355\u3002");
-      lines.push("");
-    }
-    if (report.statusViolations.length) {
-      lines.push("## \u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\uFF08\u72B6\u6001\u8BCD\u4E0D\u5C5E\u4E8E\u8BE5\u5A92\u4F53\uFF0C\u5DF2\u539F\u6837\u4FDD\u7559\u5E76\u5217\u51FA\uFF09");
-      lines.push("");
-      for (const v of report.statusViolations) {
-        lines.push(`- ${v.media}\xB7${cell(v.title)}\uFF08${v.subjectId}\uFF09\u72B6\u6001\u300C${v.status}\u300D\u4E0D\u5728 ${v.allowed.join("/")} \u4E4B\u5185`);
-      }
-      lines.push("");
-    }
-    if (!report.mergedGroups.length && !report.conflicts.length && !report.sameTitleGroups.length && !report.statusViolations.length) {
-      lines.push("\u672C\u6B21\u672A\u53D1\u73B0\u91CD\u590D\u3001\u51B2\u7A81\u6216\u8DE8\u5A92\u4F53\u72B6\u6001\u6C61\u67D3\u3002");
-    }
-    return lines.join("\n");
-  }
-  function cell(text) {
-    return String(text === void 0 || text === null ? "" : text).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
   }
 
   // src/diagnostic-privacy.mjs
@@ -13623,6 +13890,46 @@ ${lines.join("\n")}${plan.warnings.length ? `
           </div>
         `;
         const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
+        const baselineWrap = document.createElement("div");
+        baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
+        baselineWrap.setAttribute("data-dbx-incremental-wrap", "1");
+        baselineWrap.innerHTML = `
+          <label style="font-weight:600;color:#444;">\u589E\u91CF\u540C\u6B65\uFF08\u53EF\u9009\uFF1A\u5BFC\u5165\u4E0A\u6B21\u5BFC\u51FA\u7684 JSON \u5907\u4EFD\uFF09</label>
+          <input type="file" id="dbx-unified-baseline-file" accept=".json,application/json" style="font-size:11px;">
+          <div id="dbx-unified-baseline-status" style="font-size:11px;color:#666;">\u672A\u5BFC\u5165\u57FA\u7EBF\uFF08\u6309\u5168\u91CF/\u65F6\u95F4\u8303\u56F4\u6293\u53D6\uFF09</div>
+        `;
+        advancedDetails.querySelector("div").appendChild(baselineWrap);
+        const baselineFileInput = baselineWrap.querySelector("#dbx-unified-baseline-file");
+        const baselineStatusEl = baselineWrap.querySelector("#dbx-unified-baseline-status");
+        let selectedBaselineItems = null;
+        if (baselineFileInput) {
+          baselineFileInput.addEventListener("change", () => {
+            const file = baselineFileInput.files && baselineFileInput.files[0];
+            if (!file) {
+              selectedBaselineItems = null;
+              if (baselineStatusEl) baselineStatusEl.textContent = "\u672A\u5BFC\u5165\u57FA\u7EBF\uFF08\u6309\u5168\u91CF/\u65F6\u95F4\u8303\u56F4\u6293\u53D6\uFF09";
+              return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+              const parsed = parseBaselineJson(String(reader.result || ""));
+              if (!parsed.ok) {
+                selectedBaselineItems = null;
+                if (baselineStatusEl) {
+                  baselineStatusEl.style.color = "#c0392b";
+                  baselineStatusEl.textContent = `\u57FA\u7EBF\u65E0\u6548\uFF1A${parsed.error}`;
+                }
+                return;
+              }
+              selectedBaselineItems = parsed.items;
+              if (baselineStatusEl) {
+                baselineStatusEl.style.color = "#1b7f4b";
+                baselineStatusEl.textContent = `\u5DF2\u8F7D\u5165 ${parsed.count} \u6761\u5386\u53F2\u57FA\u7EBF\uFF1A\u9047\u5230\u6574\u9875\u672A\u53D8\u5316\u5C06\u81EA\u52A8\u65E9\u505C\uFF0C\u5E76\u4FDD\u7559\u5DF2\u6709\u8BE6\u60C5\u9875\u6570\u636E\u3002`;
+              }
+            };
+            reader.readAsText(file, "utf-8");
+          });
+        }
         const readSelection = () => {
           const statuses = {};
           const include = {};
@@ -13781,6 +14088,11 @@ ${lines.join("\n")}`;
               return;
             }
             const { statuses, include, formats } = renderSummary();
+            if (Array.isArray(selectedBaselineItems) && selectedBaselineItems.length) {
+              setPendingBaselineItems(selectedBaselineItems);
+            } else {
+              setPendingBaselineItems(null);
+            }
             resolve({
               include,
               statuses,
@@ -13948,6 +14260,15 @@ ${lines.join("\n")}`;
     }
     const PENDING_SCOPE_KEY = "douban_backup_pending_scope";
     const PENDING_SCOPE_VERSION = 1;
+    let pendingBaselineItems = null;
+    function setPendingBaselineItems(items) {
+      pendingBaselineItems = Array.isArray(items) && items.length ? items : null;
+    }
+    function takePendingBaselineItems() {
+      const items = pendingBaselineItems;
+      pendingBaselineItems = null;
+      return items;
+    }
     const PENDING_SCOPE_TTL_MS = 15 * 60 * 1e3;
     function savePendingBackupScope(scope) {
       try {
@@ -14115,6 +14436,8 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
           tone: "active"
         });
       };
+      const baselineItems = repackOnly ? null : takePendingBaselineItems();
+      const baselineIndex = baselineItems && baselineItems.length ? buildBaselineIndex(baselineItems) : null;
       if (!repackOnly) updateBackupVisualProgress("\u6B63\u5728\u51C6\u5907\u5168\u91CF\u5907\u4EFD");
       for (const task of repackOnly ? [] : tasks) {
         if (task.status === "skipped" || task.status === "done") continue;
@@ -14128,6 +14451,7 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
         let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
         const visited = /* @__PURE__ */ new Set();
         const rawPages = [];
+        let incrementalStreak = 0;
         visited.add(url);
         while (true) {
           if (runToken.cancelled) {
@@ -14194,6 +14518,21 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
               break;
             }
           }
+          if (baselineIndex && baselineIndex.size > 0 && Array.isArray(parsed.items)) {
+            const incDecision = decideIncrementalStop({
+              pageItems: parsed.items,
+              baselineIndex,
+              consecutiveUnchangedPages: incrementalStreak,
+              requiredUnchangedPages: 1,
+              enabled: true
+            });
+            incrementalStreak = incDecision.consecutiveUnchangedPages;
+            if (incDecision.stop) {
+              task.stoppedBy = `incremental:${incDecision.reason}`;
+              settleBackupTask(task);
+              break;
+            }
+          }
           const decision = nextBackupPage({
             task,
             nextHref: getRawNextPageHref(doc),
@@ -14214,6 +14553,12 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         updateBackupVisualProgress(`\u5DF2\u5B8C\u6210\uFF1A${task.label}`);
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         if (abortAll) break;
+      }
+      if (baselineIndex && baselineIndex.size > 0 && !repackOnly) {
+        const synced = mergeBaselineItems(state.items, baselineIndex);
+        state.items = synced.items;
+        state.backup.incremental = synced.stats;
+        saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
       }
       let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
