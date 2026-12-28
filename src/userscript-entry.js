@@ -76,6 +76,12 @@ import {
   extractListItemTags,
   extractListItemVisibility,
 } from './text-encoding.mjs';
+import {
+  parseBaselineJson,
+  buildBaselineIndex,
+  decideIncrementalStop,
+  mergeBaselineItems,
+} from './incremental-sync.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -4645,6 +4651,48 @@ import {
         `;
         const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
 
+        // 增量同步：可选导入上次 JSON 备份作为基线，仅存内存（不占用 localStorage 配额）
+        const baselineWrap = document.createElement("div");
+        baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
+        baselineWrap.setAttribute("data-dbx-incremental-wrap", "1");
+        baselineWrap.innerHTML = `
+          <label style="font-weight:600;color:#444;">增量同步（可选：导入上次导出的 JSON 备份）</label>
+          <input type="file" id="dbx-unified-baseline-file" accept=".json,application/json" style="font-size:11px;">
+          <div id="dbx-unified-baseline-status" style="font-size:11px;color:#666;">未导入基线（按全量/时间范围抓取）</div>
+        `;
+        advancedDetails.querySelector("div").appendChild(baselineWrap);
+        const baselineFileInput = baselineWrap.querySelector("#dbx-unified-baseline-file");
+        const baselineStatusEl = baselineWrap.querySelector("#dbx-unified-baseline-status");
+        let selectedBaselineItems = null;
+        if (baselineFileInput) {
+          baselineFileInput.addEventListener("change", () => {
+            const file = baselineFileInput.files && baselineFileInput.files[0];
+            if (!file) {
+              selectedBaselineItems = null;
+              if (baselineStatusEl) baselineStatusEl.textContent = "未导入基线（按全量/时间范围抓取）";
+              return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+              const parsed = parseBaselineJson(String(reader.result || ""));
+              if (!parsed.ok) {
+                selectedBaselineItems = null;
+                if (baselineStatusEl) {
+                  baselineStatusEl.style.color = "#c0392b";
+                  baselineStatusEl.textContent = `基线无效：${parsed.error}`;
+                }
+                return;
+              }
+              selectedBaselineItems = parsed.items;
+              if (baselineStatusEl) {
+                baselineStatusEl.style.color = "#1b7f4b";
+                baselineStatusEl.textContent = `已载入 ${parsed.count} 条历史基线：遇到整页未变化将自动早停，并保留已有详情页数据。`;
+              }
+            };
+            reader.readAsText(file, "utf-8");
+          });
+        }
+
         const readSelection = () => {
           const statuses = {};
           const include = {};
@@ -4810,6 +4858,11 @@ import {
               return;
             }
             const { statuses, include, formats } = renderSummary();
+            if (Array.isArray(selectedBaselineItems) && selectedBaselineItems.length) {
+              setPendingBaselineItems(selectedBaselineItems);
+            } else {
+              setPendingBaselineItems(null);
+            }
             resolve({
               include,
               statuses,
@@ -4987,6 +5040,15 @@ import {
     }
     const PENDING_SCOPE_KEY = "douban_backup_pending_scope";
     const PENDING_SCOPE_VERSION = 1;
+    let pendingBaselineItems = null;
+    function setPendingBaselineItems(items) {
+      pendingBaselineItems = Array.isArray(items) && items.length ? items : null;
+    }
+    function takePendingBaselineItems() {
+      const items = pendingBaselineItems;
+      pendingBaselineItems = null;
+      return items;
+    }
     // 只给"刚刚在预览框里点过开始"这一轮用。超过 15 分钟就当没发生过：
     // 用户可能关掉标签页、跳转被拦、或者第二天重新打开豆瓣——那时他要的范围
     // 与昨天确认的那份没有任何关系，静默沿用旧范围比多问一次危险得多。
@@ -5194,6 +5256,8 @@ import {
           tone: "active",
         });
       };
+      const baselineItems = repackOnly ? null : takePendingBaselineItems();
+      const baselineIndex = baselineItems && baselineItems.length ? buildBaselineIndex(baselineItems) : null;
       if (!repackOnly) updateBackupVisualProgress("\u6B63\u5728\u51C6\u5907\u5168\u91CF\u5907\u4EFD");
       for (const task of repackOnly ? [] : tasks) {
         if (task.status === "skipped" || task.status === "done") continue;
@@ -5208,6 +5272,7 @@ import {
         let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
         const visited = new Set();
         const rawPages = [];
+        let incrementalStreak = 0;
         visited.add(url);
         while (true) {
           if (runToken.cancelled) { abortAll = "用户停止"; break; }
@@ -5275,6 +5340,23 @@ import {
               break;
             }
           }
+          if (baselineIndex && baselineIndex.size > 0) {
+            const pageForInc = Array.isArray(parsed.rawItems) ? parsed.rawItems : parsed.items;
+            const incDecision = decideIncrementalStop({
+              pageItems: pageForInc,
+              baselineIndex,
+              consecutiveUnchangedPages: incrementalStreak,
+              requiredUnchangedPages: 1,
+              enabled: true,
+            });
+            incrementalStreak = incDecision.consecutiveUnchangedPages;
+            if (incDecision.stop) {
+              task.stoppedBy = `incremental:${incDecision.reason}`;
+              setOverlayStatus(`${task.label}：增量早停（整页 ${incDecision.stats.total} 条均未变化），跳过后续翻页`);
+              settleBackupTask(task);
+              break;
+            }
+          }
           const decision = nextBackupPage({
             task,
             nextHref: getRawNextPageHref(doc),
@@ -5297,6 +5379,19 @@ import {
         // 风控/取消之后**不许再去抓后面的类别**：继续抓只会加深封禁，
         // 而且每一类都会再撞一次墙，把"部分备份"拖成"整轮卡死"
         if (abortAll) break;
+      }
+
+      // 若本轮启用了增量基线，先将本次抓到的条目与基线融合：
+      //   1. 保留已完成详情页元数据（避免重复请求详情页）；
+      //   2. 未再翻到的基线旧条目完整带入本次导出包。
+      if (baselineIndex && baselineIndex.size > 0 && !repackOnly) {
+        const synced = mergeBaselineItems(state.items, baselineIndex);
+        state.items = synced.items;
+        state.backup.incremental = synced.stats;
+        setOverlayStatus(
+          `增量同步已合并：新增 ${synced.stats.added} / 变更 ${synced.stats.updated} / 未变 ${synced.stats.unchanged} / 沿用基线 ${synced.stats.carriedOver}`
+        );
+        saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
       }
 
       // 详情页补抓（可选）：复用同一个闸门与令牌，不新建并发系统
