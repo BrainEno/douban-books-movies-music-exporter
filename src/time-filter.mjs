@@ -40,6 +40,7 @@ const CN_OFFSET_MS = 8 * 3600 * 1000;
  * @returns {string|null} 无法识别时返回 null（调用方必须显式处理"没有时间"）
  */
 export function toCivilDateCn(value) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return value.trim();
   const ms = toMillis(value);
   if (ms === null) return null;
   const cn = new Date(ms + CN_OFFSET_MS);
@@ -197,7 +198,7 @@ export function createDateFilter(spec = {}, options = {}) {
 
   function decide(item) {
     if (!active) return { in: true, reason: 'all' };
-    const iso = item && (item.publishedAt || item.date || item.time);
+    const iso = item && (item.publishedAt || item.markedAt || item.date || item.time);
     const day = toCivilDateCn(iso);
     if (!day) {
       stats.undated += 1;
@@ -275,13 +276,14 @@ export function decideStopPaging(input = {}) {
       return { stop: false, reason: 'empty-page', evidence: `倒数第 ${tail.length - i} 页为空` };
     }
     for (const it of items) {
-      if (!it.publishedAt) {
+      const rawTime = it && (it.publishedAt || it.markedAt);
+      if (!rawTime) {
         return { stop: false, reason: 'undated-item-present', evidence: `第 ${i + 1} 页含无时间条目` };
       }
       if (it.fetchStatus === 'failed') {
         return { stop: false, reason: 'failed-item-present', evidence: `第 ${i + 1} 页含抓取失败条目` };
       }
-      const day = toCivilDateCn(it.publishedAt);
+      const day = toCivilDateCn(rawTime);
       if (day === null) return { stop: false, reason: 'undated-item-present' };
       if (day >= filter.fromDay) {
         return { stop: false, reason: 'newer-item-present', evidence: `${day} >= ${filter.fromDay}` };

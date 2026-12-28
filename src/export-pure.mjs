@@ -1,4 +1,5 @@
 // 豆瓣书影音导出工具 - 纯逻辑模块
+import { cleanDoubanText, hasMojibakePattern } from './text-encoding.mjs';
 // 所有函数均不依赖浏览器 DOM / GM_xmlhttpRequest / localStorage，
 // 可直接在 Node.js 中导入测试，不需要复制生产代码。
 
@@ -41,18 +42,17 @@ export function detectEncodingIssues(text) {
   const str = String(text || '');
   const hasReplacement = /\uFFFD/.test(str);
   const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
+  const hasMojibake = hasMojibakePattern(str);
   return {
-    hasIssues: hasReplacement || hasControl,
+    hasIssues: hasReplacement || hasControl || hasMojibake,
     hasReplacementChar: hasReplacement,
     hasControlChar: hasControl,
+    hasMojibakePattern: hasMojibake,
   };
 }
 
 export function normalizeText(text) {
-  return String(text || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return cleanDoubanText(text);
 }
 
 /**
@@ -1053,4 +1053,269 @@ export function sortItemsForArchive(items) {
       'zh'
     );
   });
+}
+
+
+// ============================================================
+// 按媒体分表的专属表格 Schema（CSV & Excel 共用）
+//
+// 解决用户痛点：电影、书籍、音乐、日记、广播不再共用一张 30+ 列的混合大表，
+// 每种类型都有自己干净的中文表头，零跨媒体空列污染，技术诊断列默认收起。
+// 保留 legacyBilingualHeaders 选项供需要旧版双语表头的脚本兼容。
+// ============================================================
+
+export const MEDIA_SHEET_NAMES = Object.freeze({
+  book: '书籍',
+  movie: '电影',
+  music: '音乐',
+  note: '日记',
+  broadcast: '广播',
+});
+
+const TABLE_TECHNICAL_COLUMNS = Object.freeze([
+  { id: 'subjectId', label: '条目ID', spreadsheetKey: 'subjectId', technical: true },
+  { id: 'fetchStatus', label: '抓取状态', spreadsheetKey: 'fetchStatus', technical: true },
+  { id: 'fetchError', label: '抓取错误', spreadsheetKey: 'fetchError', technical: true },
+  { id: 'encodingStatus', label: '编码状态', spreadsheetKey: 'encodingStatus', technical: true },
+  { id: 'rawInfo', label: '原始信息', spreadsheetKey: 'rawInfo', technical: true },
+]);
+
+export const PER_MEDIA_TABLE_SCHEMAS = Object.freeze({
+  book: Object.freeze([
+    { id: 'title', label: '书名', spreadsheetKey: 'title' },
+    { id: 'author', label: '作者', spreadsheetKey: 'author' },
+    { id: 'status', label: '阅读状态', spreadsheetKey: 'status' },
+    { id: 'myRating', label: '我的评分', spreadsheetKey: 'myRating' },
+    { id: 'doubanRating', label: '豆瓣评分', spreadsheetKey: 'doubanRating' },
+    { id: 'markedAt', label: '标记日期', spreadsheetKey: 'markedAt' },
+    { id: 'comment', label: '简评', spreadsheetKey: 'comment' },
+    { id: 'publisherOrStudio', label: '出版社', spreadsheetKey: 'publisherOrStudio' },
+    { id: 'dateText', label: '出版日期', spreadsheetKey: 'dateText' },
+    { id: 'year', label: '出版年份', spreadsheetKey: 'year' },
+    { id: 'identifier', label: 'ISBN', spreadsheetKey: 'identifier' },
+    { id: 'price', label: '定价', spreadsheetKey: 'price' },
+    { id: 'originalTitle', label: '原作名', spreadsheetKey: 'originalTitle' },
+    { id: 'binding', label: '装帧', spreadsheetKey: 'binding' },
+    { id: 'pages', label: '页数', spreadsheetKey: 'pages' },
+    { id: 'series', label: '丛书', spreadsheetKey: 'series' },
+    { id: 'edition', label: '版次', spreadsheetKey: 'edition' },
+    { id: 'summary', label: '内容简介', spreadsheetKey: 'summary' },
+    { id: 'cover', label: '封面链接', spreadsheetKey: 'cover' },
+    { id: 'link', label: '豆瓣链接', spreadsheetKey: 'link' },
+    ...TABLE_TECHNICAL_COLUMNS,
+  ]),
+  movie: Object.freeze([
+    { id: 'title', label: '片名', spreadsheetKey: 'title' },
+    { id: 'director', label: '导演', spreadsheetKey: 'director' },
+    { id: 'writers', label: '编剧', spreadsheetKey: 'writers' },
+    { id: 'casts', label: '主演', spreadsheetKey: 'casts' },
+    { id: 'status', label: '观看状态', spreadsheetKey: 'status' },
+    { id: 'myRating', label: '我的评分', spreadsheetKey: 'myRating' },
+    { id: 'doubanRating', label: '豆瓣评分', spreadsheetKey: 'doubanRating' },
+    { id: 'markedAt', label: '标记日期', spreadsheetKey: 'markedAt' },
+    { id: 'comment', label: '简评', spreadsheetKey: 'comment' },
+    { id: 'genre', label: '类型', spreadsheetKey: 'genre' },
+    { id: 'countryOrRegion', label: '制片国家/地区', spreadsheetKey: 'countryOrRegion' },
+    { id: 'language', label: '语言', spreadsheetKey: 'language' },
+    { id: 'dateText', label: '上映日期', spreadsheetKey: 'dateText' },
+    { id: 'year', label: '上映年份', spreadsheetKey: 'year' },
+    { id: 'imdb', label: 'IMDb', spreadsheetKey: 'imdb' },
+    { id: 'summary', label: '剧情简介', spreadsheetKey: 'summary' },
+    { id: 'cover', label: '海报链接', spreadsheetKey: 'cover' },
+    { id: 'link', label: '豆瓣链接', spreadsheetKey: 'link' },
+    ...TABLE_TECHNICAL_COLUMNS,
+  ]),
+  music: Object.freeze([
+    { id: 'title', label: '专辑名', spreadsheetKey: 'title' },
+    { id: 'creators', label: '表演者', spreadsheetKey: 'creators' },
+    { id: 'status', label: '收听状态', spreadsheetKey: 'status' },
+    { id: 'myRating', label: '我的评分', spreadsheetKey: 'myRating' },
+    { id: 'doubanRating', label: '豆瓣评分', spreadsheetKey: 'doubanRating' },
+    { id: 'markedAt', label: '标记日期', spreadsheetKey: 'markedAt' },
+    { id: 'comment', label: '简评', spreadsheetKey: 'comment' },
+    { id: 'genre', label: '流派', spreadsheetKey: 'genre' },
+    { id: 'publisherOrStudio', label: '发行厂牌', spreadsheetKey: 'publisherOrStudio' },
+    { id: 'dateText', label: '发行日期', spreadsheetKey: 'dateText' },
+    { id: 'year', label: '发行年份', spreadsheetKey: 'year' },
+    { id: 'medium', label: '介质', spreadsheetKey: 'medium' },
+    { id: 'discCount', label: '唱片数', spreadsheetKey: 'discCount' },
+    { id: 'identifier', label: '条形码', spreadsheetKey: 'identifier' },
+    { id: 'price', label: '定价', spreadsheetKey: 'price' },
+    { id: 'countryOrRegion', label: '唱片地区', spreadsheetKey: 'countryOrRegion' },
+    { id: 'summary', label: '专辑简介', spreadsheetKey: 'summary' },
+    { id: 'cover', label: '封面链接', spreadsheetKey: 'cover' },
+    { id: 'link', label: '豆瓣链接', spreadsheetKey: 'link' },
+    ...TABLE_TECHNICAL_COLUMNS,
+  ]),
+  note: Object.freeze([
+    { id: 'title', label: '标题', spreadsheetKey: 'title' },
+    { id: 'publishedAt', label: '发布时间', spreadsheetKey: 'publishedAt' },
+    { id: 'tags', label: '标签', spreadsheetKey: 'tags' },
+    { id: 'bodyMarkdown', label: '正文', spreadsheetKey: 'bodyMarkdown' },
+    { id: 'author', label: '作者', spreadsheetKey: 'author' },
+    { id: 'images', label: '图片链接', spreadsheetKey: 'images' },
+    { id: 'videos', label: '视频链接', spreadsheetKey: 'videos' },
+    { id: 'embeddedLinks', label: '关联条目', spreadsheetKey: 'embeddedLinks' },
+    { id: 'link', label: '豆瓣链接', spreadsheetKey: 'link' },
+    ...TABLE_TECHNICAL_COLUMNS,
+  ]),
+  broadcast: Object.freeze([
+    { id: 'publishedAt', label: '发布时间', spreadsheetKey: 'publishedAt' },
+    { id: 'activityLabel', label: '动态类型', spreadsheetKey: 'activityLabel' },
+    { id: 'bodyMarkdown', label: '广播内容', spreadsheetKey: 'bodyMarkdown' },
+    { id: 'subjectRef', label: '关联条目', spreadsheetKey: 'subjectRef' },
+    { id: 'repost', label: '转播来源', spreadsheetKey: 'repost' },
+    { id: 'images', label: '图片链接', spreadsheetKey: 'images' },
+    { id: 'videos', label: '视频链接', spreadsheetKey: 'videos' },
+    { id: 'embeddedLinks', label: '内嵌链接', spreadsheetKey: 'embeddedLinks' },
+    { id: 'visibility', label: '可见性', spreadsheetKey: 'visibility' },
+    { id: 'broadcastId', label: '广播ID', spreadsheetKey: 'broadcastId' },
+    { id: 'link', label: '豆瓣链接', spreadsheetKey: 'link' },
+    ...TABLE_TECHNICAL_COLUMNS,
+  ]),
+});
+
+/** 默认核心字段集合（不含技术诊断列），作为新手与自定义导出的清爽默认勾选 */
+export const DEFAULT_CORE_FIELD_IDS = Object.freeze(
+  new Set([
+    ...FIELD_SCHEMA.filter((f) => !TECHNICAL_FIELD_ID_SET.has(f.id)).map((f) => f.id),
+    ...NOTE_FIELD_SCHEMA.map((f) => f.id),
+    ...BROADCAST_FIELD_SCHEMA.map((f) => f.id),
+  ])
+);
+
+export function getFieldValueForMedia(item, fieldId, media) {
+  const val = getFieldValue(item, fieldId);
+  if (val !== '' && val !== null && val !== undefined) return val;
+  if (media === 'book' && fieldId === 'author') return getFieldValue(item, 'creators');
+  if (media === 'movie' && fieldId === 'director') return getFieldValue(item, 'creators');
+  if (media === 'movie' && fieldId === 'imdb') return getFieldValue(item, 'identifier');
+  if (media === 'music' && fieldId === 'creators') return getFieldValue(item, 'author');
+  return val;
+}
+
+/**
+ * 获取指定媒体的专属表格表头。
+ * @param {string} media  book / movie / music / note / broadcast
+ * @param {Set<string>|null} selectedFields
+ * @param {{columnLabels?: Record<string,string>|null, includeTechnicalFields?: boolean, legacyBilingualHeaders?: boolean}} [options]
+ */
+export function getMediaTableHeaders(media, selectedFields, options = {}) {
+  const kind = String(media || '').toLowerCase();
+  const schema = PER_MEDIA_TABLE_SCHEMAS[kind];
+  if (!schema || (options && options.legacyBilingualHeaders)) {
+    return getSpreadsheetHeaders(selectedFields, options);
+  }
+  const includeTech = options && options.includeTechnicalFields === true;
+  const hideTech = options && options.includeTechnicalFields === false;
+  let cols;
+  if (!selectedFields) {
+    cols = schema.filter((f) => includeTech || !f.technical);
+  } else {
+    cols = schema.filter((f) => {
+      if (!selectedFields.has(f.id)) return false;
+      if (hideTech && f.technical) return false;
+      return true;
+    });
+    // 若用户在方案里对 schema 外的字段配置了自定义列名并显式勾选，保留该列以尊重显式定制
+    const customLabels = options && options.columnLabels && typeof options.columnLabels === 'object' ? options.columnLabels : null;
+    if (customLabels) {
+      const seen = new Set(cols.map((f) => f.id));
+      for (const f of FIELD_SCHEMA) {
+        if (!seen.has(f.id) && selectedFields.has(f.id) && customLabels[f.id]) {
+          cols.push({ id: f.id, label: f.label, spreadsheetKey: f.spreadsheetKey });
+          seen.add(f.id);
+        }
+      }
+    }
+    if (!cols.length && hideTech) {
+      cols = schema.filter((f) => selectedFields.has(f.id));
+    }
+    if (!cols.length) {
+      cols = schema.filter((f) => !f.technical);
+    }
+  }
+  return applyColumnLabels(
+    cols.map((f) => ({ key: f.spreadsheetKey, label: f.label, id: f.id })),
+    options && options.columnLabels
+  );
+}
+
+/**
+ * 构建指定媒体的专属表格行数据。
+ */
+export function buildMediaTableRows(media, items, options = {}) {
+  const kind = String(media || '').toLowerCase();
+  const schema = PER_MEDIA_TABLE_SCHEMAS[kind];
+  if (!schema || (options && options.legacyBilingualHeaders)) {
+    return buildSpreadsheetRows(items, options);
+  }
+  return (items || []).map((item) => {
+    const row = {};
+    schema.forEach((f) => {
+      row[f.spreadsheetKey] = getFieldValueForMedia(item, f.id, kind);
+    });
+    return row;
+  });
+}
+
+/**
+ * 列表页 `.intro` 文本的轻量兜底解析（用于“快速模式”未抓详情页时补齐基础元数据）。
+ * 绝不覆盖已有字段；所有结果均为可选兜底。
+ * @param {string} media  'book' | 'movie' | 'music'
+ * @param {string} introText
+ * @returns {{author?:string, creators?:string, publisherOrStudio?:string, dateText?:string, year?:string, price?:string}}
+ */
+export function parseListIntroFallback(media, introText) {
+  const text = normalizeText(introText);
+  if (!text) return {};
+  const parts = text.split(/\s*\/\s*/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return {};
+  const out = {};
+
+  if (media === 'book') {
+    if (parts[0] && !/^\d{4}/.test(parts[0]) && !/元|CNY|USD|\$/.test(parts[0])) {
+      out.author = parts[0];
+      out.creators = parts[0];
+    }
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      const p = parts[i];
+      if (!out.price && /(?:元|CNY|USD|HK\$|NT\$|£|€|\$)\s*[\d.]*|[\d.]+\s*元/.test(p)) {
+        out.price = p;
+        continue;
+      }
+      if (!out.dateText && /^(19|20)\d{2}(?:[-./年]\d{1,2}(?:[-./月]\d{1,2}日?)?)?$/.test(p)) {
+        out.dateText = p;
+        const ym = p.match(/(19|20)\d{2}/);
+        if (ym) out.year = ym[0];
+        continue;
+      }
+      if (!out.publisherOrStudio && i > 0 && /出版|书局|书店|Press|Books|社$/.test(p)) {
+        out.publisherOrStudio = p;
+      }
+    }
+    if (!out.year) {
+      const ym = text.match(/\b((?:19|20)\d{2})\b/);
+      if (ym) out.year = ym[1];
+    }
+  } else if (media === 'movie') {
+    const dm = text.match(/((?:19|20)\d{2}(?:-\d{1,2}(?:-\d{1,2})?)?)/);
+    if (dm) {
+      out.dateText = dm[1];
+      out.year = dm[1].slice(0, 4);
+    }
+  } else if (media === 'music') {
+    if (parts[0] && !/^\d{4}/.test(parts[0])) {
+      out.creators = parts[0];
+    }
+    for (const p of parts.slice(1)) {
+      if (!out.dateText && /^(19|20)\d{2}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?)?$/.test(p)) {
+        out.dateText = p;
+        out.year = p.slice(0, 4);
+        break;
+      }
+    }
+  }
+
+  return out;
 }

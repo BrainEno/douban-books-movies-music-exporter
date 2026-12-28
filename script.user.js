@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.9.0
+// @version      2.10.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -38,10 +38,13 @@
 // @match        https://www.douban.com/people/*/notes*
 // @match        https://book.douban.com/people/*/collect*
 // @match        https://book.douban.com/people/*/wish*
+// @match        https://book.douban.com/people/*/do*
 // @match        https://movie.douban.com/people/*/collect*
 // @match        https://movie.douban.com/people/*/wish*
+// @match        https://movie.douban.com/people/*/do*
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
+// @match        https://music.douban.com/people/*/do*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -58,6 +61,443 @@
 // ==/UserScript==
 
 var doubanExporter = (() => {
+  // src/text-encoding.mjs
+  var CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+  var CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+  var WIN1252_CHAR_TO_BYTE = /* @__PURE__ */ new Map([
+    [8364, 128],
+    // €
+    [8218, 130],
+    // ‚
+    [402, 131],
+    // ƒ
+    [8222, 132],
+    // „
+    [8230, 133],
+    // …
+    [8224, 134],
+    // †
+    [8225, 135],
+    // ‡
+    [710, 136],
+    // ˆ
+    [8240, 137],
+    // ‰
+    [352, 138],
+    // Š
+    [8249, 139],
+    // ‹
+    [338, 140],
+    // Œ
+    [381, 142],
+    // Ž
+    [8216, 145],
+    // ‘
+    [8217, 146],
+    // ’
+    [8220, 147],
+    // “
+    [8221, 148],
+    // ”
+    [8226, 149],
+    // •
+    [8211, 150],
+    // –
+    [8212, 151],
+    // —
+    [732, 152],
+    // ˜
+    [8482, 153],
+    // ™
+    [353, 154],
+    // š
+    [8250, 155],
+    // ›
+    [339, 156],
+    // œ
+    [382, 158],
+    // ž
+    [376, 159]
+    // Ÿ
+  ]);
+  var TYPOGRAPHIC_PUNCT_SET = /* @__PURE__ */ new Set([8216, 8217, 8220, 8221, 8211, 8212, 8230]);
+  var NAMED_HTML_ENTITIES = Object.freeze({
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    hellip: "\u2026",
+    lsquo: "\u2018",
+    rsquo: "\u2019",
+    ldquo: "\u201C",
+    rdquo: "\u201D",
+    middot: "\xB7",
+    copy: "\xA9",
+    reg: "\xAE",
+    trade: "\u2122"
+  });
+  var HTML_ENTITY_RE = /&(?:#(\d{1,7})|#x([0-9a-fA-F]{1,6})|([a-zA-Z]{2,10}));/g;
+  var MOJIBAKE_LATIN1_RE = /(?:Ã[\u0080-\u00BF\u2018-\u2026\u20AC\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC]|Â[\u00A0-\u00BF]|â[\u0080-\u009F\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018-\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178][\u0080-\u00BF\u2018-\u2026\u20AC\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u2122]|锟斤拷|烫烫烫)/;
+  function toWin1252Byte(code) {
+    if (code >= 0 && code <= 255) return code;
+    const mapped = WIN1252_CHAR_TO_BYTE.get(code);
+    return mapped === void 0 ? -1 : mapped;
+  }
+  function isContinuationByte(b) {
+    return b >= 128 && b <= 191;
+  }
+  function decodeHtmlEntities(text) {
+    let str = String(text ?? "");
+    if (!str || !str.includes("&")) return str;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const next = str.replace(HTML_ENTITY_RE, (full, dec, hex, named) => {
+        if (named) {
+          const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+          return mapped !== void 0 ? mapped : full;
+        }
+        const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 1114111) return full;
+        if (code >= 55296 && code <= 57343) return full;
+        if (code >= 0 && code <= 8 || code === 11 || code === 12 || code >= 14 && code <= 31 || code >= 127 && code <= 159) {
+          return full;
+        }
+        try {
+          return String.fromCodePoint(code);
+        } catch (_) {
+          return full;
+        }
+      });
+      if (next === str) break;
+      str = next;
+    }
+    return str;
+  }
+  function repairUtf8AsLatin1Mojibake(text) {
+    const str = String(text ?? "");
+    if (!str) return "";
+    let hasCandidate = false;
+    for (let i2 = 0; i2 < str.length; i2 += 1) {
+      const c = str.charCodeAt(i2);
+      if (c >= 194 && c <= 244) {
+        hasCandidate = true;
+        break;
+      }
+    }
+    if (!hasCandidate) return str;
+    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: true }) : null;
+    if (!decoder) return str;
+    let out = "";
+    let i = 0;
+    let changed = false;
+    while (i < str.length) {
+      const c0 = str.charCodeAt(i);
+      const b0 = toWin1252Byte(c0);
+      if ((b0 === 194 || b0 === 195) && i + 1 < str.length) {
+        const b1 = toWin1252Byte(str.charCodeAt(i + 1));
+        if (isContinuationByte(b1) && (b0 === 195 || b1 >= 160)) {
+          try {
+            const decoded = decoder.decode(Uint8Array.of(b0, b1));
+            if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+              out += decoded;
+              i += 2;
+              changed = true;
+              continue;
+            }
+          } catch (_) {
+          }
+        }
+      }
+      if (b0 >= 224 && b0 <= 239 && i + 2 < str.length) {
+        const c1 = str.charCodeAt(i + 1);
+        const c2 = str.charCodeAt(i + 2);
+        const b1 = toWin1252Byte(c1);
+        const b2 = toWin1252Byte(c2);
+        if (isContinuationByte(b1) && isContinuationByte(b2)) {
+          const isAccentedLetter = b0 >= 228 && b0 <= 233;
+          const bothTypoPunct = TYPOGRAPHIC_PUNCT_SET.has(c1) && TYPOGRAPHIC_PUNCT_SET.has(c2);
+          if (!(isAccentedLetter && bothTypoPunct)) {
+            try {
+              const decoded = decoder.decode(Uint8Array.of(b0, b1, b2));
+              if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+                out += decoded;
+                i += 3;
+                changed = true;
+                continue;
+              }
+            } catch (_) {
+            }
+          }
+        }
+      }
+      if (b0 >= 240 && b0 <= 244 && i + 3 < str.length) {
+        const b1 = toWin1252Byte(str.charCodeAt(i + 1));
+        const b2 = toWin1252Byte(str.charCodeAt(i + 2));
+        const b3 = toWin1252Byte(str.charCodeAt(i + 3));
+        if (isContinuationByte(b1) && isContinuationByte(b2) && isContinuationByte(b3)) {
+          try {
+            const decoded = decoder.decode(Uint8Array.of(b0, b1, b2, b3));
+            if (decoded && !CONTROL_CHAR_RE.test(decoded) && !decoded.includes("\uFFFD")) {
+              out += decoded;
+              i += 4;
+              changed = true;
+              continue;
+            }
+          } catch (_) {
+          }
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    return changed ? out : str;
+  }
+  function hasMojibakePattern(text) {
+    const str = String(text || "");
+    if (!str) return false;
+    return MOJIBAKE_LATIN1_RE.test(str);
+  }
+  function cleanDoubanText(text, options = {}) {
+    const { repairMojibake = true, decodeEntities = true } = options;
+    let str = String(text ?? "");
+    if (!str) return "";
+    if (repairMojibake) str = repairUtf8AsLatin1Mojibake(str);
+    if (decodeEntities) str = decodeHtmlEntities(str);
+    if (typeof str.normalize === "function") {
+      str = str.normalize("NFC");
+    }
+    return str.replace(CONTROL_CHAR_GLOBAL_RE, "").replace(/[\uFEFF\u00AD]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function normalizeCharsetLabel(raw) {
+    const label = String(raw || "").trim().toLowerCase().replace(/^['"]|['"]$/g, "");
+    if (!label) return "";
+    if (label === "utf8" || label === "utf-8") return "utf-8";
+    if (label === "gb2312" || label === "gbk" || label === "gb_2312" || label === "gb_2312-80" || label === "x-gbk" || label === "gb18030") {
+      return "gb18030";
+    }
+    if (label === "shift_jis" || label === "shift-jis" || label === "sjis" || label === "x-sjis" || label === "ms932" || label === "windows-31j") {
+      return "shift_jis";
+    }
+    if (label === "euc-jp" || label === "euc_jp") return "euc-jp";
+    if (label === "big5" || label === "big5-hkscs") return "big5";
+    if (label === "euc-kr" || label === "ks_c_5601-1987") return "euc-kr";
+    if (label === "iso-8859-1" || label === "latin1" || label === "latin-1" || label === "windows-1252" || label === "cp1252") {
+      return "windows-1252";
+    }
+    return label;
+  }
+  function extractCharsetFromContentType(contentType) {
+    const match = String(contentType || "").match(/charset\s*=\s*["']?([a-zA-Z0-9._-]+)["']?/i);
+    return match ? normalizeCharsetLabel(match[1]) : "";
+  }
+  function sniffCharsetFromHtmlHead(bytes) {
+    const limit = Math.min(bytes.length, 4096);
+    let head = "";
+    for (let i = 0; i < limit; i += 1) {
+      head += String.fromCharCode(bytes[i] < 128 ? bytes[i] : 32);
+    }
+    const m1 = head.match(/<meta\s+[^>]*charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i);
+    if (m1) return normalizeCharsetLabel(m1[1]);
+    const m2 = head.match(/<meta\s+[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i);
+    if (m2) return normalizeCharsetLabel(m2[1]);
+    return "";
+  }
+  function tryDecode(bytes, charset, fatal) {
+    try {
+      return new TextDecoder(charset, { fatal }).decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+  function decodeHtmlBytes(input, contentType = "") {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input || 0);
+    if (!bytes.length) return { text: "", charset: "utf-8", fallbackUsed: false };
+    if (bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) {
+      const text = tryDecode(bytes.subarray(3), "utf-8", false) || "";
+      return { text, charset: "utf-8", fallbackUsed: false };
+    }
+    if (bytes.length >= 2 && bytes[0] === 255 && bytes[1] === 254) {
+      const text = tryDecode(bytes.subarray(2), "utf-16le", false) || "";
+      return { text, charset: "utf-16le", fallbackUsed: false };
+    }
+    if (bytes.length >= 2 && bytes[0] === 254 && bytes[1] === 255) {
+      const text = tryDecode(bytes.subarray(2), "utf-16be", false) || "";
+      return { text, charset: "utf-16be", fallbackUsed: false };
+    }
+    const headerCharset = extractCharsetFromContentType(contentType);
+    const metaCharset = sniffCharsetFromHtmlHead(bytes);
+    const declared = headerCharset || metaCharset;
+    const explicitNonUtf8Cjk = declared && declared !== "utf-8" && declared !== "windows-1252";
+    if (explicitNonUtf8Cjk) {
+      const strictDeclared = tryDecode(bytes, declared, true);
+      if (strictDeclared !== null) {
+        return { text: strictDeclared, charset: declared, fallbackUsed: false };
+      }
+    }
+    const strictUtf8 = tryDecode(bytes, "utf-8", true);
+    if (strictUtf8 !== null) {
+      return { text: strictUtf8, charset: "utf-8", fallbackUsed: Boolean(declared && declared !== "utf-8") };
+    }
+    const fallbacks = [];
+    if (declared && declared !== "utf-8") fallbacks.push(declared);
+    for (const cand of ["gb18030", "shift_jis", "big5"]) {
+      if (!fallbacks.includes(cand)) fallbacks.push(cand);
+    }
+    for (const cs of fallbacks) {
+      const strict = tryDecode(bytes, cs, true);
+      if (strict !== null) {
+        return { text: strict, charset: cs, fallbackUsed: true };
+      }
+    }
+    const loose = declared && tryDecode(bytes, declared, false) || tryDecode(bytes, "utf-8", false) || "";
+    return { text: loose, charset: declared || "utf-8", fallbackUsed: true };
+  }
+  var TITLE_NOISE_SELECTOR = ".year, .pl, .badge, .tag, .playable, .new, .edit, a.edit, small, sup, script, style";
+  var DOUBAN_TITLE_SUFFIX_RE = /\s*(?:[（(]\s*豆瓣\s*[)）]|[-–—|]\s*豆瓣(?:音乐|读书|电影|书影音)?)\s*$/;
+  function stripDoubanSiteSuffix(text) {
+    return String(text || "").replace(DOUBAN_TITLE_SUFFIX_RE, "").trim();
+  }
+  function extractCleanElementText(el) {
+    if (!el) return "";
+    if (typeof el.cloneNode === "function") {
+      const clone = el.cloneNode(true);
+      if (typeof clone.querySelectorAll === "function") {
+        clone.querySelectorAll(TITLE_NOISE_SELECTOR).forEach((n) => n.remove());
+      }
+      return String(clone.textContent || "");
+    }
+    return String(el.textContent || "");
+  }
+  function extractJsonLdTitle(doc) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return "";
+    const scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
+    for (const script of scripts) {
+      const raw = String(script.textContent || "").trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const obj of list) {
+          if (obj && typeof obj.name === "string" && obj.name.trim()) {
+            return obj.name;
+          }
+        }
+      } catch (_) {
+      }
+    }
+    return "";
+  }
+  function extractListItemTitle(anchor, itemContainer = null) {
+    if (!anchor) return "";
+    const href = anchor.getAttribute ? anchor.getAttribute("href") : "";
+    const subjectMatch = String(href || "").match(/subject\/(\d+)/);
+    const subjectId = subjectMatch ? subjectMatch[1] : "";
+    let targetAnchor = anchor;
+    const rawAnchorText = String(anchor.textContent || "").trim();
+    if (!rawAnchorText && itemContainer && typeof itemContainer.querySelectorAll === "function") {
+      const titleAnchors = Array.from(
+        itemContainer.querySelectorAll('li.title a[href*="/subject/"], .title a[href*="/subject/"], h2 a[href*="/subject/"], h3 a[href*="/subject/"]')
+      );
+      const matched = titleAnchors.find((a) => {
+        if (!subjectId) return true;
+        const h = a.getAttribute ? a.getAttribute("href") : "";
+        return String(h || "").includes(`subject/${subjectId}`);
+      });
+      if (matched) targetAnchor = matched;
+    }
+    let raw = extractCleanElementText(targetAnchor);
+    if (!cleanDoubanText(raw)) {
+      raw = targetAnchor.getAttribute && targetAnchor.getAttribute("title") || "";
+    }
+    if (!cleanDoubanText(raw) && typeof targetAnchor.querySelector === "function") {
+      const img = targetAnchor.querySelector("img[alt]");
+      raw = img && img.getAttribute && img.getAttribute("alt") || "";
+    }
+    if (!cleanDoubanText(raw) && anchor !== targetAnchor) {
+      raw = anchor.getAttribute && anchor.getAttribute("title") || "";
+    }
+    return cleanDoubanText(raw);
+  }
+  function hasUnresolvedEncodingProblem(text) {
+    const str = String(text || "");
+    return /\uFFFD/.test(str) || CONTROL_CHAR_RE.test(str) || hasMojibakePattern(str);
+  }
+  function extractDetailTitle(doc, fallbackTitle = "") {
+    const cleanFallback = cleanDoubanText(fallbackTitle);
+    const candidates = [];
+    const pushCandidate = (source, rawText) => {
+      const raw = String(rawText || "");
+      if (!raw.trim()) return;
+      candidates.push({ source, raw });
+    };
+    if (doc && typeof doc.querySelector === "function") {
+      const itemReviewed = doc.querySelector('#wrapper h1 span[property="v:itemreviewed"]') || doc.querySelector('h1 span[property="v:itemreviewed"]');
+      if (itemReviewed) pushCandidate("h1-itemreviewed", itemReviewed.textContent);
+      const spans = [
+        ...Array.from(doc.querySelectorAll("#wrapper h1 > span")),
+        ...Array.from(doc.querySelectorAll("h1 > span"))
+      ];
+      for (const sp of spans) {
+        if (typeof sp.matches === "function" && sp.matches(TITLE_NOISE_SELECTOR)) continue;
+        const txt = extractCleanElementText(sp);
+        if (txt.trim()) {
+          pushCandidate("h1-span", txt);
+          break;
+        }
+      }
+      const h1 = doc.querySelector("#wrapper h1") || doc.querySelector("h1");
+      if (h1) pushCandidate("h1", extractCleanElementText(h1));
+      const ldTitle = extractJsonLdTitle(doc);
+      if (ldTitle) pushCandidate("json-ld", ldTitle);
+      const ogTitle = doc.querySelector('meta[property="og:title"]')?.getAttribute("content") || "";
+      if (ogTitle) pushCandidate("og-title", stripDoubanSiteSuffix(ogTitle));
+      if (doc.title) pushCandidate("doc-title", stripDoubanSiteSuffix(doc.title));
+    }
+    let bestBroken = null;
+    for (const cand of candidates) {
+      const rawHasIssue = hasUnresolvedEncodingProblem(cand.raw);
+      const cleaned = cleanDoubanText(cand.raw);
+      if (!cleaned) continue;
+      const cleanedHasIssue = hasUnresolvedEncodingProblem(cleaned);
+      if (!cleanedHasIssue) {
+        return {
+          title: cleaned,
+          rawTitleText: cand.raw,
+          encodingStatus: rawHasIssue ? "repaired" : "ok",
+          source: cand.source
+        };
+      }
+      if (!bestBroken) {
+        bestBroken = { title: cleaned, rawTitleText: cand.raw, source: cand.source };
+      }
+    }
+    if (cleanFallback && !hasUnresolvedEncodingProblem(cleanFallback)) {
+      return {
+        title: cleanFallback,
+        rawTitleText: bestBroken ? bestBroken.rawTitleText : fallbackTitle,
+        encodingStatus: bestBroken ? "suspected-mojibake" : "ok",
+        source: "list-fallback"
+      };
+    }
+    if (bestBroken) {
+      return {
+        title: bestBroken.title,
+        rawTitleText: bestBroken.rawTitleText,
+        encodingStatus: "suspected-mojibake",
+        source: bestBroken.source
+      };
+    }
+    return {
+      title: cleanFallback,
+      rawTitleText: String(fallbackTitle || ""),
+      encodingStatus: hasUnresolvedEncodingProblem(cleanFallback) ? "suspected-mojibake" : "ok",
+      source: "fallback"
+    };
+  }
+
   // src/export-pure.mjs
   var FORMULA_PREFIXES = ["=", "+", "-", "@"];
   function startsWithFormulaTrigger(value) {
@@ -77,14 +517,16 @@ var doubanExporter = (() => {
     const str = String(text || "");
     const hasReplacement = /\uFFFD/.test(str);
     const hasControl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str);
+    const hasMojibake = hasMojibakePattern(str);
     return {
-      hasIssues: hasReplacement || hasControl,
+      hasIssues: hasReplacement || hasControl || hasMojibake,
       hasReplacementChar: hasReplacement,
-      hasControlChar: hasControl
+      hasControlChar: hasControl,
+      hasMojibakePattern: hasMojibake
     };
   }
   function normalizeText(text) {
-    return String(text || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "").replace(/\s+/g, " ").trim();
+    return cleanDoubanText(text);
   }
   function normalizeMarkedAtText(value) {
     const text = normalizeText(value);
@@ -666,6 +1108,234 @@ var doubanExporter = (() => {
         "zh"
       );
     });
+  }
+  var MEDIA_SHEET_NAMES = Object.freeze({
+    book: "\u4E66\u7C4D",
+    movie: "\u7535\u5F71",
+    music: "\u97F3\u4E50",
+    note: "\u65E5\u8BB0",
+    broadcast: "\u5E7F\u64AD"
+  });
+  var TABLE_TECHNICAL_COLUMNS = Object.freeze([
+    { id: "subjectId", label: "\u6761\u76EEID", spreadsheetKey: "subjectId", technical: true },
+    { id: "fetchStatus", label: "\u6293\u53D6\u72B6\u6001", spreadsheetKey: "fetchStatus", technical: true },
+    { id: "fetchError", label: "\u6293\u53D6\u9519\u8BEF", spreadsheetKey: "fetchError", technical: true },
+    { id: "encodingStatus", label: "\u7F16\u7801\u72B6\u6001", spreadsheetKey: "encodingStatus", technical: true },
+    { id: "rawInfo", label: "\u539F\u59CB\u4FE1\u606F", spreadsheetKey: "rawInfo", technical: true }
+  ]);
+  var PER_MEDIA_TABLE_SCHEMAS = Object.freeze({
+    book: Object.freeze([
+      { id: "title", label: "\u4E66\u540D", spreadsheetKey: "title" },
+      { id: "author", label: "\u4F5C\u8005", spreadsheetKey: "author" },
+      { id: "status", label: "\u9605\u8BFB\u72B6\u6001", spreadsheetKey: "status" },
+      { id: "myRating", label: "\u6211\u7684\u8BC4\u5206", spreadsheetKey: "myRating" },
+      { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
+      { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
+      { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "publisherOrStudio", label: "\u51FA\u7248\u793E", spreadsheetKey: "publisherOrStudio" },
+      { id: "dateText", label: "\u51FA\u7248\u65E5\u671F", spreadsheetKey: "dateText" },
+      { id: "year", label: "\u51FA\u7248\u5E74\u4EFD", spreadsheetKey: "year" },
+      { id: "identifier", label: "ISBN", spreadsheetKey: "identifier" },
+      { id: "price", label: "\u5B9A\u4EF7", spreadsheetKey: "price" },
+      { id: "originalTitle", label: "\u539F\u4F5C\u540D", spreadsheetKey: "originalTitle" },
+      { id: "binding", label: "\u88C5\u5E27", spreadsheetKey: "binding" },
+      { id: "pages", label: "\u9875\u6570", spreadsheetKey: "pages" },
+      { id: "series", label: "\u4E1B\u4E66", spreadsheetKey: "series" },
+      { id: "edition", label: "\u7248\u6B21", spreadsheetKey: "edition" },
+      { id: "summary", label: "\u5185\u5BB9\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "cover", label: "\u5C01\u9762\u94FE\u63A5", spreadsheetKey: "cover" },
+      { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
+      ...TABLE_TECHNICAL_COLUMNS
+    ]),
+    movie: Object.freeze([
+      { id: "title", label: "\u7247\u540D", spreadsheetKey: "title" },
+      { id: "director", label: "\u5BFC\u6F14", spreadsheetKey: "director" },
+      { id: "writers", label: "\u7F16\u5267", spreadsheetKey: "writers" },
+      { id: "casts", label: "\u4E3B\u6F14", spreadsheetKey: "casts" },
+      { id: "status", label: "\u89C2\u770B\u72B6\u6001", spreadsheetKey: "status" },
+      { id: "myRating", label: "\u6211\u7684\u8BC4\u5206", spreadsheetKey: "myRating" },
+      { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
+      { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
+      { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "genre", label: "\u7C7B\u578B", spreadsheetKey: "genre" },
+      { id: "countryOrRegion", label: "\u5236\u7247\u56FD\u5BB6/\u5730\u533A", spreadsheetKey: "countryOrRegion" },
+      { id: "language", label: "\u8BED\u8A00", spreadsheetKey: "language" },
+      { id: "dateText", label: "\u4E0A\u6620\u65E5\u671F", spreadsheetKey: "dateText" },
+      { id: "year", label: "\u4E0A\u6620\u5E74\u4EFD", spreadsheetKey: "year" },
+      { id: "imdb", label: "IMDb", spreadsheetKey: "imdb" },
+      { id: "summary", label: "\u5267\u60C5\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "cover", label: "\u6D77\u62A5\u94FE\u63A5", spreadsheetKey: "cover" },
+      { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
+      ...TABLE_TECHNICAL_COLUMNS
+    ]),
+    music: Object.freeze([
+      { id: "title", label: "\u4E13\u8F91\u540D", spreadsheetKey: "title" },
+      { id: "creators", label: "\u8868\u6F14\u8005", spreadsheetKey: "creators" },
+      { id: "status", label: "\u6536\u542C\u72B6\u6001", spreadsheetKey: "status" },
+      { id: "myRating", label: "\u6211\u7684\u8BC4\u5206", spreadsheetKey: "myRating" },
+      { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
+      { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
+      { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "genre", label: "\u6D41\u6D3E", spreadsheetKey: "genre" },
+      { id: "publisherOrStudio", label: "\u53D1\u884C\u5382\u724C", spreadsheetKey: "publisherOrStudio" },
+      { id: "dateText", label: "\u53D1\u884C\u65E5\u671F", spreadsheetKey: "dateText" },
+      { id: "year", label: "\u53D1\u884C\u5E74\u4EFD", spreadsheetKey: "year" },
+      { id: "medium", label: "\u4ECB\u8D28", spreadsheetKey: "medium" },
+      { id: "discCount", label: "\u5531\u7247\u6570", spreadsheetKey: "discCount" },
+      { id: "identifier", label: "\u6761\u5F62\u7801", spreadsheetKey: "identifier" },
+      { id: "price", label: "\u5B9A\u4EF7", spreadsheetKey: "price" },
+      { id: "countryOrRegion", label: "\u5531\u7247\u5730\u533A", spreadsheetKey: "countryOrRegion" },
+      { id: "summary", label: "\u4E13\u8F91\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "cover", label: "\u5C01\u9762\u94FE\u63A5", spreadsheetKey: "cover" },
+      { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
+      ...TABLE_TECHNICAL_COLUMNS
+    ]),
+    note: Object.freeze([
+      { id: "title", label: "\u6807\u9898", spreadsheetKey: "title" },
+      { id: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4", spreadsheetKey: "publishedAt" },
+      { id: "tags", label: "\u6807\u7B7E", spreadsheetKey: "tags" },
+      { id: "bodyMarkdown", label: "\u6B63\u6587", spreadsheetKey: "bodyMarkdown" },
+      { id: "author", label: "\u4F5C\u8005", spreadsheetKey: "author" },
+      { id: "images", label: "\u56FE\u7247\u94FE\u63A5", spreadsheetKey: "images" },
+      { id: "videos", label: "\u89C6\u9891\u94FE\u63A5", spreadsheetKey: "videos" },
+      { id: "embeddedLinks", label: "\u5173\u8054\u6761\u76EE", spreadsheetKey: "embeddedLinks" },
+      { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
+      ...TABLE_TECHNICAL_COLUMNS
+    ]),
+    broadcast: Object.freeze([
+      { id: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4", spreadsheetKey: "publishedAt" },
+      { id: "activityLabel", label: "\u52A8\u6001\u7C7B\u578B", spreadsheetKey: "activityLabel" },
+      { id: "bodyMarkdown", label: "\u5E7F\u64AD\u5185\u5BB9", spreadsheetKey: "bodyMarkdown" },
+      { id: "subjectRef", label: "\u5173\u8054\u6761\u76EE", spreadsheetKey: "subjectRef" },
+      { id: "repost", label: "\u8F6C\u64AD\u6765\u6E90", spreadsheetKey: "repost" },
+      { id: "images", label: "\u56FE\u7247\u94FE\u63A5", spreadsheetKey: "images" },
+      { id: "videos", label: "\u89C6\u9891\u94FE\u63A5", spreadsheetKey: "videos" },
+      { id: "embeddedLinks", label: "\u5185\u5D4C\u94FE\u63A5", spreadsheetKey: "embeddedLinks" },
+      { id: "visibility", label: "\u53EF\u89C1\u6027", spreadsheetKey: "visibility" },
+      { id: "broadcastId", label: "\u5E7F\u64ADID", spreadsheetKey: "broadcastId" },
+      { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
+      ...TABLE_TECHNICAL_COLUMNS
+    ])
+  });
+  var DEFAULT_CORE_FIELD_IDS = Object.freeze(
+    /* @__PURE__ */ new Set([
+      ...FIELD_SCHEMA.filter((f) => !TECHNICAL_FIELD_ID_SET.has(f.id)).map((f) => f.id),
+      ...NOTE_FIELD_SCHEMA.map((f) => f.id),
+      ...BROADCAST_FIELD_SCHEMA.map((f) => f.id)
+    ])
+  );
+  function getFieldValueForMedia(item, fieldId, media) {
+    const val = getFieldValue(item, fieldId);
+    if (val !== "" && val !== null && val !== void 0) return val;
+    if (media === "book" && fieldId === "author") return getFieldValue(item, "creators");
+    if (media === "movie" && fieldId === "director") return getFieldValue(item, "creators");
+    if (media === "movie" && fieldId === "imdb") return getFieldValue(item, "identifier");
+    if (media === "music" && fieldId === "creators") return getFieldValue(item, "author");
+    return val;
+  }
+  function getMediaTableHeaders(media, selectedFields, options = {}) {
+    const kind = String(media || "").toLowerCase();
+    const schema = PER_MEDIA_TABLE_SCHEMAS[kind];
+    if (!schema || options && options.legacyBilingualHeaders) {
+      return getSpreadsheetHeaders(selectedFields, options);
+    }
+    const includeTech = options && options.includeTechnicalFields === true;
+    const hideTech = options && options.includeTechnicalFields === false;
+    let cols;
+    if (!selectedFields) {
+      cols = schema.filter((f) => includeTech || !f.technical);
+    } else {
+      cols = schema.filter((f) => {
+        if (!selectedFields.has(f.id)) return false;
+        if (hideTech && f.technical) return false;
+        return true;
+      });
+      const customLabels = options && options.columnLabels && typeof options.columnLabels === "object" ? options.columnLabels : null;
+      if (customLabels) {
+        const seen = new Set(cols.map((f) => f.id));
+        for (const f of FIELD_SCHEMA) {
+          if (!seen.has(f.id) && selectedFields.has(f.id) && customLabels[f.id]) {
+            cols.push({ id: f.id, label: f.label, spreadsheetKey: f.spreadsheetKey });
+            seen.add(f.id);
+          }
+        }
+      }
+      if (!cols.length && hideTech) {
+        cols = schema.filter((f) => selectedFields.has(f.id));
+      }
+      if (!cols.length) {
+        cols = schema.filter((f) => !f.technical);
+      }
+    }
+    return applyColumnLabels(
+      cols.map((f) => ({ key: f.spreadsheetKey, label: f.label, id: f.id })),
+      options && options.columnLabels
+    );
+  }
+  function buildMediaTableRows(media, items, options = {}) {
+    const kind = String(media || "").toLowerCase();
+    const schema = PER_MEDIA_TABLE_SCHEMAS[kind];
+    if (!schema || options && options.legacyBilingualHeaders) {
+      return buildSpreadsheetRows(items, options);
+    }
+    return (items || []).map((item) => {
+      const row = {};
+      schema.forEach((f) => {
+        row[f.spreadsheetKey] = getFieldValueForMedia(item, f.id, kind);
+      });
+      return row;
+    });
+  }
+  function parseListIntroFallback(media, introText) {
+    const text = normalizeText(introText);
+    if (!text) return {};
+    const parts = text.split(/\s*\/\s*/).map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return {};
+    const out = {};
+    if (media === "book") {
+      if (parts[0] && !/^\d{4}/.test(parts[0]) && !/元|CNY|USD|\$/.test(parts[0])) {
+        out.author = parts[0];
+        out.creators = parts[0];
+      }
+      for (let i = parts.length - 1; i >= 0; i -= 1) {
+        const p = parts[i];
+        if (!out.price && /(?:元|CNY|USD|HK\$|NT\$|£|€|\$)\s*[\d.]*|[\d.]+\s*元/.test(p)) {
+          out.price = p;
+          continue;
+        }
+        if (!out.dateText && /^(19|20)\d{2}(?:[-./年]\d{1,2}(?:[-./月]\d{1,2}日?)?)?$/.test(p)) {
+          out.dateText = p;
+          const ym = p.match(/(19|20)\d{2}/);
+          if (ym) out.year = ym[0];
+          continue;
+        }
+        if (!out.publisherOrStudio && i > 0 && /出版|书局|书店|Press|Books|社$/.test(p)) {
+          out.publisherOrStudio = p;
+        }
+      }
+      if (!out.year) {
+        const ym = text.match(/\b((?:19|20)\d{2})\b/);
+        if (ym) out.year = ym[1];
+      }
+    } else if (media === "movie") {
+      const dm = text.match(/((?:19|20)\d{2}(?:-\d{1,2}(?:-\d{1,2})?)?)/);
+      if (dm) {
+        out.dateText = dm[1];
+        out.year = dm[1].slice(0, 4);
+      }
+    } else if (media === "music") {
+      if (parts[0] && !/^\d{4}/.test(parts[0])) {
+        out.creators = parts[0];
+      }
+      for (const p of parts.slice(1)) {
+        if (!out.dateText && /^(19|20)\d{2}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?)?$/.test(p)) {
+          out.dateText = p;
+          out.year = p.slice(0, 4);
+          break;
+        }
+      }
+    }
+    return out;
   }
 
   // src/note-parser.mjs
@@ -1831,6 +2501,7 @@ var doubanExporter = (() => {
   ]);
   var CN_OFFSET_MS = 8 * 3600 * 1e3;
   function toCivilDateCn(value) {
+    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return value.trim();
     const ms = toMillis(value);
     if (ms === null) return null;
     const cn = new Date(ms + CN_OFFSET_MS);
@@ -1940,7 +2611,7 @@ var doubanExporter = (() => {
     const active = !error && Boolean(fromDay || toDay);
     function decide(item) {
       if (!active) return { in: true, reason: "all" };
-      const iso = item && (item.publishedAt || item.date || item.time);
+      const iso = item && (item.publishedAt || item.markedAt || item.date || item.time);
       const day = toCivilDateCn(iso);
       if (!day) {
         stats.undated += 1;
@@ -1994,13 +2665,14 @@ var doubanExporter = (() => {
         return { stop: false, reason: "empty-page", evidence: `\u5012\u6570\u7B2C ${tail.length - i} \u9875\u4E3A\u7A7A` };
       }
       for (const it of items) {
-        if (!it.publishedAt) {
+        const rawTime = it && (it.publishedAt || it.markedAt);
+        if (!rawTime) {
           return { stop: false, reason: "undated-item-present", evidence: `\u7B2C ${i + 1} \u9875\u542B\u65E0\u65F6\u95F4\u6761\u76EE` };
         }
         if (it.fetchStatus === "failed") {
           return { stop: false, reason: "failed-item-present", evidence: `\u7B2C ${i + 1} \u9875\u542B\u6293\u53D6\u5931\u8D25\u6761\u76EE` };
         }
-        const day = toCivilDateCn(it.publishedAt);
+        const day = toCivilDateCn(rawTime);
         if (day === null) return { stop: false, reason: "undated-item-present" };
         if (day >= filter.fromDay) {
           return { stop: false, reason: "newer-item-present", evidence: `${day} >= ${filter.fromDay}` };
@@ -2171,6 +2843,164 @@ var doubanExporter = (() => {
       pages: pages.map((p) => p && Array.isArray(p.rows) ? p.rows : []),
       consecutivePages: options.consecutivePages
     });
+  }
+
+  // src/progress-ui.mjs
+  var MEDIA_STAGE_ORDER = ["book", "movie", "music", "note", "broadcast"];
+  var MEDIA_STAGE_META = Object.freeze({
+    book: Object.freeze({ key: "book", label: "\u4E66\u7C4D", icon: "\u{1F4DA}", dir: "books" }),
+    movie: Object.freeze({ key: "movie", label: "\u7535\u5F71", icon: "\u{1F3AC}", dir: "movies" }),
+    music: Object.freeze({ key: "music", label: "\u97F3\u4E50", icon: "\u{1F3B5}", dir: "music" }),
+    note: Object.freeze({ key: "note", label: "\u65E5\u8BB0", icon: "\u{1F4DD}", dir: "notes" }),
+    broadcast: Object.freeze({ key: "broadcast", label: "\u5E7F\u64AD", icon: "\u{1F4AC}", dir: "broadcasts" })
+  });
+  function formatDurationClock(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return "00:00";
+    const totalSec = Math.floor(n / 1e3);
+    if (totalSec >= 3600) {
+      const h = Math.floor(totalSec / 3600);
+      const m2 = Math.floor(totalSec % 3600 / 60);
+      return `${h}h ${String(m2).padStart(2, "0")}m`;
+    }
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  function formatFileSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  function inferMediaKey(task) {
+    if (!task || typeof task !== "object") return "";
+    if (task.media && MEDIA_STAGE_META[task.media]) return task.media;
+    const key = String(task.key || "");
+    if (key.startsWith("book")) return "book";
+    if (key.startsWith("movie")) return "movie";
+    if (key.startsWith("music")) return "music";
+    if (key.startsWith("note")) return "note";
+    if (key.startsWith("broadcast")) return "broadcast";
+    return "";
+  }
+  function summarizeBackupStages(tasks) {
+    const list = Array.isArray(tasks) ? tasks : [];
+    const buckets = /* @__PURE__ */ new Map();
+    for (const key of MEDIA_STAGE_ORDER) buckets.set(key, []);
+    for (const t of list) {
+      const m = inferMediaKey(t);
+      if (m && buckets.has(m)) buckets.get(m).push(t);
+    }
+    let totalActive = 0;
+    let totalSettled = 0;
+    const stages = [];
+    for (const key of MEDIA_STAGE_ORDER) {
+      const meta = MEDIA_STAGE_META[key];
+      const group = buckets.get(key) || [];
+      const active = group.filter((t) => t.status !== "skipped");
+      const items = active.reduce((sum, t) => sum + (Number(t.items) || 0), 0);
+      const pages = active.reduce((sum, t) => sum + (Number(t.pages) || 0), 0);
+      const doneCount = active.filter((t) => t.status === "done").length;
+      const failedCount = active.filter((t) => t.status === "failed").length;
+      const runningCount = active.filter((t) => t.status === "running").length;
+      totalActive += active.length;
+      totalSettled += doneCount + failedCount;
+      let state = "skipped";
+      if (active.length > 0) {
+        if (runningCount > 0) state = "running";
+        else if (doneCount === active.length) state = "done";
+        else if (failedCount > 0 && doneCount + failedCount === active.length) {
+          state = doneCount > 0 ? "partial" : "failed";
+        } else {
+          state = "pending";
+        }
+      }
+      stages.push({
+        key,
+        label: meta.label,
+        icon: meta.icon,
+        state,
+        items,
+        pages,
+        activeTasks: active.length,
+        doneTasks: doneCount,
+        failedTasks: failedCount
+      });
+    }
+    const percent = totalActive > 0 ? Math.min(100, Math.round(totalSettled / totalActive * 100)) : 100;
+    return {
+      stages,
+      activeTasks: totalActive,
+      settledTasks: totalSettled,
+      percent
+    };
+  }
+  function buildCompletionSummaryData({
+    items = [],
+    manifestTotals = {},
+    zipBytes = 0,
+    fileCount = 0,
+    durationMs = 0,
+    incomplete = false,
+    hasMultiSheetXlsx = false,
+    warnings = [],
+    tasks = []
+  } = {}) {
+    const totals = manifestTotals && typeof manifestTotals === "object" ? manifestTotals : {};
+    const categories = [];
+    const seenDirs = /* @__PURE__ */ new Set();
+    for (const key of MEDIA_STAGE_ORDER) {
+      const meta = MEDIA_STAGE_META[key];
+      const count = Number(totals[meta.dir]) || 0;
+      seenDirs.add(meta.dir);
+      if (count > 0) {
+        categories.push({
+          key: meta.key,
+          dir: meta.dir,
+          label: meta.label,
+          icon: meta.icon,
+          count
+        });
+      }
+    }
+    for (const [dir, rawCount] of Object.entries(totals)) {
+      if (seenDirs.has(dir)) continue;
+      const count = Number(rawCount) || 0;
+      if (count > 0) {
+        categories.push({ key: dir, dir, label: dir, icon: "\u{1F4C1}", count });
+      }
+    }
+    const totalItems = Array.isArray(items) ? items.length : categories.reduce((sum, c) => sum + c.count, 0);
+    const issueDetails = [];
+    const seenIssues = /* @__PURE__ */ new Set();
+    const pushIssue = (text) => {
+      const clean = String(text || "").trim();
+      if (!clean || seenIssues.has(clean)) return;
+      seenIssues.add(clean);
+      issueDetails.push(clean);
+    };
+    for (const t of Array.isArray(tasks) ? tasks : []) {
+      if (!t || t.status !== "failed" && t.status !== "partial") continue;
+      const reason = t.error || t.stoppedBy || (t.status === "failed" ? "\u6293\u53D6\u5931\u8D25" : "\u90E8\u5206\u5B8C\u6210");
+      pushIssue(`${t.label || t.key || "\u4EFB\u52A1"}\uFF1A${reason}`);
+    }
+    for (const w of Array.isArray(warnings) ? warnings : []) {
+      pushIssue(w);
+    }
+    return {
+      incomplete: Boolean(incomplete),
+      statusLabel: incomplete ? "\u90E8\u5206\u5B8C\u6210\uFF08\u53EF\u65AD\u70B9\u7EED\u4F20\uFF09" : "\u5907\u4EFD\u5B8C\u6210",
+      totalItems,
+      elapsedLabel: formatDurationClock(durationMs),
+      sizeLabel: formatFileSize(zipBytes),
+      fileCount: Number(fileCount) || 0,
+      hasMultiSheetXlsx: Boolean(hasMultiSheetXlsx),
+      warningCount: Array.isArray(warnings) ? warnings.length : 0,
+      issueDetails,
+      categories
+    };
   }
 
   // src/fetch-status.mjs
@@ -6592,67 +7422,77 @@ var doubanExporter = (() => {
   }
 
   // src/xlsx-builder.mjs
-  function buildXlsx(rows, headers) {
-    const escapeXml = (text) => cleanXmlControlChars(
-      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&apos;")
+  var TEXT_FIELDS = /* @__PURE__ */ new Set([
+    "identifier",
+    "subjectId",
+    "link",
+    "cover",
+    "publishedAt",
+    "markedAt",
+    "dateText",
+    "mediaType",
+    "status",
+    "fetchStatus",
+    "fetchError",
+    "year",
+    "price",
+    "genre",
+    "bodyMarkdown",
+    "bodyText",
+    "rawInfo",
+    "imdb",
+    "broadcastId"
+  ]);
+  var NUMERIC_FIELDS = /* @__PURE__ */ new Set([
+    "doubanRating",
+    "myRating"
+  ]);
+  var WIDE_FIELDS = /* @__PURE__ */ new Set(["title", "comment", "summary", "bodyMarkdown", "repost", "link", "cover"]);
+  var NARROW_FIELDS = /* @__PURE__ */ new Set(["status", "myRating", "doubanRating", "year", "pages", "discCount", "price"]);
+  function escapeXml(text) {
+    return cleanXmlControlChars(
+      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
     );
-    const toCellString = (value) => {
-      if (value === null || value === void 0) return "";
-      return String(value);
-    };
-    const colName = (n) => {
-      let result = "";
-      while (n >= 0) {
-        result = String.fromCharCode(65 + n % 26) + result;
-        n = Math.floor(n / 26) - 1;
-      }
-      return result;
-    };
-    const colKeys = headers.map((h) => h.key);
-    const colLabels = headers.map((h) => h.label);
-    const colCount = colKeys.length;
-    const TEXT_FIELDS = /* @__PURE__ */ new Set([
-      "identifier",
-      // ISBN/条形码/IMDb
-      "subjectId",
-      // 豆瓣条目 ID
-      "link",
-      // 豆瓣链接
-      "cover",
-      // 封面链接
-      "publishedAt",
-      // 发布时间（日期字符串）
-      "markedAt",
-      // 标记日期
-      "dateText",
-      // 发行/出版日期
-      "mediaType",
-      // 类型
-      "status",
-      // 标记状态
-      "fetchStatus",
-      // 抓取状态
-      "fetchError",
-      // 抓取错误
-      "year",
-      // 年份（可能有前导零或非数字）
-      "price",
-      // 定价（可能包含货币符号）
-      "genre",
-      // 流派/类型
-      "bodyMarkdown",
-      // 正文 Markdown
-      "bodyText",
-      // 正文纯文本
-      "rawInfo"
-      // 原始信息
-    ]);
-    const NUMERIC_FIELDS = /* @__PURE__ */ new Set([
-      "doubanRating",
-      // 豆瓣评分
-      "myRating"
-      // 我的评分
-    ]);
+  }
+  function toCellString(value) {
+    if (value === null || value === void 0) return "";
+    return String(value);
+  }
+  function colName(n) {
+    let result = "";
+    let idx = n;
+    while (idx >= 0) {
+      result = String.fromCharCode(65 + idx % 26) + result;
+      idx = Math.floor(idx / 26) - 1;
+    }
+    return result;
+  }
+  function isNumericCell(key, rawValue) {
+    if (TEXT_FIELDS.has(key)) return false;
+    if (NUMERIC_FIELDS.has(key)) {
+      const n = Number(rawValue);
+      return Number.isFinite(n) && String(rawValue).trim() !== "";
+    }
+    return false;
+  }
+  function sanitizeSheetName(rawName, usedNames = /* @__PURE__ */ new Set()) {
+    const cleaned = String(rawName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim();
+    const base = Array.from(cleaned || "Sheet").slice(0, 31).join("") || "Sheet";
+    let candidate = base;
+    let seq = 2;
+    while (usedNames.has(candidate.toLowerCase())) {
+      const suffix = ` (${seq})`;
+      candidate = Array.from(base).slice(0, Math.max(1, 31 - suffix.length)).join("") + suffix;
+      seq += 1;
+    }
+    usedNames.add(candidate.toLowerCase());
+    return candidate;
+  }
+  function buildMultiSheetXlsx(sheets) {
+    const list = Array.isArray(sheets) && sheets.length ? sheets.filter((s) => s && Array.isArray(s.headers) && s.headers.length > 0) : [];
+    if (!list.length) {
+      throw new Error("buildMultiSheetXlsx \u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u542B\u8868\u5934\u7684\u5DE5\u4F5C\u8868");
+    }
     const sharedStrings = [];
     const sharedStringIndex = /* @__PURE__ */ new Map();
     let stringCellRefs = 0;
@@ -6668,58 +7508,84 @@ var doubanExporter = (() => {
       stringCellRefs += 1;
       return idx;
     };
-    const isNumericCell = (key, rawValue) => {
-      if (TEXT_FIELDS.has(key)) return false;
-      if (NUMERIC_FIELDS.has(key)) {
-        const n = Number(rawValue);
-        return Number.isFinite(n) && String(rawValue).trim() !== "";
+    const usedSheetNames = /* @__PURE__ */ new Set();
+    const sheetEntries = [];
+    list.forEach((sheet, idx) => {
+      const sheetNum = idx + 1;
+      const sheetName = sanitizeSheetName(sheet.name || `Sheet${sheetNum}`, usedSheetNames);
+      const headers = sheet.headers;
+      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+      const colKeys = headers.map((h) => h.key);
+      const colLabels = headers.map((h) => h.label);
+      const colCount = colKeys.length;
+      const lastCol = colName(colCount - 1);
+      const lastRow = rows.length + 1;
+      let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
+      for (let ci = 0; ci < colCount; ci++) {
+        const c = ci + 1;
+        const key = colKeys[ci];
+        const width = WIDE_FIELDS.has(key) ? 32 : NARROW_FIELDS.has(key) ? 12 : 20;
+        sheetXml += `<col min="${c}" max="${c}" width="${width}" customWidth="1"/>`;
       }
-      return false;
-    };
-    const lastCol = colName(colCount - 1);
-    const lastRow = rows.length + 1;
-    let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
-    for (let ci = 0; ci < colCount; ci++) {
-      const c = ci + 1;
-      sheetXml += `<col min="${c}" max="${c}" width="20" customWidth="1"/>`;
-    }
-    sheetXml += '</cols><sheetData><row r="1"><c r="A1" t="s"><v>' + getStringIndex(colLabels[0]) + "</v></c>";
-    for (let ci = 1; ci < colCount; ci++) {
-      const colChar = colName(ci);
-      sheetXml += `<c r="${colChar}1" t="s"><v>` + getStringIndex(colLabels[ci]) + "</v></c>";
-    }
-    sheetXml += "</row>";
-    rows.forEach((row, ri) => {
-      const r = ri + 2;
-      sheetXml += `<row r="${r}">`;
-      colKeys.forEach((key, ci) => {
+      sheetXml += '</cols><sheetData><row r="1">';
+      for (let ci = 0; ci < colCount; ci++) {
         const colChar = colName(ci);
-        const rawVal = row[key] !== void 0 && row[key] !== null ? row[key] : "";
-        if (isNumericCell(key, rawVal)) {
-          sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml(String(rawVal))}</v></c>`;
-        } else {
-          const si = getStringIndex(toCellString(rawVal));
-          sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
-        }
-      });
+        sheetXml += `<c r="${colChar}1" t="s"><v>${getStringIndex(colLabels[ci])}</v></c>`;
+      }
       sheetXml += "</row>";
+      rows.forEach((row, ri) => {
+        const r = ri + 2;
+        sheetXml += `<row r="${r}">`;
+        colKeys.forEach((key, ci) => {
+          const colChar = colName(ci);
+          const rawVal = row && row[key] !== void 0 && row[key] !== null ? row[key] : "";
+          if (isNumericCell(key, rawVal)) {
+            sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml(String(rawVal))}</v></c>`;
+          } else {
+            const si = getStringIndex(toCellString(rawVal));
+            sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
+          }
+        });
+        sheetXml += "</row>";
+      });
+      sheetXml += "</sheetData></worksheet>";
+      sheetEntries.push({
+        sheetNum,
+        sheetName,
+        relId: `rId${sheetNum}`,
+        partPath: `xl/worksheets/sheet${sheetNum}.xml`,
+        target: `worksheets/sheet${sheetNum}.xml`,
+        xml: sheetXml
+      });
     });
-    sheetXml += "</sheetData></worksheet>";
-    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + // P1-7：<t> 必须带 xml:space="preserve"，否则首尾空格会被 XML 解析器/电子表格吞掉
-    sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
-    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>';
-    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
+    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
+    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheetEntries.map((s) => `<sheet name="${escapeXml(s.sheetName)}" sheetId="${s.sheetNum}" r:id="${s.relId}"/>`).join("") + "</sheets></workbook>";
+    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheetEntries.map(
+      (s) => `<Override PartName="/${s.partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    ).join("") + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
     const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
-    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>';
+    const sstRelId = `rId${sheetEntries.length + 1}`;
+    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheetEntries.map(
+      (s) => `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.target}"/>`
+    ).join("") + `<Relationship Id="${sstRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
     const files = [
       { name: "[Content_Types].xml", content: contentTypesXml2 },
       { name: "_rels/.rels", content: relsXml },
       { name: "xl/workbook.xml", content: workbookXml },
       { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
-      { name: "xl/worksheets/sheet1.xml", content: sheetXml },
+      ...sheetEntries.map((s) => ({ name: s.partPath, content: s.xml })),
       { name: "xl/sharedStrings.xml", content: sstXml }
     ];
     return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
+  }
+  function buildXlsx(rows, headers, options = {}) {
+    return buildMultiSheetXlsx([
+      {
+        name: options && options.sheetName || "Sheet1",
+        rows,
+        headers
+      }
+    ]);
   }
   var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -7792,11 +8658,24 @@ var doubanExporter = (() => {
       medias,
       columnLabels: options && options.columnLabels ? options.columnLabels : null
     };
-    const spreadsheetHeaders = getSpreadsheetHeaders(selectedFields, headerOptions);
+    const tableMedia = (() => {
+      const want = String(selectedMedia || "").toLowerCase();
+      if (PER_MEDIA_TABLE_SCHEMAS[want] && (sortedItems.length === 0 || medias.length === 1 && medias[0] === want)) {
+        return want;
+      }
+      if (medias.length === 1 && PER_MEDIA_TABLE_SCHEMAS[medias[0]]) return medias[0];
+      return "";
+    })();
+    const tableOptions = {
+      ...headerOptions,
+      includeTechnicalFields: options && options.includeTechnicalFields,
+      legacyBilingualHeaders: Boolean(options && options.legacyBilingualHeaders)
+    };
+    const spreadsheetHeaders = tableMedia && !tableOptions.legacyBilingualHeaders ? getMediaTableHeaders(tableMedia, selectedFields, tableOptions) : getSpreadsheetHeaders(selectedFields, headerOptions);
     const notionHeaders = getNotionHeaders(selectedFields, headerOptions);
     const downloads = {};
     if (selectedFormats.has(EXPORT_FORMATS.SPREADSHEET)) {
-      const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
+      const spreadsheetRows = tableMedia && !tableOptions.legacyBilingualHeaders ? buildMediaTableRows(tableMedia, sortedItems, tableOptions) : buildSpreadsheetRows(sortedItems, headerOptions);
       const spreadsheetCsv = createCsvText(spreadsheetRows, spreadsheetHeaders);
       downloads.spreadsheet = {
         fileName: `${base}.csv`,
@@ -7873,8 +8752,42 @@ var doubanExporter = (() => {
       };
     }
     if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
-      const spreadsheetRows = buildSpreadsheetRows(sortedItems, headerOptions);
-      const spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
+      const spreadsheetRows = tableMedia && !tableOptions.legacyBilingualHeaders ? buildMediaTableRows(tableMedia, sortedItems, tableOptions) : buildSpreadsheetRows(sortedItems, headerOptions);
+      let spreadsheetXlsx;
+      if (tableMedia && !tableOptions.legacyBilingualHeaders) {
+        spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders, {
+          sheetName: MEDIA_SHEET_NAMES[tableMedia] || "Sheet1"
+        });
+      } else if (!tableOptions.legacyBilingualHeaders && medias.length > 1 && medias.some((m) => PER_MEDIA_TABLE_SCHEMAS[m])) {
+        const groupedByMedia = /* @__PURE__ */ new Map();
+        for (const it of sortedItems) {
+          const m = resolveItemMediaType(it);
+          const key = PER_MEDIA_TABLE_SCHEMAS[m] ? m : "other";
+          if (!groupedByMedia.has(key)) groupedByMedia.set(key, []);
+          groupedByMedia.get(key).push(it);
+        }
+        const sheets = [];
+        for (const m of ["book", "movie", "music", "note", "broadcast"]) {
+          const list = groupedByMedia.get(m);
+          if (!list || !list.length) continue;
+          sheets.push({
+            name: MEDIA_SHEET_NAMES[m],
+            headers: getMediaTableHeaders(m, selectedFields, tableOptions),
+            rows: buildMediaTableRows(m, list, tableOptions)
+          });
+        }
+        const otherList = groupedByMedia.get("other");
+        if (otherList && otherList.length) {
+          sheets.push({
+            name: "\u5176\u4ED6",
+            headers: spreadsheetHeaders,
+            rows: buildSpreadsheetRows(otherList, headerOptions)
+          });
+        }
+        spreadsheetXlsx = buildMultiSheetXlsx(sheets);
+      } else {
+        spreadsheetXlsx = buildXlsx(spreadsheetRows, spreadsheetHeaders);
+      }
       downloads.xlsx = {
         fileName: `${base}.xlsx`,
         content: spreadsheetXlsx,
@@ -7890,6 +8803,39 @@ var doubanExporter = (() => {
       };
     }
     return downloads;
+  }
+  function buildBackupWorkbook(groupedItems, options = {}) {
+    const entries = groupedItems instanceof Map ? [...groupedItems.entries()] : Object.entries(groupedItems || {});
+    const byGroup = new Map(entries);
+    const order = ["book", "movie", "music", "note", "broadcast"];
+    const sheets = [];
+    const sheetNames = [];
+    for (const media of order) {
+      const list = byGroup.get(media);
+      if (!Array.isArray(list) || !list.length) continue;
+      const sorted = sortItemsForArchive(list);
+      const fields = typeof options.fieldsForGroup === "function" ? options.fieldsForGroup(media) : options.fieldsForGroup instanceof Set ? options.fieldsForGroup : null;
+      const opts = {
+        columnLabels: options.columnLabels || null,
+        includeTechnicalFields: options.includeTechnicalFields,
+        legacyBilingualHeaders: Boolean(options.legacyBilingualHeaders)
+      };
+      const name = MEDIA_SHEET_NAMES[media] || media;
+      sheets.push({
+        name,
+        headers: getMediaTableHeaders(media, fields, opts),
+        rows: buildMediaTableRows(media, sorted, opts)
+      });
+      sheetNames.push(name);
+    }
+    if (!sheets.length) return null;
+    const baseName = options.baseName || `douban-backup-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`;
+    return {
+      fileName: `${baseName}.xlsx`,
+      content: buildMultiSheetXlsx(sheets),
+      mimeType: XLSX_MIME_TYPE,
+      sheetNames
+    };
   }
 
   // src/state.mjs
@@ -8447,6 +9393,88 @@ var doubanExporter = (() => {
     ];
   }
 
+  // src/platform-bridge.mjs
+  var EXT_FETCH_MESSAGE_TYPE = "DBX_FETCH_TEXT";
+  function isExtensionRuntime(env = globalThis) {
+    try {
+      const rt = env && env.chrome && env.chrome.runtime;
+      return Boolean(rt && typeof rt.id === "string" && rt.id.length > 0 && typeof rt.sendMessage === "function");
+    } catch (_) {
+      return false;
+    }
+  }
+  function getExtensionVersion(fallback = "", env = globalThis) {
+    try {
+      if (!isExtensionRuntime(env)) return fallback;
+      const manifest = typeof env.chrome.runtime.getManifest === "function" ? env.chrome.runtime.getManifest() : null;
+      return manifest && manifest.version || fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  function sendExtensionFetch(options, env = globalThis) {
+    const {
+      url,
+      timeoutMs = 25e3,
+      anonymous = false,
+      headers = {}
+    } = options || {};
+    return new Promise((resolve, reject) => {
+      if (!isExtensionRuntime(env)) {
+        reject(new Error("extension runtime unavailable"));
+        return;
+      }
+      const runtime = env.chrome.runtime;
+      const payload = {
+        type: EXT_FETCH_MESSAGE_TYPE,
+        url: String(url || ""),
+        timeoutMs: Number(timeoutMs) || 25e3,
+        anonymous: Boolean(anonymous),
+        headers: headers && typeof headers === "object" ? headers : {}
+      };
+      const handleResponse = (res) => {
+        const lastErr = runtime.lastError;
+        if (lastErr) {
+          reject(new Error(lastErr.message || "extension message error"));
+          return;
+        }
+        if (!res || typeof res !== "object") {
+          reject(new Error("extension empty response"));
+          return;
+        }
+        if (!res.ok) {
+          if (res.timeout) {
+            reject(new Error("extension fetch timeout"));
+            return;
+          }
+          const status = Number(res.status) || 0;
+          if (status > 0) {
+            const retry = res.retryAfter ? ` retry-after:${res.retryAfter}` : "";
+            reject(Object.assign(new Error(`HTTP ${status}${retry}`), { httpStatus: status }));
+            return;
+          }
+          reject(new Error(res.error || "extension fetch error"));
+          return;
+        }
+        resolve({
+          status: Number(res.status) || 200,
+          text: String(res.text || ""),
+          retryAfter: res.retryAfter || "",
+          finalUrl: res.finalUrl || payload.url
+        });
+      };
+      try {
+        const maybePromise = runtime.sendMessage(payload, handleResponse);
+        if (maybePromise && typeof maybePromise.catch === "function") {
+          maybePromise.catch(() => {
+          });
+        }
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err || "extension sendMessage error")));
+      }
+    });
+  }
+
   // src/fetch-scheduler.mjs
   var SCHEDULER_DEFAULTS = Object.freeze({
     // 同时处于「已发出、未返回」状态的请求数上限。
@@ -8754,7 +9782,7 @@ var doubanExporter = (() => {
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.9.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.10.0" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -8866,7 +9894,7 @@ var doubanExporter = (() => {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/?$/.test(location.pathname);
     }
     function isMediaListPage() {
-      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish)/.test(location.pathname);
+      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname);
     }
     function isDoulistPage() {
       return location.hostname === "www.douban.com" && /^\/doulist\/\d+\/?/.test(location.pathname);
@@ -8928,7 +9956,9 @@ var doubanExporter = (() => {
       if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
-      return location.pathname.includes("/wish") ? "wish" : "collect";
+      if (location.pathname.includes("/wish")) return "wish";
+      if (location.pathname.includes("/do")) return "do";
+      return "collect";
     }
     function getSourceIdFromUrl() {
       if (isDoulistPage()) return `doulist-${getDoulistIdFromUrl()}`;
@@ -9203,6 +10233,7 @@ var doubanExporter = (() => {
         </button>
       </div>
       <div id="douban-media-export-overlay-body" style="margin-top:8px;">
+        <div id="douban-media-export-progress" data-dbx-progress-wrap="1" style="display:none;margin-bottom:10px;"></div>
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
@@ -9228,6 +10259,136 @@ var doubanExporter = (() => {
       const el = qs("#douban-media-export-status", overlay);
       if (el) el.textContent = storageNotice ? `${message}
 ${storageNotice}` : message;
+    }
+    const STAGE_PILL_STYLE = {
+      done: "background:#e8f8ec;color:#1b7a38;border-color:#b7ebc6;",
+      running: "background:#e6f4ff;color:#0958d9;border-color:#91caff;font-weight:600;",
+      pending: "background:#f5f5f5;color:#777;border-color:#e5e5e5;",
+      partial: "background:#fff7e6;color:#b45309;border-color:#ffd591;",
+      failed: "background:#fff1f0;color:#cf1322;border-color:#ffa39e;"
+    };
+    const STAGE_PILL_MARK = {
+      done: "\u2713",
+      running: "\u25CF",
+      pending: "\u25CB",
+      partial: "\u26A0",
+      failed: "\u2715"
+    };
+    function renderOverlayProgress({ phase = "", percent = 0, stages = null, elapsedMs = 0, etaMs = 0, tone = "active" } = {}) {
+      const overlay = ensureOverlay();
+      const wrap = qs("#douban-media-export-progress", overlay);
+      if (!wrap) return;
+      const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+      wrap.style.display = "block";
+      wrap.setAttribute("data-dbx-progress-percent", String(clamped));
+      wrap.textContent = "";
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:5px;";
+      const left = document.createElement("span");
+      left.style.cssText = "font-weight:600;color:#222;";
+      left.textContent = phase || "\u6B63\u5728\u5904\u7406";
+      const right = document.createElement("span");
+      right.style.cssText = "color:#666;font-variant-numeric:tabular-nums;";
+      const metaParts = [`${clamped}%`];
+      if (elapsedMs > 0) metaParts.push(`\u5DF2\u7528 ${formatDurationClock(elapsedMs)}`);
+      if (etaMs > 0) metaParts.push(`\u9884\u8BA1\u5269\u4F59 ${formatDurationClock(etaMs)}`);
+      right.textContent = metaParts.join(" \xB7 ");
+      head.appendChild(left);
+      head.appendChild(right);
+      wrap.appendChild(head);
+      const track = document.createElement("div");
+      track.style.cssText = "width:100%;height:7px;background:#eceff1;border-radius:999px;overflow:hidden;";
+      const bar = document.createElement("div");
+      const barColor = tone === "warn" ? "#d97706" : tone === "done" ? "#16a34a" : "#00b51d";
+      bar.style.cssText = `height:100%;width:${clamped}%;background:${barColor};border-radius:999px;transition:width .2s ease;`;
+      track.appendChild(bar);
+      wrap.appendChild(track);
+      if (Array.isArray(stages) && stages.length) {
+        const activeStages = stages.filter((s) => s && s.state !== "skipped");
+        if (activeStages.length) {
+          const pills = document.createElement("div");
+          pills.setAttribute("data-dbx-stage-pills", "1");
+          pills.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;";
+          for (const st of activeStages) {
+            const pill = document.createElement("span");
+            pill.setAttribute("data-dbx-stage", st.key);
+            pill.setAttribute("data-dbx-stage-state", st.state);
+            const style = STAGE_PILL_STYLE[st.state] || STAGE_PILL_STYLE.pending;
+            pill.style.cssText = `display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border:1px solid;border-radius:999px;font-size:11px;line-height:1.4;${style}`;
+            const mark = STAGE_PILL_MARK[st.state] || "";
+            const countSuffix = st.items > 0 ? ` ${st.items}` : "";
+            pill.textContent = `${st.icon || ""}${st.label} ${mark}${countSuffix}`;
+            pills.appendChild(pill);
+          }
+          wrap.appendChild(pills);
+        }
+      }
+    }
+    function renderCompletionSummaryCard(summaryData, { onResume } = {}) {
+      const card = document.createElement("div");
+      card.setAttribute("data-dbx-completion-card", "1");
+      const bg = summaryData.incomplete ? "#fffbeb" : "#f0fdf4";
+      const border = summaryData.incomplete ? "#fcd34d" : "#bbf7d0";
+      const titleColor = summaryData.incomplete ? "#b45309" : "#15803d";
+      card.style.cssText = `padding:10px 12px;border:1px solid ${border};background:${bg};border-radius:8px;margin-bottom:8px;font-size:12px;color:#333;`;
+      const top = document.createElement("div");
+      top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;";
+      const badge = document.createElement("span");
+      badge.style.cssText = `font-weight:700;color:${titleColor};`;
+      badge.textContent = `${summaryData.incomplete ? "\u26A0 " : "\u2713 "}${summaryData.statusLabel}`;
+      const meta = document.createElement("span");
+      meta.style.cssText = "color:#666;font-size:11px;";
+      meta.textContent = `\u5171 ${summaryData.totalItems} \u6761 \xB7 ${summaryData.sizeLabel} \xB7 ${summaryData.elapsedLabel}`;
+      top.appendChild(badge);
+      top.appendChild(meta);
+      card.appendChild(top);
+      if (summaryData.categories.length || summaryData.hasMultiSheetXlsx) {
+        const chips = document.createElement("div");
+        chips.setAttribute("data-dbx-completion-cats", "1");
+        chips.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;";
+        for (const cat of summaryData.categories) {
+          const chip = document.createElement("span");
+          chip.style.cssText = "padding:2px 7px;background:#fff;border:1px solid #e5e7eb;border-radius:999px;font-size:11px;color:#374151;";
+          chip.textContent = `${cat.icon} ${cat.label} ${cat.count}`;
+          chips.appendChild(chip);
+        }
+        if (summaryData.hasMultiSheetXlsx) {
+          const wbChip = document.createElement("span");
+          wbChip.setAttribute("data-dbx-has-multisheet", "1");
+          wbChip.style.cssText = "padding:2px 7px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:999px;font-size:11px;color:#1d4ed8;font-weight:600;";
+          wbChip.textContent = "\u{1F4CA} \u542B\u591A\u8868\u6C47\u603B Excel";
+          chips.appendChild(wbChip);
+        }
+        card.appendChild(chips);
+      }
+      if (Array.isArray(summaryData.issueDetails) && summaryData.issueDetails.length) {
+        const details = document.createElement("details");
+        details.setAttribute("data-dbx-completion-issues", "1");
+        details.style.cssText = "margin-top:8px;padding:6px 8px;background:#fff;border:1px solid #fde68a;border-radius:6px;font-size:11px;color:#78350f;";
+        const sumEl = document.createElement("summary");
+        sumEl.style.cssText = "cursor:pointer;font-weight:600;";
+        sumEl.textContent = `\u67E5\u770B ${summaryData.issueDetails.length} \u6761\u5931\u8D25/\u6CE8\u610F\u4E8B\u9879`;
+        details.appendChild(sumEl);
+        const ul = document.createElement("ul");
+        ul.style.cssText = "margin:6px 0 0 16px;padding:0;line-height:1.5;";
+        for (const msg of summaryData.issueDetails.slice(0, 12)) {
+          const li = document.createElement("li");
+          li.textContent = msg;
+          ul.appendChild(li);
+        }
+        details.appendChild(ul);
+        card.appendChild(details);
+      }
+      if (summaryData.incomplete && typeof onResume === "function") {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.setAttribute("data-dbx-action", "resume-backup");
+        resumeBtn.style.cssText = "margin-top:8px;width:100%;padding:7px 10px;border:1px solid #d97706;background:#fff;color:#b45309;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;";
+        resumeBtn.textContent = "\u7EE7\u7EED\u65AD\u70B9\u8865\u6293";
+        resumeBtn.addEventListener("click", () => onResume());
+        card.appendChild(resumeBtn);
+      }
+      return card;
     }
     function setOverlayActions(html) {
       const overlay = ensureOverlay();
@@ -9351,66 +10512,49 @@ ${storageNotice}` : message;
       const panel = createFloatingPanel();
       const panelTitle = qs("#douban-media-export-panel-title", panel);
       const panelBody = qs("#douban-media-export-panel-body", panel);
-      if (panelTitle) panelTitle.textContent = "\u8C46\u74E3\u4E66\u5F71\u97F3\u76EE\u5F55\u5BFC\u51FA";
+      if (panelTitle) panelTitle.textContent = "\u8C46\u74E3\u6570\u636E\u5907\u4EFD\u4E0E\u5BFC\u51FA";
       if (!panelBody) return;
       panelBody.innerHTML = `
-      <div style="color:#666;margin-bottom:10px;">
-        \u5BFC\u51FA\u4E66\u7C4D\u3001\u7535\u5F71\u3001\u97F3\u4E50\u76EE\u5F55\u3002
-        <br>Notion \u8BF7\u7528 <b>*.notion.csv</b>\u3002
-      </div>
-
-      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:8px;padding:10px;margin-bottom:12px;">
-        <div style="font-weight:600;margin-bottom:6px;">\u4E00\u952E\u5168\u91CF\u5907\u4EFD</div>
-        <div style="color:#666;font-size:12px;margin-bottom:8px;">
-          \u4E00\u6B21\u628A\u4E66\u7C4D / \u7535\u5F71 / \u97F3\u4E50 / \u65E5\u8BB0 / \u5E7F\u64AD\u5168\u90E8\u6293\u5B8C\uFF0C
-          \u6253\u6210\u4E00\u4E2A zip\uFF08\u9644 MANIFEST.json \u6E05\u5355\uFF09\u3002
-          \u4E2D\u9014\u53EF\u505C\uFF0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002
+      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:10px;padding:12px;margin-bottom:10px;">
+        <div style="font-weight:600;font-size:14px;color:#1a3a6c;margin-bottom:4px;">\u4E00\u952E\u5168\u91CF\u5907\u4EFD</div>
+        <div style="color:#556;font-size:12px;line-height:1.5;margin-bottom:10px;">
+          \u81EA\u52A8\u6293\u53D6\u4E66 / \u5F71 / \u97F3 / \u65E5\u8BB0 / \u5E7F\u64AD\u5168\u90E8\u8BE6\u60C5\u4E0E\u6B63\u6587\uFF0C\u6309\u7C7B\u578B\u5206\u8868\u5BFC\u51FA\uFF08\u542B\u591A Sheet Excel + JSON + Markdown\uFF09\u3002\u4E2D\u9014\u53EF\u505C\uFF0C\u65AD\u70B9\u7EE7\u7EED\u3002
         </div>
-        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u65F6\u95F4\u8303\u56F4\uFF08\u4F5C\u7528\u4E8E\u65E5\u8BB0\u4E0E\u5E7F\u64AD\uFF09</label>
-        <select id="douban-backup-time-range"
-                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
-          ${timeRangeSelectOptions()}
-        </select>
-        <div id="douban-backup-time-extra" style="display:none;margin-bottom:8px;">
-          <select id="douban-backup-year"
-                  style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
-            ${yearOptions()}
-          </select>
-          <input id="douban-backup-from" type="text" placeholder="2024-01-01"
-                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
-          <input id="douban-backup-to" type="text" placeholder="2024-12-31"
-                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box;">
-        </div>
-        <button id="douban-backup-all-button"
-                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px;border-radius:6px;cursor:pointer;font-weight:600;">
+        <button id="douban-backup-all-button" type="button"
+                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px 12px;border-radius:7px;cursor:pointer;font-weight:600;font-size:13px;">
           \u5F00\u59CB\u4E00\u952E\u5168\u91CF\u5907\u4EFD
         </button>
-        <button id="douban-backup-preview-button"
-                style="width:100%;margin-top:8px;border:1px solid #2c7be5;background:#fff;color:#2c7be5;padding:8px;border-radius:6px;cursor:pointer;font-size:12px;">
-          \u5148\u770B\u4E00\u773C\u4F1A\u5BFC\u51FA\u4EC0\u4E48 \xB7 \u53EF\u8C03\u6574\u8303\u56F4
+        <button id="douban-backup-custom-button" type="button"
+                style="width:100%;margin-top:8px;border:1px solid #2c7be5;background:#fff;color:#2c7be5;padding:8px 10px;border-radius:7px;cursor:pointer;font-size:12px;font-weight:500;">
+          \u81EA\u5B9A\u4E49\u5BFC\u51FA\u2026\uFF08\u81EA\u9009\u5185\u5BB9 / \u65F6\u95F4 / \u683C\u5F0F / \u6A21\u5F0F\uFF09
         </button>
+        <div style="margin-top:6px;text-align:right;">
+          <button id="douban-backup-preview-button" type="button"
+                  style="border:none;background:transparent;color:#5b7bb2;padding:2px 0;cursor:pointer;font-size:11px;text-decoration:underline;">
+            \u5148\u770B\u4E00\u773C\u4F1A\u5BFC\u51FA\u4EC0\u4E48
+          </button>
+        </div>
       </div>
 
-      <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
-      <select id="douban-media-export-format"
-              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        ${formatSelectOptions()}
-      </select>
-
-      <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
+      <details id="douban-quick-single-exports" style="border:1px solid #eee;border-radius:8px;padding:8px 10px;margin-bottom:10px;background:#fafafa;">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#444;list-style:none;display:flex;justify-content:space-between;align-items:center;">
+          <span>\u5355\u9879\u5FEB\u6377\u5BFC\u51FA\uFF08\u4E66 / \u5F71 / \u97F3 / \u65E5\u8BB0 / \u5E7F\u64AD\uFF09</span>
+          <span style="font-size:11px;color:#888;">\u5C55\u5F00 \u25BE</span>
+        </summary>
+        <div style="margin-top:10px;">
+          <label style="display:block;margin-bottom:4px;font-size:12px;font-weight:600;color:#555;">\u5355\u9879\u5BFC\u51FA\u683C\u5F0F</label>
+          <select id="douban-media-export-format"
+                  style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;margin-bottom:10px;font-size:12px;">
+            ${formatSelectOptions()}
+          </select>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;" id="douban-media-export-buttons"></div>
+        </div>
+      </details>
     `;
       renderProfileBar(panelBody);
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
-      const backupRange = qs("#douban-backup-time-range", panelBody);
-      const backupExtra = qs("#douban-backup-time-extra", panelBody);
-      const syncBackupRange = () => {
-        const need = backupRange?.value === TIME_FILTER_MODES.YEAR || backupRange?.value === TIME_FILTER_MODES.CUSTOM;
-        if (backupExtra) backupExtra.style.display = need ? "block" : "none";
-      };
-      backupRange?.addEventListener("change", syncBackupRange);
-      syncBackupRange();
-      const startBackup = () => {
+      const startBackup = (timeSpec = null) => {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/`);
         url.searchParams.set("start", "0");
         applyExportParams(url, {
@@ -9419,22 +10563,37 @@ ${storageNotice}` : message;
           mode: BACKUP_STATE_MODE,
           format: EXPORT_FORMATS.ALL
         });
-        applyTimeFilterParams(url, {
-          mode: backupRange?.value || TIME_FILTER_MODES.ALL,
-          year: qs("#douban-backup-year", panelBody)?.value,
-          from: qs("#douban-backup-from", panelBody)?.value,
-          to: qs("#douban-backup-to", panelBody)?.value
-        });
+        applyTimeFilterParams(url, timeSpec || { mode: TIME_FILTER_MODES.ALL });
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       };
       qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
-        takePendingBackupScope();
-        startBackup();
+        const autoPlan = profileAutoPlan();
+        if (autoPlan) {
+          takePendingBackupScope();
+          startBackup(autoPlan.time || null);
+          return;
+        }
+        const include = defaultBackupInclude();
+        const oneClickScope = {
+          include,
+          statuses: statusesFromInclude(include),
+          enrichDetails: true,
+          formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.SPREADSHEET, EXPORT_FORMATS.JSON, EXPORT_FORMATS.OBSIDIAN],
+          timeSpec: { mode: TIME_FILTER_MODES.ALL },
+          legacyBilingualHeaders: false,
+          preconfigured: true
+        };
+        savePendingBackupScope(oneClickScope);
+        startBackup(oneClickScope.timeSpec);
+      });
+      qs("#douban-backup-custom-button", panelBody)?.addEventListener("click", async () => {
+        const config = await promptUnifiedBackupConfig(people);
+        if (!config) return;
+        savePendingBackupScope(config);
+        startBackup(config.timeSpec || null);
       });
       qs("#douban-backup-preview-button", panelBody)?.addEventListener("click", async () => {
-        const result = await promptBackupPreview(people, {
-          timeLabel: backupRange?.selectedOptions?.[0]?.textContent || ""
-        });
+        const result = await promptBackupPreview(people, { timeLabel: "" });
         if (!result || result.action === "cancel") return;
         if (result.action === "go") {
           savePendingBackupScope(result.scope);
@@ -9461,9 +10620,10 @@ ${storageNotice}` : message;
         border:none;
         background:${conf.iconColor};
         color:#fff;
-        padding:8px 10px;
+        padding:7px 8px;
         border-radius:6px;
         cursor:pointer;
+        font-size:12px;
       `;
         btn.textContent = mode === "collect" ? conf.collectText : conf.wishText;
         btn.addEventListener("click", () => {
@@ -9484,10 +10644,10 @@ ${storageNotice}` : message;
       border:none;
       background:${noteConf.iconColor};
       color:#fff;
-      padding:8px 10px;
+      padding:7px 8px;
       border-radius:6px;
       cursor:pointer;
-      margin-top:4px;
+      font-size:12px;
     `;
       noteBtn.textContent = noteConf.collectText;
       noteBtn.addEventListener("click", () => {
@@ -9506,10 +10666,10 @@ ${storageNotice}` : message;
       border:none;
       background:${broadcastConf.iconColor};
       color:#fff;
-      padding:8px 10px;
+      padding:7px 8px;
       border-radius:6px;
       cursor:pointer;
-      margin-top:4px;
+      font-size:12px;
     `;
       broadcastBtn.textContent = broadcastConf.collectText;
       broadcastBtn.addEventListener("click", () => {
@@ -9525,6 +10685,86 @@ ${storageNotice}` : message;
       } catch (error) {
         console.warn("[\u8C46\u74E3\u5907\u4EFD] archive-section-failed: " + String(error && error.message || error));
       }
+    }
+    function injectMediaListLinks() {
+      const people = getPeopleIdFromUrl();
+      const media = getMediaTypeFromHost();
+      const mode = getListModeFromUrl();
+      if (!people || !["book", "movie", "music"].includes(media)) return;
+      const MEDIA_META = {
+        book: { label: "\u4E66\u7C4D", color: "#1b7f4b" },
+        movie: { label: "\u7535\u5F71", color: "#2c7be5" },
+        music: { label: "\u97F3\u4E50", color: "#d9534f" }
+      };
+      const meta = MEDIA_META[media];
+      const statusLabel = labelForCode(media, mode);
+      const panel = createFloatingPanel();
+      const panelTitle = qs("#douban-media-export-panel-title", panel);
+      const panelBody = qs("#douban-media-export-panel-body", panel);
+      if (panelTitle) panelTitle.textContent = `\u8C46\u74E3${meta.label}\u5BFC\u51FA\uFF08${statusLabel}\uFF09`;
+      if (!panelBody) return;
+      panelBody.innerHTML = `
+      <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
+        \u5BFC\u51FA\u5F53\u524D\u300C<b>${statusLabel}</b>\u300D\u5217\u8868\uFF0C\u4F7F\u7528${meta.label}\u4E13\u5C5E\u5E72\u51C0\u8868\u683C\uFF0C\u5E76\u81EA\u52A8\u8865\u6293\u8BE6\u60C5\u9875\u5B57\u6BB5\u3002
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">\u65F6\u95F4\u8303\u56F4</label>
+      <select id="douban-media-time-range"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+        ${timeRangeSelectOptions()}
+      </select>
+      <div id="douban-media-time-extra" style="display:none;margin-bottom:10px;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u5E74\u4EFD</label>
+        <select id="douban-media-year"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${yearOptions()}
+        </select>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u8D77\u59CB\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-media-from" type="text" placeholder="2024-01-01"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u7ED3\u675F\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-media-to" type="text" placeholder="2024-12-31"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
+      <select id="douban-media-export-format"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
+        ${formatSelectOptions()}
+      </select>
+
+      <button id="douban-media-list-export-button"
+              style="width:100%;border:none;background:${meta.color};color:#fff;padding:9px 10px;border-radius:6px;cursor:pointer;font-weight:600;">
+        \u5BFC\u51FA\u5F53\u524D\u300C${statusLabel}\u300D\u5217\u8868
+      </button>
+      <div style="margin-top:8px;text-align:center;">
+        <a href="https://www.douban.com/people/${people}/" style="font-size:12px;color:#2c7be5;text-decoration:none;">\u9700\u8981\u8DE8\u7C7B\u522B\u6C47\u603B\uFF1F\u524D\u5F80\u4E2A\u4EBA\u4E3B\u9875\u4E00\u952E\u5168\u91CF\u5907\u4EFD \u2192</a>
+      </div>
+    `;
+      renderProfileBar(panelBody);
+      const select = qs("#douban-media-export-format", panelBody);
+      const range = qs("#douban-media-time-range", panelBody);
+      const extra = qs("#douban-media-time-extra", panelBody);
+      const syncMediaTime = () => {
+        const need = range?.value === TIME_FILTER_MODES.YEAR || range?.value === TIME_FILTER_MODES.CUSTOM;
+        if (extra) extra.style.display = need ? "block" : "none";
+      };
+      range?.addEventListener("change", syncMediaTime);
+      syncMediaTime();
+      const button = qs("#douban-media-list-export-button", panelBody);
+      button?.addEventListener("click", () => {
+        const format = select?.value || EXPORT_FORMATS.ALL;
+        const url = new URL(location.href);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, { sourceId: people, media, mode, format });
+        applyTimeFilterParams(url, {
+          mode: range?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-media-year", panelBody)?.value || "",
+          from: qs("#douban-media-from", panelBody)?.value || "",
+          to: qs("#douban-media-to", panelBody)?.value || ""
+        });
+        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+      });
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -9569,7 +10809,26 @@ ${storageNotice}` : message;
       if (!panelBody) return;
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;">
-        \u5BFC\u51FA\u4F60\u7684\u8C46\u74E3\u65E5\u8BB0\u3002<br>\u65E5\u8BB0\u5185\u5BB9\u5C06\u4EE5 Markdown / JSON \u5F62\u5F0F\u4FDD\u5B58\u3002
+        \u5BFC\u51FA\u4F60\u7684\u8C46\u74E3\u65E5\u8BB0\uFF08\u81EA\u52A8\u8865\u6293\u5B8C\u6574\u6B63\u6587\u3001\u56FE\u7247\u4E0E\u6807\u7B7E\uFF09\u3002<br>\u652F\u6301\u4E13\u5C5E\u65E5\u8BB0\u8868\u683C\uFF08Excel / CSV\uFF09\u3001Word\u3001Obsidian Markdown \u4E0E JSON\u3002
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">\u65F6\u95F4\u8303\u56F4</label>
+      <select id="douban-note-time-range"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+        ${timeRangeSelectOptions()}
+      </select>
+      <div id="douban-note-time-extra" style="display:none;margin-bottom:10px;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u5E74\u4EFD</label>
+        <select id="douban-note-year"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${yearOptions()}
+        </select>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u8D77\u59CB\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-note-from" type="text" placeholder="2024-01-01"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u7ED3\u675F\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-note-to" type="text" placeholder="2024-12-31"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
@@ -9585,12 +10844,26 @@ ${storageNotice}` : message;
     `;
       renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
+      const range = qs("#douban-note-time-range", panelBody);
+      const extra = qs("#douban-note-time-extra", panelBody);
+      const syncNoteTime = () => {
+        const need = range?.value === TIME_FILTER_MODES.YEAR || range?.value === TIME_FILTER_MODES.CUSTOM;
+        if (extra) extra.style.display = need ? "block" : "none";
+      };
+      range?.addEventListener("change", syncNoteTime);
+      syncNoteTime();
       const button = qs("#douban-note-export-button", panelBody);
       button?.addEventListener("click", () => {
         const format = select?.value || EXPORT_FORMATS.ALL;
         const url = new URL(location.href);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people, media: "note", mode: "note", format });
+        applyTimeFilterParams(url, {
+          mode: range?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-note-year", panelBody)?.value || "",
+          from: qs("#douban-note-from", panelBody)?.value || "",
+          to: qs("#douban-note-to", panelBody)?.value || ""
+        });
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
     }
@@ -9762,11 +11035,9 @@ ${storageNotice}` : message;
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
         const actualMedia = detectMediaFromSubjectUrl(link);
-        const title = normalizeText(
-          anchor.textContent || anchor.getAttribute("title")
-        );
-        if (!title) return;
         const node = findItemContainer(anchor, doc) || anchor;
+        const title = extractListItemTitle(anchor, node);
+        if (!title) return;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -9801,6 +11072,13 @@ ${storageNotice}` : message;
         const introEl = qs(".intro", node) || qs(".abstract", node);
         if (introEl) {
           item.intro = normalizeText(introEl.textContent);
+          const fallback = parseListIntroFallback(actualMedia, item.intro);
+          if (fallback.author && !item.author) item.author = fallback.author;
+          if (fallback.creators && !item.creators) item.creators = fallback.creators;
+          if (fallback.publisherOrStudio && !item.publisherOrStudio) item.publisherOrStudio = fallback.publisherOrStudio;
+          if (fallback.dateText && !item.dateText) item.dateText = fallback.dateText;
+          if (fallback.year && !item.year) item.year = fallback.year;
+          if (fallback.price && !item.price) item.price = fallback.price;
         }
         seen.add(subjectId);
         items.push(item);
@@ -9814,6 +11092,20 @@ ${storageNotice}` : message;
       });
     }
     function httpGetTextRaw(url) {
+      if (isExtensionRuntime()) {
+        return sendExtensionFetch({
+          url,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          anonymous: false,
+          headers: {
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+          }
+        }).then((res) => {
+          if (res.text) return res.text;
+          throw new Error(`HTTP ${res.status || 0}`);
+        });
+      }
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -9867,7 +11159,8 @@ ${storageNotice}` : message;
               `HTTP ${resp.status}${retryAfter ? ` retry-after:${retryAfter}` : ""}`
             );
           }
-          return resp.text();
+          const contentType = resp.headers.get("content-type") || "";
+          return resp.arrayBuffer().then((buf) => decodeHtmlBytes(new Uint8Array(buf), contentType).text);
         }).then((text) => {
           try {
             const doc = new DOMParser().parseFromString(text, "text/html");
@@ -10092,6 +11385,17 @@ ${storageNotice}` : message;
     const UPDATE_DOWNLOAD_URL = RAW_BASE + "main/script.user.js";
     let updateCheckInFlight = false;
     function currentInstallChannel() {
+      if (isExtensionRuntime()) {
+        return {
+          version: getExtensionVersion(SCRIPT_VERSION),
+          canAutoUpdate: true,
+          kind: "extension",
+          label: "\u6D4F\u89C8\u5668\u6269\u5C55\uFF08Chrome / Edge\uFF09",
+          detail: "\u5F53\u524D\u4EE5\u72EC\u7ACB\u6D4F\u89C8\u5668\u6269\u5C55\u6A21\u5F0F\u8FD0\u884C\uFF0C\u4E0D\u4F9D\u8D56\u6CB9\u7334/\u811A\u672C\u732B\u7B49\u811A\u672C\u7BA1\u7406\u5668\u3002",
+          updateUrl: "",
+          downloadUrl: ""
+        };
+      }
       let script = {};
       try {
         script = typeof GM_info === "object" && GM_info && GM_info.script || {};
@@ -10106,6 +11410,17 @@ ${storageNotice}` : message;
       });
     }
     function fetchUpdateMeta(url) {
+      if (isExtensionRuntime()) {
+        return sendExtensionFetch({
+          url,
+          timeoutMs: 15e3,
+          anonymous: true,
+          headers: { "Cache-Control": "no-cache" }
+        }).then((res) => {
+          if (res.text) return res.text;
+          throw Object.assign(new Error("HTTP " + (res.status || 0)), { httpStatus: res.status || 0 });
+        });
+      }
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -10557,23 +11872,8 @@ ${storageNotice}` : message;
     }
     function parseDetailByMedia(media, item, doc) {
       const infoMap = extractInfoMap(doc);
-      const rawTitleEl = qs(
-        "#wrapper h1 span",
-        doc
-      ) || qs(
-        "h1 span",
-        doc
-      ) || qs(
-        "h1",
-        doc
-      ) || // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
-      qs(
-        "h1 a",
-        doc
-      );
-      const rawTitleText = rawTitleEl?.textContent || item.title || "";
-      const titleEncoding = detectEncodingIssues(rawTitleText);
-      const title = normalizeText(rawTitleText) || item.title;
+      const titleResult = extractDetailTitle(doc, item.title || "");
+      const title = titleResult.title || item.title;
       const cover = qs(
         "#mainpic img",
         doc
@@ -10592,6 +11892,19 @@ ${storageNotice}` : message;
           doc
         )?.textContent
       ) || "";
+      const pickSafeIndentSummary = () => {
+        const candidates = qsa(".related_info .indent", doc);
+        for (const el of candidates) {
+          if (el.closest && el.closest("#comments-section, .comment-list, .track-list, #reviews")) continue;
+          if (el.querySelector && el.querySelector(".comment-item, .comment-info, .comment-vote")) continue;
+          const hiddenAll = qs("span.all.hidden", el);
+          const raw = (hiddenAll || el).textContent || "";
+          if (/\d+\s+有用\s+\S+\s+\d{4}-\d{2}-\d{2}/.test(raw)) continue;
+          const cleaned = normalizeText(raw);
+          if (cleaned) return cleaned;
+        }
+        return "";
+      };
       const summary = normalizeText(
         qs(
           "#link-report-intra span.all.hidden",
@@ -10600,22 +11913,13 @@ ${storageNotice}` : message;
           '#link-report span[property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent span.all.hidden",
-          doc
-        )?.textContent || qs(
-          ".related_info .indent",
-          doc
-        )?.textContent || // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
-        // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
-        // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
-        qs(
           '#link-report [property="v:summary"]',
           doc
         )?.textContent || qs(
           '[property="v:summary"]',
           doc
         )?.textContent
-      ) || "";
+      ) || pickSafeIndentSummary();
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -10783,7 +12087,16 @@ ${storageNotice}` : message;
             "\u827A\u672F\u5BB6",
             "\u4F5C\u8005"
           ]
-        ) || item.intro || "";
+        ) || parseListIntroFallback("music", item.intro).creators || item.intro || "";
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u53C8\u540D",
+            "\u522B\u540D",
+            "\u526F\u6807\u9898",
+            "\u539F\u4F5C\u540D"
+          ]
+        );
         countryOrRegion = getInfoValue(
           infoMap,
           [
@@ -10882,7 +12195,7 @@ ${storageNotice}` : message;
         // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
         fetchStatus: "skipped",
         fetchError: "",
-        encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
+        encodingStatus: titleResult.encodingStatus === "ok" && detectEncodingIssues(`${creators} ${summary}`).hasIssues ? "suspected-mojibake" : titleResult.encodingStatus
       };
     }
     async function enrichItem(item) {
@@ -10968,6 +12281,12 @@ ${storageNotice}` : message;
         const snap = progress.snapshot();
         const eta = snap.etaMs > 0 ? `\u9884\u8BA1\u5269\u4F59\uFF1A${Math.max(1, Math.round(snap.etaMs / 1e3))}s
 ` : "";
+        renderOverlayProgress({
+          phase: `\u8865\u5168\u8BE6\u60C5\u9875 (${snap.done}/${snap.total})`,
+          percent: snap.percent,
+          etaMs: snap.etaMs,
+          tone: "active"
+        });
         setOverlayStatus(
           `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875\u2026\uFF08\u5E76\u53D1 ${DETAIL_CONCURRENCY}\uFF09
 \u672C\u9875\u8FDB\u5EA6\uFF1A${snap.done}/${snap.total}\uFF08${snap.percent}%\uFF09
@@ -11049,15 +12368,18 @@ ${storageNotice}` : message;
       }
       return "";
     }
-    function buildNextPageUrl(nextHref, runId, media, mode, format, sourceId) {
+    function buildNextPageUrl(nextHref, runId, media, mode, format, sourceId, timeSpec = null) {
       const nextUrl = new URL(
         nextHref,
         location.href
       );
       applyExportParams(nextUrl, { sourceId, media, mode, format, runId });
+      if (timeSpec && timeSpec.mode && timeSpec.mode !== TIME_FILTER_MODES.ALL) {
+        applyTimeFilterParams(nextUrl, timeSpec);
+      }
       return nextUrl.toString();
     }
-    function getNextPageUrl(runId, media, mode, format, sourceId) {
+    function getNextPageUrl(runId, media, mode, format, sourceId, timeSpec = null) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) {
         return "";
@@ -11068,7 +12390,8 @@ ${storageNotice}` : message;
         media,
         mode,
         format,
-        sourceId
+        sourceId,
+        timeSpec
       );
     }
     function createBlobUrl(content, mimeType) {
@@ -12159,10 +13482,329 @@ ${lines.join("\n")}${plan.warnings.length ? `
         syncEnrichNotice(dlg.panel);
       });
     }
+    function promptUnifiedBackupConfig(people) {
+      return new Promise((resolve) => {
+        const defs = backupTaskDefinitions();
+        const profile = activeProfile();
+        const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
+        const initialKeys = scoped ? defs.map((d) => d.key).filter((key) => scoped.has(key)) : Object.keys(defaultBackupInclude());
+        const initialScope = new Set(initialKeys);
+        const makeSectionHeading = (step, textLabel) => {
+          const el = document.createElement("div");
+          el.style.cssText = "font-weight:600;font-size:13px;color:#1a3a6c;margin:14px 0 6px 0;padding-top:10px;border-top:1px solid #eee;";
+          el.textContent = `${step} ${textLabel}`;
+          return el;
+        };
+        const h1 = makeSectionHeading("\u2460", "\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u5185\u5BB9\u4E0E\u72B6\u6001");
+        h1.style.marginTop = "4px";
+        h1.style.borderTop = "none";
+        h1.style.paddingTop = "0";
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:12px;margin:8px 0 4px 0;color:#444;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initialScope.has(key))
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+        const PRESETS = [
+          { label: "\u5168\u90E8", pick: null },
+          { label: "\u53EA\u8981\u4E66\u5F71\u97F3", pick: (k) => /^(book|movie|music)-/.test(k) },
+          { label: "\u53EA\u8981\u4E66\u7C4D", pick: (k) => /^book-/.test(k) },
+          { label: "\u53EA\u8981\u7535\u5F71", pick: (k) => /^movie-/.test(k) },
+          { label: "\u53EA\u8981\u97F3\u4E50", pick: (k) => /^music-/.test(k) },
+          { label: "\u53EA\u8981\u65E5\u8BB0 + \u5E7F\u64AD", pick: (k) => /^(notes|broadcasts)$/.test(k) }
+        ];
+        const presetBar = document.createElement("div");
+        presetBar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px 0;";
+        presetBar.setAttribute("data-dbx-scope-presets", "1");
+        for (const preset of PRESETS) {
+          const btnP = document.createElement("button");
+          btnP.type = "button";
+          btnP.style.cssText = "border:1px solid #c9daf8;background:#f5f9ff;color:#2c7be5;border-radius:14px;padding:3px 10px;font-size:12px;cursor:pointer;";
+          btnP.textContent = preset.label;
+          btnP.addEventListener("click", () => {
+            for (const section of sections) {
+              const keys = section.tasks.map((t) => t.key).filter((key) => !preset.pick || preset.pick(key));
+              section.list.setAll(false);
+              section.list.apply(keys);
+              for (const input of section.list.inputs) input.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            renderSummary();
+          });
+          presetBar.appendChild(btnP);
+        }
+        const h2 = makeSectionHeading("\u2461", "\u65F6\u95F4\u8303\u56F4\uFF08\u4F5C\u7528\u4E8E\u4E66\u5F71\u97F3\u6807\u8BB0\u65E5\u671F\u3001\u65E5\u8BB0\u4E0E\u5E7F\u64AD\uFF09");
+        const timeWrap = document.createElement("div");
+        timeWrap.setAttribute("data-dbx-unified-time", "1");
+        timeWrap.innerHTML = `
+          <select id="dbx-unified-time-range" style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;">
+            ${timeRangeSelectOptions()}
+          </select>
+          <div id="dbx-unified-time-extra" style="display:none;margin-top:8px;display:none;">
+            <select id="dbx-unified-time-year" style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;margin-bottom:6px;font-size:12px;">
+              ${yearOptions()}
+            </select>
+            <div style="display:flex;gap:6px;">
+              <input id="dbx-unified-time-from" type="text" placeholder="\u8D77\u59CB 2024-01-01" style="flex:1;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;box-sizing:border-box;">
+              <input id="dbx-unified-time-to" type="text" placeholder="\u7ED3\u675F 2024-12-31" style="flex:1;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;box-sizing:border-box;">
+            </div>
+          </div>
+        `;
+        const timeRangeEl = timeWrap.querySelector("#dbx-unified-time-range");
+        const timeExtraEl = timeWrap.querySelector("#dbx-unified-time-extra");
+        const timeYearEl = timeWrap.querySelector("#dbx-unified-time-year");
+        const timeFromEl = timeWrap.querySelector("#dbx-unified-time-from");
+        const timeToEl = timeWrap.querySelector("#dbx-unified-time-to");
+        if (profile && profile.time && profile.time.mode) {
+          timeRangeEl.value = profile.time.mode;
+          if (profile.time.year && timeYearEl) timeYearEl.value = String(profile.time.year);
+          if (profile.time.from && timeFromEl) timeFromEl.value = String(profile.time.from);
+          if (profile.time.to && timeToEl) timeToEl.value = String(profile.time.to);
+        }
+        const syncTimeExtra = () => {
+          const mode = timeRangeEl.value;
+          const showYear = mode === TIME_FILTER_MODES.YEAR;
+          const showCustom = mode === TIME_FILTER_MODES.CUSTOM;
+          timeExtraEl.style.display = showYear || showCustom ? "block" : "none";
+          if (timeYearEl) timeYearEl.style.display = showYear ? "block" : "none";
+          if (timeFromEl && timeFromEl.parentElement) timeFromEl.parentElement.style.display = showCustom ? "flex" : "none";
+        };
+        timeRangeEl.addEventListener("change", syncTimeExtra);
+        syncTimeExtra();
+        const readTimeSpec = () => ({
+          mode: timeRangeEl.value || TIME_FILTER_MODES.ALL,
+          year: timeYearEl ? timeYearEl.value : "",
+          from: timeFromEl ? timeFromEl.value.trim() : "",
+          to: timeToEl ? timeToEl.value.trim() : ""
+        });
+        const h3 = makeSectionHeading("\u2462", "\u5BFC\u51FA\u683C\u5F0F\uFF08\u6309\u7C7B\u578B\u72EC\u7ACB\u5206\u8868\uFF09");
+        const defaultFormats = profile && Array.isArray(profile.formats) && profile.formats.length ? profile.formats : [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON];
+        const formatGroup = createCheckboxList(document, {
+          options: [
+            { key: EXPORT_FORMATS.XLSX, label: "Excel \u5DE5\u4F5C\u7C3F (.xlsx\uFF0C\u542B\u591A Sheet \u6C47\u603B\u603B\u8868 \xB7 \u63A8\u8350)" },
+            { key: EXPORT_FORMATS.JSON, label: "\u539F\u59CB JSON \u5907\u4EFD\uFF08\u5B8C\u6574\u6570\u636E\u5F52\u6863 \xB7 \u63A8\u8350\uFF09" },
+            { key: EXPORT_FORMATS.SPREADSHEET, label: "\u901A\u7528\u8868\u683C CSV\uFF08\u5404\u7C7B\u578B\u72EC\u7ACB\u5E72\u51C0\u8868\u5934\uFF09" },
+            { key: EXPORT_FORMATS.OBSIDIAN, label: "Markdown / Obsidian \u7B14\u8BB0" },
+            { key: EXPORT_FORMATS.NOTION, label: "Notion \u5206\u5E93\u5305\uFF08CSV + \u89C6\u56FE\u914D\u7F6E + \u6307\u5357\uFF09" },
+            { key: EXPORT_FORMATS.DOCX, label: "Word \u6587\u6863 (.docx\uFF0C\u9002\u5408\u65E5\u8BB0\u6253\u5370\u9605\u8BFB)" }
+          ],
+          checked: defaultFormats,
+          showToolbar: true
+        });
+        formatGroup.container.setAttribute("data-dbx-unified-formats", "1");
+        const h4 = makeSectionHeading("\u2463", "\u6293\u53D6\u6DF1\u5EA6");
+        const enrichChecked = !profile || profile.enrich !== false;
+        const depthWrap = document.createElement("div");
+        depthWrap.style.cssText = "display:flex;flex-direction:column;gap:6px;font-size:12px;";
+        depthWrap.innerHTML = `
+          <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid #d6e4ff;border-radius:6px;background:#f8fbff;cursor:pointer;">
+            <input type="checkbox" data-dbx-enrich-input="1" ${enrichChecked ? "checked" : ""} style="margin-top:2px;">
+            <span><b>\u5B8C\u6574\u6A21\u5F0F\uFF08\u63A8\u8350\u9ED8\u8BA4\uFF09</b>\uFF1A\u9010\u6761\u6293\u53D6\u4E66\u5F71\u97F3\u8BE6\u60C5\u9875\uFF08\u4F5C\u8005\u3001\u5BFC\u6F14\u3001\u51FA\u7248\u793E\u3001ISBN\u3001\u8C46\u74E3\u8BC4\u5206\u7B49\uFF09\u53CA\u65E5\u8BB0\u5168\u6587\u4E0E\u56FE\u7247\u3002\u53D6\u6D88\u52FE\u9009\u5219\u5207\u4E3A<b>\u5FEB\u901F\u6A21\u5F0F\uFF08\u4EC5\u5217\u8868\u9875\uFF09</b>\uFF0C\u901F\u5EA6\u66F4\u5FEB\u4F46\u8BE6\u60C5\u5217\u4F1A\u7559\u7A7A\u3002</span>
+          </label>
+        `;
+        const enrichInput = depthWrap.querySelector("[data-dbx-enrich-input]");
+        const advancedDetails = document.createElement("details");
+        advancedDetails.style.cssText = "margin-top:12px;border:1px solid #eee;border-radius:6px;padding:8px 10px;background:#fafafa;font-size:12px;";
+        advancedDetails.setAttribute("data-dbx-unified-advanced", "1");
+        advancedDetails.innerHTML = `
+          <summary style="cursor:pointer;font-weight:600;color:#555;">\u9AD8\u7EA7\u9009\u9879\uFF08\u8868\u5934\u517C\u5BB9 / \u4FDD\u5B58\u4E3A\u5BFC\u51FA\u65B9\u6848\uFF09</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;">
+              <input type="checkbox" id="dbx-unified-legacy-headers">
+              <span>\u4F7F\u7528\u65E7\u7248\u4E2D\u82F1\u53CC\u8BED\u8868\u5934\uFF08\u517C\u5BB9\u5DF2\u5EFA\u597D\u7684\u65E7 Notion / Excel \u6A21\u677F\uFF09</span>
+            </label>
+          </div>
+        `;
+        const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+        try {
+          const inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const { include } = readSelection();
+              const base = activeProfile() || {};
+              return {
+                fields: base.fields || null,
+                formats: [...formatGroup.selectedValues()],
+                scope: Object.entries(include).filter(([, v]) => v).map(([k]) => k),
+                time: readTimeSpec(),
+                enrich: Boolean(enrichInput && enrichInput.checked),
+                columnLabels: base.columnLabels || null
+              };
+            }
+          });
+          if (inlineSave && inlineSave.node) {
+            advancedDetails.querySelector("div").appendChild(inlineSave.node);
+          }
+        } catch (_) {
+        }
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:10px 0 0 0;padding:8px 10px;border-radius:6px;background:#f6f8fa;font-size:12px;color:#555;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const MEDIA_CN = { book: "\u4E66\u7C4D", movie: "\u7535\u5F71", music: "\u97F3\u4E50" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const pickedFormats = formatGroup.selectedValues();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `\xB7 ${MEDIA_CN[media]}\uFF1A${codes.map((c) => labelForCode(media, c)).join("\u3001")}` : `\xB7 ${MEDIA_CN[media]}\uFF1A\u4E0D\u6293`);
+          }
+          lines.push(`\xB7 \u65E5\u8BB0\uFF1A${include.notes ? "\u6293" : "\u4E0D\u6293"} / \u5E7F\u64AD\uFF1A${include.broadcasts ? "\u6293" : "\u4E0D\u6293"}`);
+          lines.push(`\xB7 \u6A21\u5F0F\uFF1A${enrichInput && enrichInput.checked ? "\u5B8C\u6574\u6A21\u5F0F\uFF08\u542B\u8BE6\u60C5\u9875\u4E0E\u65E5\u8BB0\u6B63\u6587\uFF09" : "\u5FEB\u901F\u6A21\u5F0F\uFF08\u4EC5\u5217\u8868\u9875\uFF09"} \xB7 \u683C\u5F0F\uFF1A${pickedFormats.length} \u79CD`);
+          summary.textContent = `\u672C\u6B21\u5BFC\u51FA\u9884\u89C8\uFF1A
+${lines.join("\n")}`;
+          return { statuses, include, formats: pickedFormats };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        for (const input of formatGroup.inputs) input.addEventListener("change", renderSummary);
+        enrichInput?.addEventListener("change", renderSummary);
+        renderSummary();
+        const contentNodes = [];
+        const scenarioWrap = document.createElement("div");
+        scenarioWrap.style.cssText = "margin:0 0 10px 0;padding:8px 10px;border-radius:8px;background:#f4f8ff;border:1px solid #d6e4ff;";
+        scenarioWrap.setAttribute("data-dbx-unified-presets", "1");
+        const scenarioTitle = document.createElement("div");
+        scenarioTitle.style.cssText = "font-size:12px;font-weight:600;color:#1a3a6c;margin-bottom:6px;";
+        scenarioTitle.textContent = "\u5FEB\u6377\u573A\u666F\uFF08\u4E00\u952E\u5957\u7528\u8303\u56F4\u3001\u65F6\u95F4\u3001\u683C\u5F0F\u4E0E\u6293\u53D6\u6DF1\u5EA6\uFF09";
+        scenarioWrap.appendChild(scenarioTitle);
+        const scenarioRow = document.createElement("div");
+        scenarioRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+        const SCENARIO_PRESETS = [
+          {
+            key: "full_archive",
+            label: "\u{1F4E6} \u5B8C\u6574\u5168\u91CF\u5F52\u6863",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null
+          },
+          {
+            key: "this_year",
+            label: "\u{1F4C5} \u53EA\u5BFC\u4ECA\u5E74\u8BB0\u5F55",
+            timeMode: TIME_FILTER_MODES.YEAR,
+            year: String((/* @__PURE__ */ new Date()).getFullYear()),
+            formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null
+          },
+          {
+            key: "notion_migration",
+            label: "\u{1F9E9} Notion \u5206\u5E93\u8FC1\u79FB",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.NOTION, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null
+          },
+          {
+            key: "quick_preview",
+            label: "\u26A1 \u6781\u901F\u6E05\u5355\u9884\u89C8",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.XLSX],
+            enrich: false,
+            pickScope: null
+          }
+        ];
+        for (const sp of SCENARIO_PRESETS) {
+          const btnS = document.createElement("button");
+          btnS.type = "button";
+          btnS.setAttribute("data-dbx-preset", sp.key);
+          btnS.style.cssText = "border:1px solid #bcd4ff;background:#fff;color:#1a3a6c;border-radius:6px;padding:4px 9px;font-size:12px;cursor:pointer;";
+          btnS.textContent = sp.label;
+          btnS.addEventListener("click", () => {
+            for (const section of sections) {
+              const keys = section.tasks.map((t) => t.key).filter((key) => !sp.pickScope || sp.pickScope(key));
+              section.list.setAll(false);
+              section.list.apply(keys);
+            }
+            if (timeRangeEl) {
+              timeRangeEl.value = sp.timeMode;
+              if (sp.year && timeYearEl) timeYearEl.value = sp.year;
+              syncTimeExtra();
+            }
+            formatGroup.setAll(false);
+            formatGroup.apply(sp.formats);
+            if (enrichInput) enrichInput.checked = Boolean(sp.enrich);
+            renderSummary();
+          });
+          scenarioRow.appendChild(btnS);
+        }
+        scenarioWrap.appendChild(scenarioRow);
+        contentNodes.push(scenarioWrap, h1, presetBar);
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(h2, timeWrap, h3, formatGroup.container, h4, depthWrap, advancedDetails, summary);
+        openDialog(document, {
+          title: "\u81EA\u5B9A\u4E49\u5BFC\u51FA\u914D\u7F6E",
+          description: `\u5C06\u4ECE ${people} \u7684\u516C\u5F00\u4E3B\u9875\u672C\u5730\u53EA\u8BFB\u6293\u53D6\u5E76\u6253\u5305\u4E0B\u8F7D\uFF0C\u4E00\u6B21\u914D\u7F6E\u5373\u53EF\u81EA\u52A8\u5B8C\u6210\uFF0C\u65E0\u9700\u4E2D\u9014\u53CD\u590D\u786E\u8BA4\u3002`,
+          contentNodes,
+          validate: () => {
+            const { include } = readSelection();
+            if (!Object.values(include).some(Boolean)) {
+              return "\u8BF7\u81F3\u5C11\u52FE\u9009\u4E00\u9879\u8981\u5BFC\u51FA\u7684\u5185\u5BB9\u6216\u6536\u85CF\u72B6\u6001\u3002";
+            }
+            if (!formatGroup.selectedValues().length) {
+              return "\u8BF7\u81F3\u5C11\u52FE\u9009\u4E00\u79CD\u5BFC\u51FA\u683C\u5F0F\u3002";
+            }
+            const tCheck = createDateFilter(readTimeSpec(), { now: /* @__PURE__ */ new Date() });
+            if (!tCheck.ok) {
+              return `\u65F6\u95F4\u8303\u56F4\u65E0\u6548\uFF1A${tCheck.error}`;
+            }
+            return "";
+          },
+          actions: [
+            { value: "cancel", label: "\u53D6\u6D88", kind: "secondary" },
+            { value: "ok", label: "\u5F00\u59CB\u81EA\u5B9A\u4E49\u5BFC\u51FA", kind: "primary" }
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const { statuses, include, formats } = renderSummary();
+            resolve({
+              include,
+              statuses,
+              enrichDetails: Boolean(enrichInput && enrichInput.checked),
+              formats,
+              timeSpec: readTimeSpec(),
+              legacyBilingualHeaders: Boolean(legacyHeadersInput && legacyHeadersInput.checked),
+              preconfigured: true
+            });
+          }
+        });
+      });
+    }
     function parseBackupPageItems(task, doc, url, filter) {
       if (task.kind === "note") {
         const result = parseNoteItems(doc, "note");
-        return { items: result.items, status: result.status, reason: result.reason };
+        let items2 = result.items;
+        let skipped = 0;
+        if (result.status === PARSE_STATUS.OK && filter && filter.active) {
+          const filtered = filterItemsByTime(items2, filter);
+          skipped = filtered.dropped.length;
+          items2 = filtered.kept;
+        }
+        return { items: items2, rawItems: result.items, status: result.status, reason: result.reason, skippedByFilter: skipped };
       }
       if (task.kind === "broadcast") {
         const result = parseBroadcastItems(doc, { now: /* @__PURE__ */ new Date(), baseUrl: url });
@@ -12173,10 +13815,20 @@ ${lines.join("\n")}${plan.warnings.length ? `
           skipped = filtered.dropped.length;
           items2 = filtered.kept;
         }
-        return { items: items2, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
+        return { items: items2, rawItems: result.items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
-      const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      const rawItems = parseCurrentPageItems(task.media, task.mode, doc, url);
+      if (rawItems.length) {
+        let items2 = rawItems;
+        let skipped = 0;
+        if (filter && filter.active) {
+          const filtered = filterItemsByTime(rawItems, filter);
+          skipped = filtered.dropped.length;
+          items2 = filtered.kept;
+        }
+        return { items: items2, rawItems, status: PARSE_STATUS.OK, reason: "", skippedByFilter: skipped };
+      }
+      const items = rawItems;
       const empty = classifyEmptySubjectList2(doc);
       return {
         items,
@@ -12359,7 +14011,7 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
         sub.setAttribute("data-dbx-backup-preview-warnings", String(plan.warnings.length));
         const tip = document.createElement("p");
         tip.style.cssText = "margin:10px 0 0 0;font-size:12px;color:#666;";
-        tip.textContent = "\u5907\u4EFD\u4F1A\u5728\u5F53\u524D\u9875\u9762\u91CC\u4EE5\u53EA\u8BFB\u65B9\u5F0F\u6293\u53D6\uFF0C\u5168\u7A0B\u5728\u672C\u5730\u6D4F\u89C8\u5668\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002\u4E2D\u9014\u53EF\u505C\uFF0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002";
+        tip.textContent = "\u5404\u5A92\u4ECB\u5C06\u6309\u4E13\u5C5E\u6E05\u723D\u4E2D\u6587\u8868\u5934\u72EC\u7ACB\u5206\u8868\uFF08\u52FE\u9009 Excel \u65F6\u9644\u591A\u8868\u6C47\u603B\u5DE5\u4F5C\u7C3F\uFF0C\u65E5\u8BB0\u81EA\u52A8\u8865\u6293\u5B8C\u6574\u6B63\u6587\uFF09\u3002\u5168\u7A0B\u5728\u672C\u5730\u6D4F\u89C8\u5668\u53EA\u8BFB\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002\u4E2D\u9014\u53EF\u505C\uFF0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002";
         const scope = { include, statuses, enrichDetails: !autoPlan || autoPlan.enrich !== false };
         openDialog(document, {
           title: "\u8FD9\u6B21\u4E00\u952E\u5168\u91CF\u5907\u4EFD\u4F1A\u5BFC\u51FA\u4EC0\u4E48",
@@ -12434,7 +14086,7 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
         if (!scope.include[task.key]) task.status = "skipped";
       }
       tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
-      const spec = autoPlan && autoPlan.time || readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
+      const spec = scope && scope.timeSpec || autoPlan && autoPlan.time || readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
       const filter = createDateFilter(spec, { now: /* @__PURE__ */ new Date() });
       if (!filter.ok) {
         setOverlayStatus(`\u65F6\u95F4\u8303\u56F4\u65E0\u6548\uFF1A${filter.error}`);
@@ -12453,6 +14105,17 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
       currentRateGate = createRateGate({ minStartIntervalMs: RATE_LIMIT_MS, jitterRatio: DETAIL_JITTER_RATIO });
       renderCancelButton();
       let abortAll = "";
+      const updateBackupVisualProgress = (phaseLabel) => {
+        const snap = summarizeBackupStages(tasks);
+        renderOverlayProgress({
+          phase: phaseLabel || "\u6B63\u5728\u6293\u53D6\u5217\u8868",
+          percent: snap.percent,
+          stages: snap.stages,
+          elapsedMs: Date.now() - startedAtMs,
+          tone: "active"
+        });
+      };
+      if (!repackOnly) updateBackupVisualProgress("\u6B63\u5728\u51C6\u5907\u5168\u91CF\u5907\u4EFD");
       for (const task of repackOnly ? [] : tasks) {
         if (task.status === "skipped" || task.status === "done") continue;
         if (runToken.cancelled) {
@@ -12461,8 +14124,10 @@ ${plan.warnings.map((w) => `  \xB7 ${w}`).join("\n")}` : "");
         }
         task.status = "running";
         task.startedAt = task.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+        updateBackupVisualProgress(`\u6B63\u5728\u6293\u53D6\uFF1A${task.label}`);
         let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
         const visited = /* @__PURE__ */ new Set();
+        const rawPages = [];
         visited.add(url);
         while (true) {
           if (runToken.cancelled) {
@@ -12520,6 +14185,15 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           });
           state.backup.skippedByFilter = (state.backup.skippedByFilter || 0) + (parsed.skippedByFilter || 0);
           saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          if (filter && filter.active && Array.isArray(parsed.rawItems)) {
+            rawPages.push(parsed.rawItems);
+            const stopDecision = decideStopPaging({ filter, pages: rawPages });
+            if (stopDecision.stop) {
+              task.stoppedBy = `time-filter:${stopDecision.reason}`;
+              settleBackupTask(task);
+              break;
+            }
+          }
           const decision = nextBackupPage({
             task,
             nextHref: getRawNextPageHref(doc),
@@ -12537,17 +14211,18 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           task.url = url;
         }
         settleBackupTask(task);
+        updateBackupVisualProgress(`\u5DF2\u5B8C\u6210\uFF1A${task.label}`);
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         if (abortAll) break;
       }
       let enrichment;
       if (scope.enrichDetails && !abortAll && !repackOnly) {
         const pendingSubjects = state.items.filter(
-          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
+          (item) => item && (isDetailEnrichable(item) || isNoteItem(item) && Boolean(item.link)) && !isDetailFetched(item)
         );
         enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
-          setOverlayStatus(`\u5217\u8868\u6293\u53D6\u5B8C\u6210\uFF0C\u5F00\u59CB\u8865\u5168 ${pendingSubjects.length} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\uFF08\u6BCF\u6761 \u22652 \u79D2\uFF09...`);
+          setOverlayStatus(`\u5217\u8868\u6293\u53D6\u5B8C\u6210\uFF0C\u5F00\u59CB\u8865\u5168 ${pendingSubjects.length} \u4E2A\u6761\u76EE\u7684\u8BE6\u60C5\u9875\uFF08\u542B\u65E5\u8BB0\u6B63\u6587\uFF0C\u6BCF\u6761 \u22652 \u79D2\uFF09...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
             mergeItemsIntoState(state, batch);
             saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
@@ -12647,16 +14322,19 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
       }
       const auto = autoSelectionFor("backup");
       const plan = profileRunPlan() || {};
-      const selectedFields = auto ? auto.fields : await promptFieldSelection("backup");
-      if (!selectedFields) {
+      const backupScope = state.backup && state.backup.scope || {};
+      const isPreconfigured = Boolean(backupScope.preconfigured);
+      const legacyBilingualHeaders = Boolean(backupScope.legacyBilingualHeaders);
+      const selectedFields = auto ? auto.fields : isPreconfigured ? null : await promptFieldSelection("backup");
+      if (!isPreconfigured && !selectedFields) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
         return;
       }
-      const selectedFormats = auto ? auto.formats : await promptFormatSelection(EXPORT_FORMATS.ALL, {
+      const selectedFormats = auto ? auto.formats : isPreconfigured && Array.isArray(backupScope.formats) && backupScope.formats.length ? new Set(backupScope.formats) : await promptFormatSelection(EXPORT_FORMATS.ALL, {
         profileScope: tasks.map((task) => task.key),
         scopeNotice: "\u5168\u91CF\u5907\u4EFD\uFF1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uFF0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002"
       });
-      if (!selectedFormats) {
+      if (!selectedFormats || !selectedFormats.size) {
         setOverlayStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\u3002\u5B58\u6863\u4FDD\u6301\u4E0D\u53D8\uFF0C\u4E0B\u6B21\u53EF\u7EE7\u7EED\u3002");
         return;
       }
@@ -12703,7 +14381,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         }
         const fetchStatuses = state.backup && state.backup.scope && state.backup.scope.statuses || null;
         let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
-        if (!auto) {
+        if (!auto && !isPreconfigured) {
           const picked = await promptExportStatusFilter("\u5BFC\u51FA\u5907\u4EFD\uFF1A\u9009\u62E9\u8981\u4EA4\u4ED8\u7684\u6536\u85CF\u72B6\u6001", {
             items: [...grouped.values()].flat(),
             description: "\u53EA\u5F71\u54CD\u8FD9\u4E00\u6B21\u4EA4\u4ED8\u7684\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u91CD\u65B0\u6293\u53D6\uFF0C\u4E5F\u4E0D\u4F1A\u6539\u52A8\u672C\u5730\u65AD\u70B9\u5B58\u6863\u3002"
@@ -12757,7 +14435,7 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
               fieldsForGroup(group),
               selectedFormats,
               // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
-              { columnLabels: auto && auto.columnLabels || plan.columnLabels || null }
+              { columnLabels: auto && auto.columnLabels || plan.columnLabels || null, legacyBilingualHeaders }
             );
           } catch (error) {
             warnings.push(`${dirName} \u5BFC\u51FA\u5931\u8D25\uFF1A${String(error?.message || error)}`);
@@ -12773,6 +14451,27 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             entries.push(entry);
           }
           manifestTotals[dirName] = groupItems.length;
+        }
+        let hasMultiSheetXlsx = false;
+        if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
+          try {
+            const wb = buildBackupWorkbook(grouped, {
+              baseName,
+              fieldsForGroup,
+              columnLabels: auto && auto.columnLabels || plan.columnLabels || null,
+              legacyBilingualHeaders
+            });
+            if (wb) {
+              const wbName = `${baseName}/${wb.fileName}`;
+              if (!taken.has(wbName)) {
+                taken.add(wbName);
+                entries.push({ name: wbName, data: wb.content, kind: "xlsx" });
+                hasMultiSheetXlsx = true;
+              }
+            }
+          } catch (error) {
+            warnings.push(`\u591A\u5DE5\u4F5C\u8868 Excel \u6C47\u603B\u751F\u6210\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+          }
         }
         if (!entries.length) {
           throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
@@ -12846,9 +14545,41 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
         const url = createBlobUrl(zipBytes, "application/zip");
         triggerDownload(url, fileName);
         const delivered = [{ format: "bundle", fileName, url, note: `${packed.files.length} \u4E2A\u6587\u4EF6 / ${(zipBytes.length / 1024).toFixed(0)} KB` }];
-        renderRedownloadLinks(delivered);
-        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
         const incomplete = manifest.incomplete || Boolean(abortAll) || warnings.length > 0;
+        const durationMs = Date.now() - startedAtMs;
+        const stageSnap = summarizeBackupStages(tasks);
+        renderOverlayProgress({
+          phase: incomplete ? "\u5907\u4EFD\u90E8\u5206\u5B8C\u6210" : "\u5168\u91CF\u5907\u4EFD\u5DF2\u5B8C\u6210",
+          percent: incomplete ? stageSnap.percent : 100,
+          stages: stageSnap.stages,
+          elapsedMs: durationMs,
+          tone: incomplete ? "warn" : "done"
+        });
+        renderRedownloadLinks(delivered);
+        const summaryData = buildCompletionSummaryData({
+          items,
+          manifestTotals,
+          zipBytes: zipBytes.length,
+          fileCount: packed.files.length,
+          durationMs,
+          incomplete,
+          hasMultiSheetXlsx,
+          warnings,
+          tasks
+        });
+        const actionsWrap = qs("#douban-media-export-actions");
+        if (actionsWrap) {
+          const card = renderCompletionSummaryCard(summaryData, {
+            onResume: incomplete ? () => {
+              const resumeUrl = new URL(location.href);
+              resumeUrl.searchParams.set(BACKUP_FLAG, "1");
+              resumeUrl.searchParams.set("douban_backup_people", people);
+              navigateTo(resumeUrl.toString(), "\u65AD\u70B9\u7EED\u6293");
+            } : null
+          });
+          actionsWrap.insertBefore(card, actionsWrap.firstChild);
+        }
+        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
         setOverlayStatus(
           `\u4E00\u952E\u5907\u4EFD\u5B8C\u6210${incomplete ? "\uFF08\u90E8\u5206\u5B8C\u6210\uFF09" : ""}\u3002
 \u6761\u76EE\uFF1A${items.length}\uFF08${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("\u3001")}\uFF09
@@ -12977,12 +14708,16 @@ ${warnings.map((w) => `\xB7 ${w}`).join("\n")}
         );
         return;
       }
+      const pageTimeSpec = readTimeFilterParams(new URLSearchParams(location.search));
+      const pageTimeFilter = pageTimeSpec && pageTimeSpec.mode && pageTimeSpec.mode !== TIME_FILTER_MODES.ALL ? createDateFilter(pageTimeSpec, { now: /* @__PURE__ */ new Date() }) : null;
+      const activeTimeFilter = pageTimeFilter && pageTimeFilter.ok && pageTimeFilter.active ? pageTimeFilter : null;
       setOverlayStatus(
         `\u6B63\u5728\u6293\u53D6\u5217\u8868\u9875...
 \u6765\u6E90\uFF1A${sourceId}
 \u7C7B\u578B\uFF1A${selectedMedia}
 \u72B6\u6001\uFF1A${mode}
-\u5F53\u524D start=${currentStart}`
+\u5F53\u524D start=${currentStart}${activeTimeFilter ? `
+\u65F6\u95F4\u8303\u56F4\uFF1A${activeTimeFilter.label}` : ""}`
       );
       let pageItems;
       let noteParseStatus = null;
@@ -13068,6 +14803,7 @@ start=${currentStart}`
         );
         return;
       }
+      const filteredPageItems = activeTimeFilter ? filterItemsByTime(pageItems, activeTimeFilter).kept : pageItems;
       const stateItemMap = /* @__PURE__ */ new Map();
       state.items.forEach((item) => {
         stateItemMap.set(
@@ -13077,7 +14813,7 @@ start=${currentStart}`
       });
       const reusedItems = [];
       const itemsToFetch = [];
-      pageItems.forEach((pageItem) => {
+      filteredPageItems.forEach((pageItem) => {
         const normalized = withMediaTypeAliases(pageItem);
         const key = itemStateKey(normalized);
         const existing = stateItemMap.get(key);
@@ -13169,7 +14905,8 @@ start=${currentStart}`
         selectedMedia,
         mode,
         format,
-        sourceId
+        sourceId,
+        activeTimeFilter ? pageTimeSpec : null
       );
       if (nextPageUrl) {
         setOverlayStatus(
@@ -13197,6 +14934,9 @@ start=${currentStart}`
     }
     if (isHomepage()) {
       injectHomepageLinks();
+    }
+    if (isMediaListPage() && !isExportMode()) {
+      injectMediaListLinks();
     }
     if (isDoulistPage() && !isExportMode()) {
       injectDoulistLinks();

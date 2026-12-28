@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.9.0
+// @version      2.10.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -38,10 +38,13 @@
 // @match        https://www.douban.com/people/*/notes*
 // @match        https://book.douban.com/people/*/collect*
 // @match        https://book.douban.com/people/*/wish*
+// @match        https://book.douban.com/people/*/do*
 // @match        https://movie.douban.com/people/*/collect*
 // @match        https://movie.douban.com/people/*/wish*
+// @match        https://movie.douban.com/people/*/do*
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
+// @match        https://music.douban.com/people/*/do*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue

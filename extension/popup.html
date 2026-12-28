@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>豆瓣个人资料备份</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 296px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #222;
+      background: #fff;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .title {
+      font-weight: 700;
+      font-size: 14px;
+      color: #1b7f4b;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 10px;
+      background: #e8f5ee;
+      color: #1b7f4b;
+      font-weight: 600;
+    }
+    .desc {
+      margin: 0 0 12px 0;
+      color: #555;
+      font-size: 12px;
+    }
+    .btn-primary {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: #1b7f4b;
+      color: #fff;
+      font-weight: 600;
+      font-size: 13px;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+      margin-bottom: 8px;
+    }
+    .btn-primary:hover { background: #15663c; }
+    .links {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .link-btn {
+      display: block;
+      text-align: center;
+      padding: 6px 4px;
+      border: 1px solid #d9e2ec;
+      border-radius: 6px;
+      color: #334e68;
+      text-decoration: none;
+      font-size: 12px;
+      background: #f8fafc;
+    }
+    .link-btn:hover { background: #eef4fb; }
+    .foot {
+      font-size: 11px;
+      color: #777;
+      border-top: 1px solid #eee;
+      padding-top: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">豆瓣个人资料备份</span>
+    <span class="badge" id="ext-version">v2.9.0</span>
+  </div>
+  <p class="desc">
+    无需脚本管理器，全程在本地浏览器运行。打开你的豆瓣个人主页或书影音 / 日记 / 广播列表页，页面右侧即会显示导出浮窗。
+  </p>
+  <a class="btn-primary" href="https://www.douban.com/mine/" target="_blank" rel="noopener">
+    打开我的豆瓣主页（一键全量备份）
+  </a>
+  <div class="links">
+    <a class="link-btn" href="https://book.douban.com/mine" target="_blank" rel="noopener">我的读书</a>
+    <a class="link-btn" href="https://movie.douban.com/mine" target="_blank" rel="noopener">我的电影</a>
+    <a class="link-btn" href="https://music.douban.com/mine" target="_blank" rel="noopener">我的音乐</a>
+  </div>
+  <div class="foot">
+    <span>本地运行 · 零数据上传</span>
+    <span>Chrome / Edge MV3</span>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

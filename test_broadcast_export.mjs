@@ -101,7 +101,8 @@ await test('B.1 CSV：广播正文列有值，转发关系与卡片也能读回'
   const d = run(new Set(['spreadsheet']));
   const csv = d.spreadsheet.content;
   const lines = csv.split('\r\n');
-  assert.ok(lines[0].includes('广播内容 / Body'), '表头缺广播正文列');
+  assert.ok(lines[0].includes('广播内容'), '表头缺广播正文列');
+  assert.ok(!lines[0].includes('ISBN'), '广播专属 CSV 不应混入书籍 ISBN 列');
   assert.ok(csv.includes('阳台的多肉换完了盆'), '正文必须出现在 CSV 里');
   assert.ok(csv.includes('转播自 @友邻甲'), `转发关系应进表格，实际：${csv.slice(0, 200)}`);
   assert.ok(csv.includes('瓦尔登湖 | https://book.douban.com/subject/100001/ | 5 星'), '关联条目应可读地序列化');

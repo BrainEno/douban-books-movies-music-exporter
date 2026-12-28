@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.9.0
+// @version      2.10.0
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -38,10 +38,13 @@
 // @match        https://www.douban.com/people/*/notes*
 // @match        https://book.douban.com/people/*/collect*
 // @match        https://book.douban.com/people/*/wish*
+// @match        https://book.douban.com/people/*/do*
 // @match        https://movie.douban.com/people/*/collect*
 // @match        https://movie.douban.com/people/*/wish*
+// @match        https://movie.douban.com/people/*/do*
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
+// @match        https://music.douban.com/people/*/do*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -66,6 +69,11 @@ import {
   isBlockedResponse,
   PARSE_STATUS,
 } from './note-parser.mjs';
+import {
+  decodeHtmlBytes,
+  extractListItemTitle,
+  extractDetailTitle,
+} from './text-encoding.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -80,6 +88,7 @@ import {
   TIME_FILTER_OPTIONS,
   createDateFilter,
   filterItemsByTime,
+  decideStopPaging,
 } from './time-filter.mjs';
 import {
   readTimeFilterParams,
@@ -90,6 +99,11 @@ import {
   broadcastProgressLine,
   decideBroadcastStop,
 } from './broadcast-flow.mjs';
+import {
+  formatDurationClock,
+  summarizeBackupStages,
+  buildCompletionSummaryData,
+} from './progress-ui.mjs';
 
 // 第 6 轮：一键全量备份。任务编排/翻页游标/清单都是纯函数，装配层只负责
 // "抓一页 → 交给解析层 → 记账 → 决定下一页"。
@@ -183,6 +197,7 @@ import { buildNotionBundle, assertNotionBundleIntegrity } from './notion-builder
 // 本文件不再自带第二份实现（P0-7），因此这里只导入真正会用到的东西。
 import {
   createDownloads as createDownloadsPure,
+  buildBackupWorkbook,
   EXPORT_FORMATS,
   XLSX_MIME_TYPE,
 } from './export-builder.mjs';
@@ -212,6 +227,9 @@ import {
   BROADCAST_FIELD_IDS,
   reconcileProfileFields,
   reconcileFieldsForGroup,
+  parseListIntroFallback,
+  DEFAULT_CORE_FIELD_IDS,
+  PER_MEDIA_TABLE_SCHEMAS,
 } from './export-pure.mjs';
 import {
   STORAGE_PREFIX,
@@ -246,6 +264,11 @@ import {
   readMetaDirective,
   updateFallbacks,
 } from './update-channel.mjs';
+import {
+  isExtensionRuntime,
+  getExtensionVersion,
+  sendExtensionFetch,
+} from './platform-bridge.mjs';
 
 // 阶段 3+5：详情页补抓不再是"一条一条干等"，交给调度器（并发 + 限速闸门 + 取消 + 熔断）
 import {
@@ -420,7 +443,7 @@ import {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/?$/.test(location.pathname);
     }
     function isMediaListPage() {
-      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish)/.test(location.pathname);
+      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname);
     }
     function isDoulistPage() {
       return location.hostname === "www.douban.com" && /^\/doulist\/\d+\/?/.test(location.pathname);
@@ -500,7 +523,9 @@ import {
       if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
-      return location.pathname.includes("/wish") ? "wish" : "collect";
+      if (location.pathname.includes("/wish")) return "wish";
+      if (location.pathname.includes("/do")) return "do";
+      return "collect";
     }
     function getSourceIdFromUrl() {
       if (isDoulistPage()) return `doulist-${getDoulistIdFromUrl()}`;
@@ -804,6 +829,7 @@ import {
         </button>
       </div>
       <div id="douban-media-export-overlay-body" style="margin-top:8px;">
+        <div id="douban-media-export-progress" data-dbx-progress-wrap="1" style="display:none;margin-bottom:10px;"></div>
         <div id="douban-media-export-status" style="white-space:pre-wrap;color:#444;"></div>
         <div id="douban-media-export-actions" style="margin-top:10px;"></div>
       </div>
@@ -831,6 +857,143 @@ import {
       const el = qs("#douban-media-export-status", overlay);
       // P0-6：存档降级/失败不再用 alert 打断抓取，改为常驻在状态区
       if (el) el.textContent = storageNotice ? `${message}\n${storageNotice}` : message;
+    }
+    const STAGE_PILL_STYLE = {
+      done: "background:#e8f8ec;color:#1b7a38;border-color:#b7ebc6;",
+      running: "background:#e6f4ff;color:#0958d9;border-color:#91caff;font-weight:600;",
+      pending: "background:#f5f5f5;color:#777;border-color:#e5e5e5;",
+      partial: "background:#fff7e6;color:#b45309;border-color:#ffd591;",
+      failed: "background:#fff1f0;color:#cf1322;border-color:#ffa39e;",
+    };
+    const STAGE_PILL_MARK = {
+      done: "\u2713",
+      running: "\u25CF",
+      pending: "\u25CB",
+      partial: "\u26A0",
+      failed: "\u2715",
+    };
+    function renderOverlayProgress({ phase = "", percent = 0, stages = null, elapsedMs = 0, etaMs = 0, tone = "active" } = {}) {
+      const overlay = ensureOverlay();
+      const wrap = qs("#douban-media-export-progress", overlay);
+      if (!wrap) return;
+      const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+      wrap.style.display = "block";
+      wrap.setAttribute("data-dbx-progress-percent", String(clamped));
+      wrap.textContent = "";
+
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:5px;";
+      const left = document.createElement("span");
+      left.style.cssText = "font-weight:600;color:#222;";
+      left.textContent = phase || "\u6B63\u5728\u5904\u7406";
+      const right = document.createElement("span");
+      right.style.cssText = "color:#666;font-variant-numeric:tabular-nums;";
+      const metaParts = [`${clamped}%`];
+      if (elapsedMs > 0) metaParts.push(`\u5DF2\u7528 ${formatDurationClock(elapsedMs)}`);
+      if (etaMs > 0) metaParts.push(`\u9884\u8BA1\u5269\u4F59 ${formatDurationClock(etaMs)}`);
+      right.textContent = metaParts.join(" \u00B7 ");
+      head.appendChild(left);
+      head.appendChild(right);
+      wrap.appendChild(head);
+
+      const track = document.createElement("div");
+      track.style.cssText = "width:100%;height:7px;background:#eceff1;border-radius:999px;overflow:hidden;";
+      const bar = document.createElement("div");
+      const barColor = tone === "warn" ? "#d97706" : tone === "done" ? "#16a34a" : "#00b51d";
+      bar.style.cssText = `height:100%;width:${clamped}%;background:${barColor};border-radius:999px;transition:width .2s ease;`;
+      track.appendChild(bar);
+      wrap.appendChild(track);
+
+      if (Array.isArray(stages) && stages.length) {
+        const activeStages = stages.filter((s) => s && s.state !== "skipped");
+        if (activeStages.length) {
+          const pills = document.createElement("div");
+          pills.setAttribute("data-dbx-stage-pills", "1");
+          pills.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;";
+          for (const st of activeStages) {
+            const pill = document.createElement("span");
+            pill.setAttribute("data-dbx-stage", st.key);
+            pill.setAttribute("data-dbx-stage-state", st.state);
+            const style = STAGE_PILL_STYLE[st.state] || STAGE_PILL_STYLE.pending;
+            pill.style.cssText = `display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border:1px solid;border-radius:999px;font-size:11px;line-height:1.4;${style}`;
+            const mark = STAGE_PILL_MARK[st.state] || "";
+            const countSuffix = st.items > 0 ? ` ${st.items}` : "";
+            pill.textContent = `${st.icon || ""}${st.label} ${mark}${countSuffix}`;
+            pills.appendChild(pill);
+          }
+          wrap.appendChild(pills);
+        }
+      }
+    }
+    function renderCompletionSummaryCard(summaryData, { onResume } = {}) {
+      const card = document.createElement("div");
+      card.setAttribute("data-dbx-completion-card", "1");
+      const bg = summaryData.incomplete ? "#fffbeb" : "#f0fdf4";
+      const border = summaryData.incomplete ? "#fcd34d" : "#bbf7d0";
+      const titleColor = summaryData.incomplete ? "#b45309" : "#15803d";
+      card.style.cssText = `padding:10px 12px;border:1px solid ${border};background:${bg};border-radius:8px;margin-bottom:8px;font-size:12px;color:#333;`;
+
+      const top = document.createElement("div");
+      top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;";
+      const badge = document.createElement("span");
+      badge.style.cssText = `font-weight:700;color:${titleColor};`;
+      badge.textContent = `${summaryData.incomplete ? "\u26A0 " : "\u2713 "}${summaryData.statusLabel}`;
+      const meta = document.createElement("span");
+      meta.style.cssText = "color:#666;font-size:11px;";
+      meta.textContent = `\u5171 ${summaryData.totalItems} \u6761 \u00B7 ${summaryData.sizeLabel} \u00B7 ${summaryData.elapsedLabel}`;
+      top.appendChild(badge);
+      top.appendChild(meta);
+      card.appendChild(top);
+
+      if (summaryData.categories.length || summaryData.hasMultiSheetXlsx) {
+        const chips = document.createElement("div");
+        chips.setAttribute("data-dbx-completion-cats", "1");
+        chips.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;";
+        for (const cat of summaryData.categories) {
+          const chip = document.createElement("span");
+          chip.style.cssText = "padding:2px 7px;background:#fff;border:1px solid #e5e7eb;border-radius:999px;font-size:11px;color:#374151;";
+          chip.textContent = `${cat.icon} ${cat.label} ${cat.count}`;
+          chips.appendChild(chip);
+        }
+        if (summaryData.hasMultiSheetXlsx) {
+          const wbChip = document.createElement("span");
+          wbChip.setAttribute("data-dbx-has-multisheet", "1");
+          wbChip.style.cssText = "padding:2px 7px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:999px;font-size:11px;color:#1d4ed8;font-weight:600;";
+          wbChip.textContent = "\uD83D\uDCCA \u542B\u591A\u8868\u6C47\u603B Excel";
+          chips.appendChild(wbChip);
+        }
+        card.appendChild(chips);
+      }
+
+      if (Array.isArray(summaryData.issueDetails) && summaryData.issueDetails.length) {
+        const details = document.createElement("details");
+        details.setAttribute("data-dbx-completion-issues", "1");
+        details.style.cssText = "margin-top:8px;padding:6px 8px;background:#fff;border:1px solid #fde68a;border-radius:6px;font-size:11px;color:#78350f;";
+        const sumEl = document.createElement("summary");
+        sumEl.style.cssText = "cursor:pointer;font-weight:600;";
+        sumEl.textContent = `\u67E5\u770B ${summaryData.issueDetails.length} \u6761\u5931\u8D25/\u6CE8\u610F\u4E8B\u9879`;
+        details.appendChild(sumEl);
+        const ul = document.createElement("ul");
+        ul.style.cssText = "margin:6px 0 0 16px;padding:0;line-height:1.5;";
+        for (const msg of summaryData.issueDetails.slice(0, 12)) {
+          const li = document.createElement("li");
+          li.textContent = msg;
+          ul.appendChild(li);
+        }
+        details.appendChild(ul);
+        card.appendChild(details);
+      }
+
+      if (summaryData.incomplete && typeof onResume === "function") {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.setAttribute("data-dbx-action", "resume-backup");
+        resumeBtn.style.cssText = "margin-top:8px;width:100%;padding:7px 10px;border:1px solid #d97706;background:#fff;color:#b45309;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;";
+        resumeBtn.textContent = "\u7EE7\u7EED\u65AD\u70B9\u8865\u6293";
+        resumeBtn.addEventListener("click", () => onResume());
+        card.appendChild(resumeBtn);
+      }
+      return card;
     }
     function setOverlayActions(html) {
       const overlay = ensureOverlay();
@@ -968,66 +1131,49 @@ import {
       const panel = createFloatingPanel();
       const panelTitle = qs("#douban-media-export-panel-title", panel);
       const panelBody = qs("#douban-media-export-panel-body", panel);
-      if (panelTitle) panelTitle.textContent = "\u8C46\u74E3\u4E66\u5F71\u97F3\u76EE\u5F55\u5BFC\u51FA";
+      if (panelTitle) panelTitle.textContent = "豆瓣数据备份与导出";
       if (!panelBody) return;
       panelBody.innerHTML = `
-      <div style="color:#666;margin-bottom:10px;">
-        \u5BFC\u51FA\u4E66\u7C4D\u3001\u7535\u5F71\u3001\u97F3\u4E50\u76EE\u5F55\u3002
-        <br>Notion \u8BF7\u7528 <b>*.notion.csv</b>\u3002
+      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:10px;padding:12px;margin-bottom:10px;">
+        <div style="font-weight:600;font-size:14px;color:#1a3a6c;margin-bottom:4px;">一键全量备份</div>
+        <div style="color:#556;font-size:12px;line-height:1.5;margin-bottom:10px;">
+          自动抓取书 / 影 / 音 / 日记 / 广播全部详情与正文，按类型分表导出（含多 Sheet Excel + JSON + Markdown）。中途可停，断点继续。
+        </div>
+        <button id="douban-backup-all-button" type="button"
+                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px 12px;border-radius:7px;cursor:pointer;font-weight:600;font-size:13px;">
+          开始一键全量备份
+        </button>
+        <button id="douban-backup-custom-button" type="button"
+                style="width:100%;margin-top:8px;border:1px solid #2c7be5;background:#fff;color:#2c7be5;padding:8px 10px;border-radius:7px;cursor:pointer;font-size:12px;font-weight:500;">
+          自定义导出…（自选内容 / 时间 / 格式 / 模式）
+        </button>
+        <div style="margin-top:6px;text-align:right;">
+          <button id="douban-backup-preview-button" type="button"
+                  style="border:none;background:transparent;color:#5b7bb2;padding:2px 0;cursor:pointer;font-size:11px;text-decoration:underline;">
+            先看一眼会导出什么
+          </button>
+        </div>
       </div>
 
-      <div style="border:1px solid #d6e4ff;background:#f5f9ff;border-radius:8px;padding:10px;margin-bottom:12px;">
-        <div style="font-weight:600;margin-bottom:6px;">\u4E00\u952E\u5168\u91CF\u5907\u4EFD</div>
-        <div style="color:#666;font-size:12px;margin-bottom:8px;">
-          \u4E00\u6B21\u628A\u4E66\u7C4D / \u7535\u5F71 / \u97F3\u4E50 / \u65E5\u8BB0 / \u5E7F\u64AD\u5168\u90E8\u6293\u5B8C\uff0C
-          \u6253\u6210\u4E00\u4E2A zip\uff08\u9644 MANIFEST.json \u6E05\u5355\uff09\u3002
-          \u4E2D\u9014\u53EF\u505C\uff0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002
-        </div>
-        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u65F6\u95F4\u8303\u56F4\uFF08\u4F5C\u7528\u4E8E\u65E5\u8BB0\u4E0E\u5E7F\u64AD\uFF09</label>
-        <select id="douban-backup-time-range"
-                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
-          ${timeRangeSelectOptions()}
-        </select>
-        <div id="douban-backup-time-extra" style="display:none;margin-bottom:8px;">
-          <select id="douban-backup-year"
-                  style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
-            ${yearOptions()}
+      <details id="douban-quick-single-exports" style="border:1px solid #eee;border-radius:8px;padding:8px 10px;margin-bottom:10px;background:#fafafa;">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#444;list-style:none;display:flex;justify-content:space-between;align-items:center;">
+          <span>单项快捷导出（书 / 影 / 音 / 日记 / 广播）</span>
+          <span style="font-size:11px;color:#888;">展开 ▾</span>
+        </summary>
+        <div style="margin-top:10px;">
+          <label style="display:block;margin-bottom:4px;font-size:12px;font-weight:600;color:#555;">单项导出格式</label>
+          <select id="douban-media-export-format"
+                  style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;margin-bottom:10px;font-size:12px;">
+            ${formatSelectOptions()}
           </select>
-          <input id="douban-backup-from" type="text" placeholder="2024-01-01"
-                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
-          <input id="douban-backup-to" type="text" placeholder="2024-12-31"
-                 style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;" id="douban-media-export-buttons"></div>
         </div>
-        <button id="douban-backup-all-button"
-                style="width:100%;border:none;background:#2c7be5;color:#fff;padding:10px;border-radius:6px;cursor:pointer;font-weight:600;">
-          \u5F00\u59CB\u4E00\u952E\u5168\u91CF\u5907\u4EFD
-        </button>
-        <button id="douban-backup-preview-button"
-                style="width:100%;margin-top:8px;border:1px solid #2c7be5;background:#fff;color:#2c7be5;padding:8px;border-radius:6px;cursor:pointer;font-size:12px;">
-          先看一眼会导出什么 · 可调整范围
-        </button>
-      </div>
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
-      <select id="douban-media-export-format"
-              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
-        ${formatSelectOptions()}
-      </select>
-
-      <div style="display:flex;flex-direction:column;gap:8px;" id="douban-media-export-buttons"></div>
+      </details>
     `;
       renderProfileBar(panelBody);
       const buttonsWrap = qs("#douban-media-export-buttons", panelBody);
       const select = qs("#douban-media-export-format", panelBody);
-      const backupRange = qs("#douban-backup-time-range", panelBody);
-      const backupExtra = qs("#douban-backup-time-extra", panelBody);
-      const syncBackupRange = () => {
-        const need = backupRange?.value === TIME_FILTER_MODES.YEAR || backupRange?.value === TIME_FILTER_MODES.CUSTOM;
-        if (backupExtra) backupExtra.style.display = need ? "block" : "none";
-      };
-      backupRange?.addEventListener("change", syncBackupRange);
-      syncBackupRange();
-      const startBackup = () => {
+      const startBackup = (timeSpec = null) => {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/`);
         url.searchParams.set("start", "0");
         applyExportParams(url, {
@@ -1036,24 +1182,40 @@ import {
           mode: BACKUP_STATE_MODE,
           format: EXPORT_FORMATS.ALL
         });
-        applyTimeFilterParams(url, {
-          mode: backupRange?.value || TIME_FILTER_MODES.ALL,
-          year: qs("#douban-backup-year", panelBody)?.value,
-          from: qs("#douban-backup-from", panelBody)?.value,
-          to: qs("#douban-backup-to", panelBody)?.value
-        });
-        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+        applyTimeFilterParams(url, timeSpec || { mode: TIME_FILTER_MODES.ALL });
+        navigateTo(url.toString(), "面板按钮");
       };
-      // 主按钮保持"一键"：直接开跑，不多问一步（老用户的手感不能动）
+      // 主按钮「一键完整备份」：零弹窗直接开跑（全 5 类 + 全状态 + 完整详情页含日记正文 + 干净推荐格式）
       qs("#douban-backup-all-button", panelBody)?.addEventListener("click", () => {
-        takePendingBackupScope(); // 上一次预览没跑成，不能让旧范围悄悄生效
-        startBackup();
+        const autoPlan = profileAutoPlan();
+        if (autoPlan) {
+          takePendingBackupScope();
+          startBackup(autoPlan.time || null);
+          return;
+        }
+        const include = defaultBackupInclude();
+        const oneClickScope = {
+          include,
+          statuses: statusesFromInclude(include),
+          enrichDetails: true,
+          formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.SPREADSHEET, EXPORT_FORMATS.JSON, EXPORT_FORMATS.OBSIDIAN],
+          timeSpec: { mode: TIME_FILTER_MODES.ALL },
+          legacyBilingualHeaders: false,
+          preconfigured: true,
+        };
+        savePendingBackupScope(oneClickScope);
+        startBackup(oneClickScope.timeSpec);
       });
-      // 第 15 轮 · 透明度：先看一眼要导出什么，可以直接开跑，也可以进去改范围
+      // 次按钮「自定义导出…」：弹出统一导出配置对话框（一次选完内容/时间/格式/深度，抓完自动下载）
+      qs("#douban-backup-custom-button", panelBody)?.addEventListener("click", async () => {
+        const config = await promptUnifiedBackupConfig(people);
+        if (!config) return;
+        savePendingBackupScope(config);
+        startBackup(config.timeSpec || null);
+      });
+      // 透明度入口：先看一眼本次默认会导出什么
       qs("#douban-backup-preview-button", panelBody)?.addEventListener("click", async () => {
-        const result = await promptBackupPreview(people, {
-          timeLabel: backupRange?.selectedOptions?.[0]?.textContent || "",
-        });
+        const result = await promptBackupPreview(people, { timeLabel: "" });
         if (!result || result.action === "cancel") return;
         if (result.action === "go") {
           savePendingBackupScope(result.scope);
@@ -1061,7 +1223,7 @@ import {
           return;
         }
         const scope = await promptBackupScope(people);
-        if (!scope) return; // 范围对话框里点了取消：什么都不发生
+        if (!scope) return;
         savePendingBackupScope(scope);
         startBackup();
       });
@@ -1080,9 +1242,10 @@ import {
         border:none;
         background:${conf.iconColor};
         color:#fff;
-        padding:8px 10px;
+        padding:7px 8px;
         border-radius:6px;
         cursor:pointer;
+        font-size:12px;
       `;
         btn.textContent = mode === "collect" ? conf.collectText : conf.wishText;
         btn.addEventListener("click", () => {
@@ -1103,10 +1266,10 @@ import {
       border:none;
       background:${noteConf.iconColor};
       color:#fff;
-      padding:8px 10px;
+      padding:7px 8px;
       border-radius:6px;
       cursor:pointer;
-      margin-top:4px;
+      font-size:12px;
     `;
       noteBtn.textContent = noteConf.collectText;
       noteBtn.addEventListener("click", () => {
@@ -1115,10 +1278,9 @@ import {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people2)}/notes`);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people2, media: "note", mode: "note", format });
-        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+        navigateTo(url.toString(), "面板按钮");
       });
       buttonsWrap.appendChild(noteBtn);
-      // 广播入口与日记并列：同一张人主页，两类内容各自成流程
       const broadcastConf = MEDIA.broadcast;
       const broadcastBtn = document.createElement("button");
       broadcastBtn.type = "button";
@@ -1126,10 +1288,10 @@ import {
       border:none;
       background:${broadcastConf.iconColor};
       color:#fff;
-      padding:8px 10px;
+      padding:7px 8px;
       border-radius:6px;
       cursor:pointer;
-      margin-top:4px;
+      font-size:12px;
     `;
       broadcastBtn.textContent = broadcastConf.collectText;
       broadcastBtn.addEventListener("click", () => {
@@ -1137,16 +1299,94 @@ import {
         const url = new URL(`https://www.douban.com/people/${encodeURIComponent(people)}/statuses`);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people, media: "broadcast", mode: "broadcast", format });
-        navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
+        navigateTo(url.toString(), "面板按钮");
       });
       buttonsWrap.appendChild(broadcastBtn);
-      // 存档可见性挂在个人主页面板底部（必须在上面那段 innerHTML 之后，否则会被整体覆盖掉）：
-      // 这里是一键备份的入口，用户点之前最该看到"上次还剩多少没抓完、占了我多大存储"。
       try {
         renderArchiveSection(panelBody);
       } catch (error) {
-        console.warn("[\u8C46\u74E3\u5907\u4EFD] archive-section-failed: " + String((error && error.message) || error));
+        console.warn("[豆瓣备份] archive-section-failed: " + String((error && error.message) || error));
       }
+    }
+    function injectMediaListLinks() {
+      const people = getPeopleIdFromUrl();
+      const media = getMediaTypeFromHost();
+      const mode = getListModeFromUrl();
+      if (!people || !["book", "movie", "music"].includes(media)) return;
+      const MEDIA_META = {
+        book: { label: "书籍", color: "#1b7f4b" },
+        movie: { label: "电影", color: "#2c7be5" },
+        music: { label: "音乐", color: "#d9534f" },
+      };
+      const meta = MEDIA_META[media];
+      const statusLabel = labelForCode(media, mode);
+      const panel = createFloatingPanel();
+      const panelTitle = qs("#douban-media-export-panel-title", panel);
+      const panelBody = qs("#douban-media-export-panel-body", panel);
+      if (panelTitle) panelTitle.textContent = `豆瓣${meta.label}导出（${statusLabel}）`;
+      if (!panelBody) return;
+      panelBody.innerHTML = `
+      <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
+        导出当前「<b>${statusLabel}</b>」列表，使用${meta.label}专属干净表格，并自动补抓详情页字段。
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">时间范围</label>
+      <select id="douban-media-time-range"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+        ${timeRangeSelectOptions()}
+      </select>
+      <div id="douban-media-time-extra" style="display:none;margin-bottom:10px;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">年份</label>
+        <select id="douban-media-year"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${yearOptions()}
+        </select>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">起始日期（可留空）</label>
+        <input id="douban-media-from" type="text" placeholder="2024-01-01"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">结束日期（可留空）</label>
+        <input id="douban-media-to" type="text" placeholder="2024-12-31"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">导出格式</label>
+      <select id="douban-media-export-format"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:12px;">
+        ${formatSelectOptions()}
+      </select>
+
+      <button id="douban-media-list-export-button"
+              style="width:100%;border:none;background:${meta.color};color:#fff;padding:9px 10px;border-radius:6px;cursor:pointer;font-weight:600;">
+        导出当前「${statusLabel}」列表
+      </button>
+      <div style="margin-top:8px;text-align:center;">
+        <a href="https://www.douban.com/people/${people}/" style="font-size:12px;color:#2c7be5;text-decoration:none;">需要跨类别汇总？前往个人主页一键全量备份 →</a>
+      </div>
+    `;
+      renderProfileBar(panelBody);
+      const select = qs("#douban-media-export-format", panelBody);
+      const range = qs("#douban-media-time-range", panelBody);
+      const extra = qs("#douban-media-time-extra", panelBody);
+      const syncMediaTime = () => {
+        const need = range?.value === TIME_FILTER_MODES.YEAR || range?.value === TIME_FILTER_MODES.CUSTOM;
+        if (extra) extra.style.display = need ? "block" : "none";
+      };
+      range?.addEventListener("change", syncMediaTime);
+      syncMediaTime();
+      const button = qs("#douban-media-list-export-button", panelBody);
+      button?.addEventListener("click", () => {
+        const format = select?.value || EXPORT_FORMATS.ALL;
+        const url = new URL(location.href);
+        url.searchParams.set("start", "0");
+        applyExportParams(url, { sourceId: people, media, mode, format });
+        applyTimeFilterParams(url, {
+          mode: range?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-media-year", panelBody)?.value || "",
+          from: qs("#douban-media-from", panelBody)?.value || "",
+          to: qs("#douban-media-to", panelBody)?.value || "",
+        });
+        navigateTo(url.toString(), "面板按钮");
+      });
     }
     function injectDoulistLinks() {
       const doulistId = getDoulistIdFromUrl();
@@ -1191,7 +1431,26 @@ import {
       if (!panelBody) return;
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;">
-        \u5BFC\u51FA\u4F60\u7684\u8C46\u74E3\u65E5\u8BB0\u3002<br>\u65E5\u8BB0\u5185\u5BB9\u5C06\u4EE5 Markdown / JSON \u5F62\u5F0F\u4FDD\u5B58\u3002
+        \u5BFC\u51FA\u4F60\u7684\u8C46\u74E3\u65E5\u8BB0\uFF08\u81EA\u52A8\u8865\u6293\u5B8C\u6574\u6B63\u6587\u3001\u56FE\u7247\u4E0E\u6807\u7B7E\uFF09\u3002<br>\u652F\u6301\u4E13\u5C5E\u65E5\u8BB0\u8868\u683C\uFF08Excel / CSV\uFF09\u3001Word\u3001Obsidian Markdown \u4E0E JSON\u3002
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;">\u65F6\u95F4\u8303\u56F4</label>
+      <select id="douban-note-time-range"
+              style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+        ${timeRangeSelectOptions()}
+      </select>
+      <div id="douban-note-time-extra" style="display:none;margin-bottom:10px;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u5E74\u4EFD</label>
+        <select id="douban-note-year"
+                style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;">
+          ${yearOptions()}
+        </select>
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u8D77\u59CB\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-note-from" type="text" placeholder="2024-01-01"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
+        <label style="display:block;font-size:12px;color:#666;margin-bottom:4px;">\u7ED3\u675F\u65E5\u671F\uFF08\u53EF\u7559\u7A7A\uFF09</label>
+        <input id="douban-note-to" type="text" placeholder="2024-12-31"
+               style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;box-sizing:border-box;">
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u5BFC\u51FA\u683C\u5F0F</label>
@@ -1207,12 +1466,26 @@ import {
     `;
       renderProfileBar(panelBody);
       const select = qs("#douban-media-export-format", panelBody);
+      const range = qs("#douban-note-time-range", panelBody);
+      const extra = qs("#douban-note-time-extra", panelBody);
+      const syncNoteTime = () => {
+        const need = range?.value === TIME_FILTER_MODES.YEAR || range?.value === TIME_FILTER_MODES.CUSTOM;
+        if (extra) extra.style.display = need ? "block" : "none";
+      };
+      range?.addEventListener("change", syncNoteTime);
+      syncNoteTime();
       const button = qs("#douban-note-export-button", panelBody);
       button?.addEventListener("click", () => {
         const format = select?.value || EXPORT_FORMATS.ALL;
         const url = new URL(location.href);
         url.searchParams.set("start", "0");
         applyExportParams(url, { sourceId: people, media: "note", mode: "note", format });
+        applyTimeFilterParams(url, {
+          mode: range?.value || TIME_FILTER_MODES.ALL,
+          year: qs("#douban-note-year", panelBody)?.value || "",
+          from: qs("#douban-note-from", panelBody)?.value || "",
+          to: qs("#douban-note-to", panelBody)?.value || "",
+        });
         navigateTo(url.toString(), "\u9762\u677F\u6309\u94AE");
       });
     }
@@ -1399,15 +1672,13 @@ import {
         if (!subjectId || seen.has(subjectId)) return;
         if (!mediaAcceptsLink(selectedMedia, link)) return;
         const actualMedia = detectMediaFromSubjectUrl(link);
-        const title = normalizeText(
-          anchor.textContent || anchor.getAttribute("title")
-        );
-        if (!title) return;
         // 第 14 轮 P1b：旧代码在这里「命中任意选择器就 break」，而选择器里有 li——
         // 豆瓣书/影/音列表是 div.item > div.info > ul.title > li > a，于是停在 li，
         // 而 .date（标记日期 + 评分）和 .comment（简评）是 ul.title 的兄弟，读不到。
         // 现在交给 findItemContainer：优先就近的条目级强容器，li 只作兜底。
         const node = findItemContainer(anchor, doc) || anchor;
+        const title = extractListItemTitle(anchor, node);
+        if (!title) return;
         const item = buildEmptyItem(
           actualMedia,
           mode,
@@ -1444,6 +1715,13 @@ import {
         const introEl = qs(".intro", node) || qs(".abstract", node);
         if (introEl) {
           item.intro = normalizeText(introEl.textContent);
+          const fallback = parseListIntroFallback(actualMedia, item.intro);
+          if (fallback.author && !item.author) item.author = fallback.author;
+          if (fallback.creators && !item.creators) item.creators = fallback.creators;
+          if (fallback.publisherOrStudio && !item.publisherOrStudio) item.publisherOrStudio = fallback.publisherOrStudio;
+          if (fallback.dateText && !item.dateText) item.dateText = fallback.dateText;
+          if (fallback.year && !item.year) item.year = fallback.year;
+          if (fallback.price && !item.price) item.price = fallback.price;
         }
         seen.add(subjectId);
         items.push(item);
@@ -1460,6 +1738,20 @@ import {
       });
     }
     function httpGetTextRaw(url) {
+      if (isExtensionRuntime()) {
+        return sendExtensionFetch({
+          url,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          anonymous: false,
+          headers: {
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+          },
+        }).then((res) => {
+          if (res.text) return res.text;
+          throw new Error(`HTTP ${res.status || 0}`);
+        });
+      }
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === "function") {
           GM_xmlhttpRequest({
@@ -1513,7 +1805,8 @@ import {
               `HTTP ${resp.status}${retryAfter ? ` retry-after:${retryAfter}` : ""}`
             );
           }
-          return resp.text();
+          const contentType = resp.headers.get("content-type") || "";
+          return resp.arrayBuffer().then((buf) => decodeHtmlBytes(new Uint8Array(buf), contentType).text);
         }).then((text) => {
           try {
             const doc = new DOMParser().parseFromString(text, "text/html");
@@ -1760,6 +2053,17 @@ import {
     let updateCheckInFlight = false;
 
     function currentInstallChannel() {
+      if (isExtensionRuntime()) {
+        return {
+          version: getExtensionVersion(SCRIPT_VERSION),
+          canAutoUpdate: true,
+          kind: 'extension',
+          label: '浏览器扩展（Chrome / Edge）',
+          detail: '当前以独立浏览器扩展模式运行，不依赖油猴/脚本猫等脚本管理器。',
+          updateUrl: '',
+          downloadUrl: ''
+        };
+      }
       let script = {};
       try {
         script = (typeof GM_info === 'object' && GM_info && GM_info.script) || {};
@@ -1777,6 +2081,17 @@ import {
     // 更新检查是一次纯读操作：不带 cookie（anonymous）、不动用户数据、失败也不影响导出。
     // 不复用 httpGetTextRaw —— 那条会把 GitHub 的响应记成"页面样本"，污染改版检测。
     function fetchUpdateMeta(url) {
+      if (isExtensionRuntime()) {
+        return sendExtensionFetch({
+          url,
+          timeoutMs: 15000,
+          anonymous: true,
+          headers: { 'Cache-Control': 'no-cache' }
+        }).then((res) => {
+          if (res.text) return res.text;
+          throw Object.assign(new Error('HTTP ' + (res.status || 0)), { httpStatus: res.status || 0 });
+        });
+      }
       return new Promise((resolve, reject) => {
         if (typeof GM_xmlhttpRequest === 'function') {
           GM_xmlhttpRequest({
@@ -2266,23 +2581,8 @@ import {
     }
     function parseDetailByMedia(media, item, doc) {
       const infoMap = extractInfoMap(doc);
-      const rawTitleEl = qs(
-        "#wrapper h1 span",
-        doc
-      ) || qs(
-        "h1 span",
-        doc
-      ) || qs(
-        "h1",
-        doc
-      ) || // 音乐/条目页面备选：尝试从 h1 中的链接文本提取
-      qs(
-        "h1 a",
-        doc
-      );
-      const rawTitleText = rawTitleEl?.textContent || item.title || "";
-      const titleEncoding = detectEncodingIssues(rawTitleText);
-      const title = normalizeText(rawTitleText) || item.title;
+      const titleResult = extractDetailTitle(doc, item.title || "");
+      const title = titleResult.title || item.title;
       const cover = qs(
         "#mainpic img",
         doc
@@ -2301,6 +2601,20 @@ import {
           doc
         )?.textContent
       ) || "";
+      const pickSafeIndentSummary = () => {
+        const candidates = qsa(".related_info .indent", doc);
+        for (const el of candidates) {
+          if (el.closest && el.closest("#comments-section, .comment-list, .track-list, #reviews")) continue;
+          if (el.querySelector && el.querySelector(".comment-item, .comment-info, .comment-vote")) continue;
+          const hiddenAll = qs("span.all.hidden", el);
+          const raw = (hiddenAll || el).textContent || "";
+          // 防护：豆瓣音乐无官方简介时，.related_info .indent 可能落到短评区（含“N 有用 昵称 YYYY-MM-DD”）
+          if (/\d+\s+有用\s+\S+\s+\d{4}-\d{2}-\d{2}/.test(raw)) continue;
+          const cleaned = normalizeText(raw);
+          if (cleaned) return cleaned;
+        }
+        return "";
+      };
       const summary = normalizeText(
         qs(
           "#link-report-intra span.all.hidden",
@@ -2309,23 +2623,13 @@ import {
           '#link-report span[property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent span.all.hidden",
+          '#link-report [property="v:summary"]',
           doc
         )?.textContent || qs(
-          ".related_info .indent",
+          '[property="v:summary"]',
           doc
-        )?.textContent ||
-          // 第 9 轮：电影/音乐详情页的简介是 <div property="v:summary">（不是书页那种
-          // <span>），旧选择器只认 span，于是影/音的简介永远为空——列在表里却一片空白。
-          // 兜底顺序仍然"先具体后全局"，全局只取第一个 v:summary，不会把短评当简介。
-          qs(
-            '#link-report [property="v:summary"]',
-            doc
-          )?.textContent || qs(
-            '[property="v:summary"]',
-            doc
-          )?.textContent
-        ) || "";
+        )?.textContent
+      ) || pickSafeIndentSummary();
       let creators = "";
       let author = "";
       let countryOrRegion = "";
@@ -2500,7 +2804,16 @@ import {
             "\u827A\u672F\u5BB6",
             "\u4F5C\u8005"
           ]
-        ) || item.intro || "";
+        ) || parseListIntroFallback("music", item.intro).creators || item.intro || "";
+        originalTitle = getInfoValue(
+          infoMap,
+          [
+            "\u53C8\u540D",
+            "\u522B\u540D",
+            "\u526F\u6807\u9898",
+            "\u539F\u4F5C\u540D"
+          ]
+        );
         // P1-17：旧实现把「介质」当国家/地区，导出里该列会变成 "CD"/"磁带"。
         countryOrRegion = getInfoValue(
           infoMap,
@@ -2600,7 +2913,9 @@ import {
         // 由 enrichItem 落，这里只是别让解析结果带着词表外的值出去。
         fetchStatus: "skipped",
         fetchError: "",
-        encodingStatus: titleEncoding.hasIssues ? "suspected-mojibake" : "ok"
+        encodingStatus: titleResult.encodingStatus === "ok" && detectEncodingIssues(`${creators} ${summary}`).hasIssues
+          ? "suspected-mojibake"
+          : titleResult.encodingStatus
       };
     }
     async function enrichItem(item) {
@@ -2708,6 +3023,12 @@ import {
       const renderStatus = (lastTitle) => {
         const snap = progress.snapshot();
         const eta = snap.etaMs > 0 ? `\u9884\u8BA1\u5269\u4F59\uFF1A${Math.max(1, Math.round(snap.etaMs / 1000))}s\n` : "";
+        renderOverlayProgress({
+          phase: `\u8865\u5168\u8BE6\u60C5\u9875 (${snap.done}/${snap.total})`,
+          percent: snap.percent,
+          etaMs: snap.etaMs,
+          tone: "active",
+        });
         setOverlayStatus(
           `\u6B63\u5728\u6293\u53D6\u8BE6\u60C5\u9875\u2026\uFF08\u5E76\u53D1 ${DETAIL_CONCURRENCY}\uFF09\n` +
             `\u672C\u9875\u8FDB\u5EA6\uFF1A${snap.done}/${snap.total}\uFF08${snap.percent}%\uFF09\n` +
@@ -2800,15 +3121,18 @@ import {
       }
       return "";
     }
-    function buildNextPageUrl(nextHref, runId, media, mode, format, sourceId) {
+    function buildNextPageUrl(nextHref, runId, media, mode, format, sourceId, timeSpec = null) {
       const nextUrl = new URL(
         nextHref,
         location.href
       );
       applyExportParams(nextUrl, { sourceId, media, mode, format, runId });
+      if (timeSpec && timeSpec.mode && timeSpec.mode !== TIME_FILTER_MODES.ALL) {
+        applyTimeFilterParams(nextUrl, timeSpec);
+      }
       return nextUrl.toString();
     }
-    function getNextPageUrl(runId, media, mode, format, sourceId) {
+    function getNextPageUrl(runId, media, mode, format, sourceId, timeSpec = null) {
       const nextHref = getRawNextPageHref();
       if (!nextHref) {
         return "";
@@ -2819,7 +3143,8 @@ import {
         media,
         mode,
         format,
-        sourceId
+        sourceId,
+        timeSpec
       );
     }
     function createBlobUrl(content, mimeType) {
@@ -4143,11 +4468,362 @@ import {
         syncEnrichNotice(dlg.panel);
       });
     }
+    /**
+     * 统一自定义导出配置对话框：
+     * 把内容范围、时间范围、场景分组格式、抓取深度（完整/快速）和高级选项收拢到一个窗口，
+     * 选完直接开始抓取并在完成后自动下载 zip，消除 4~5 个连环阻塞弹窗。
+     */
+    function promptUnifiedBackupConfig(people) {
+      return new Promise((resolve) => {
+        const defs = backupTaskDefinitions();
+        const profile = activeProfile();
+        const scoped = profile && Array.isArray(profile.scope) ? new Set(profile.scope) : null;
+        const initialKeys = scoped
+          ? defs.map((d) => d.key).filter((key) => scoped.has(key))
+          : Object.keys(defaultBackupInclude());
+        const initialScope = new Set(initialKeys);
+
+        const makeSectionHeading = (step, textLabel) => {
+          const el = document.createElement("div");
+          el.style.cssText = "font-weight:600;font-size:13px;color:#1a3a6c;margin:14px 0 6px 0;padding-top:10px;border-top:1px solid #eee;";
+          el.textContent = `${step} ${textLabel}`;
+          return el;
+        };
+
+        // ---- 1. 内容范围 ----
+        const h1 = makeSectionHeading("①", "选择要导出的内容与状态");
+        h1.style.marginTop = "4px";
+        h1.style.borderTop = "none";
+        h1.style.paddingTop = "0";
+
+        const sections = [];
+        for (const group of backupTasksByMedia()) {
+          const subject = group.tasks.some((t) => t.kind === "subject");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:600;font-size:12px;margin:8px 0 4px 0;color:#444;";
+          title.setAttribute("data-dbx-scope-group", group.media);
+          title.textContent = group.label;
+          const list = createCheckboxList(document, {
+            options: group.tasks.map((t) => ({ key: t.key, label: subject ? t.statusLabel : t.label, required: false })),
+            checked: group.tasks.map((t) => t.key).filter((key) => initialScope.has(key)),
+          });
+          list.container.setAttribute("data-dbx-scope-media", group.media);
+          sections.push({ media: group.media, subject, tasks: group.tasks, list, title });
+        }
+
+        const PRESETS = [
+          { label: "全部", pick: null },
+          { label: "只要书影音", pick: (k) => /^(book|movie|music)-/.test(k) },
+          { label: "只要书籍", pick: (k) => /^book-/.test(k) },
+          { label: "只要电影", pick: (k) => /^movie-/.test(k) },
+          { label: "只要音乐", pick: (k) => /^music-/.test(k) },
+          { label: "只要日记 + 广播", pick: (k) => /^(notes|broadcasts)$/.test(k) },
+        ];
+        const presetBar = document.createElement("div");
+        presetBar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px 0;";
+        presetBar.setAttribute("data-dbx-scope-presets", "1");
+        for (const preset of PRESETS) {
+          const btnP = document.createElement("button");
+          btnP.type = "button";
+          btnP.style.cssText = "border:1px solid #c9daf8;background:#f5f9ff;color:#2c7be5;border-radius:14px;padding:3px 10px;font-size:12px;cursor:pointer;";
+          btnP.textContent = preset.label;
+          btnP.addEventListener("click", () => {
+            for (const section of sections) {
+              const keys = section.tasks.map((t) => t.key).filter((key) => !preset.pick || preset.pick(key));
+              section.list.setAll(false);
+              section.list.apply(keys);
+              for (const input of section.list.inputs) input.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            renderSummary();
+          });
+          presetBar.appendChild(btnP);
+        }
+
+        // ---- 2. 时间范围 ----
+        const h2 = makeSectionHeading("②", "时间范围（作用于书影音标记日期、日记与广播）");
+        const timeWrap = document.createElement("div");
+        timeWrap.setAttribute("data-dbx-unified-time", "1");
+        timeWrap.innerHTML = `
+          <select id="dbx-unified-time-range" style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;">
+            ${timeRangeSelectOptions()}
+          </select>
+          <div id="dbx-unified-time-extra" style="display:none;margin-top:8px;display:none;">
+            <select id="dbx-unified-time-year" style="width:100%;padding:7px 8px;border:1px solid #ccc;border-radius:6px;margin-bottom:6px;font-size:12px;">
+              ${yearOptions()}
+            </select>
+            <div style="display:flex;gap:6px;">
+              <input id="dbx-unified-time-from" type="text" placeholder="起始 2024-01-01" style="flex:1;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;box-sizing:border-box;">
+              <input id="dbx-unified-time-to" type="text" placeholder="结束 2024-12-31" style="flex:1;padding:7px 8px;border:1px solid #ccc;border-radius:6px;font-size:12px;box-sizing:border-box;">
+            </div>
+          </div>
+        `;
+        const timeRangeEl = timeWrap.querySelector("#dbx-unified-time-range");
+        const timeExtraEl = timeWrap.querySelector("#dbx-unified-time-extra");
+        const timeYearEl = timeWrap.querySelector("#dbx-unified-time-year");
+        const timeFromEl = timeWrap.querySelector("#dbx-unified-time-from");
+        const timeToEl = timeWrap.querySelector("#dbx-unified-time-to");
+        if (profile && profile.time && profile.time.mode) {
+          timeRangeEl.value = profile.time.mode;
+          if (profile.time.year && timeYearEl) timeYearEl.value = String(profile.time.year);
+          if (profile.time.from && timeFromEl) timeFromEl.value = String(profile.time.from);
+          if (profile.time.to && timeToEl) timeToEl.value = String(profile.time.to);
+        }
+        const syncTimeExtra = () => {
+          const mode = timeRangeEl.value;
+          const showYear = mode === TIME_FILTER_MODES.YEAR;
+          const showCustom = mode === TIME_FILTER_MODES.CUSTOM;
+          timeExtraEl.style.display = showYear || showCustom ? "block" : "none";
+          if (timeYearEl) timeYearEl.style.display = showYear ? "block" : "none";
+          if (timeFromEl && timeFromEl.parentElement) timeFromEl.parentElement.style.display = showCustom ? "flex" : "none";
+        };
+        timeRangeEl.addEventListener("change", syncTimeExtra);
+        syncTimeExtra();
+
+        const readTimeSpec = () => ({
+          mode: timeRangeEl.value || TIME_FILTER_MODES.ALL,
+          year: timeYearEl ? timeYearEl.value : "",
+          from: timeFromEl ? timeFromEl.value.trim() : "",
+          to: timeToEl ? timeToEl.value.trim() : "",
+        });
+
+        // ---- 3. 导出格式（按场景分组，默认推荐 Excel + JSON） ----
+        const h3 = makeSectionHeading("③", "导出格式（按类型独立分表）");
+        const defaultFormats = profile && Array.isArray(profile.formats) && profile.formats.length
+          ? profile.formats
+          : [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON];
+        const formatGroup = createCheckboxList(document, {
+          options: [
+            { key: EXPORT_FORMATS.XLSX, label: "Excel 工作簿 (.xlsx，含多 Sheet 汇总总表 · 推荐)" },
+            { key: EXPORT_FORMATS.JSON, label: "原始 JSON 备份（完整数据归档 · 推荐）" },
+            { key: EXPORT_FORMATS.SPREADSHEET, label: "通用表格 CSV（各类型独立干净表头）" },
+            { key: EXPORT_FORMATS.OBSIDIAN, label: "Markdown / Obsidian 笔记" },
+            { key: EXPORT_FORMATS.NOTION, label: "Notion 分库包（CSV + 视图配置 + 指南）" },
+            { key: EXPORT_FORMATS.DOCX, label: "Word 文档 (.docx，适合日记打印阅读)" },
+          ],
+          checked: defaultFormats,
+          showToolbar: true,
+        });
+        formatGroup.container.setAttribute("data-dbx-unified-formats", "1");
+
+        // ---- 4. 抓取深度（完整模式 vs 快速模式） ----
+        const h4 = makeSectionHeading("④", "抓取深度");
+        const enrichChecked = !profile || profile.enrich !== false;
+        const depthWrap = document.createElement("div");
+        depthWrap.style.cssText = "display:flex;flex-direction:column;gap:6px;font-size:12px;";
+        depthWrap.innerHTML = `
+          <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid #d6e4ff;border-radius:6px;background:#f8fbff;cursor:pointer;">
+            <input type="checkbox" data-dbx-enrich-input="1" ${enrichChecked ? "checked" : ""} style="margin-top:2px;">
+            <span><b>完整模式（推荐默认）</b>：逐条抓取书影音详情页（作者、导演、出版社、ISBN、豆瓣评分等）及日记全文与图片。取消勾选则切为<b>快速模式（仅列表页）</b>，速度更快但详情列会留空。</span>
+          </label>
+        `;
+        const enrichInput = depthWrap.querySelector("[data-dbx-enrich-input]");
+
+        // ---- 5. 高级选项（默认折叠） ----
+        const advancedDetails = document.createElement("details");
+        advancedDetails.style.cssText = "margin-top:12px;border:1px solid #eee;border-radius:6px;padding:8px 10px;background:#fafafa;font-size:12px;";
+        advancedDetails.setAttribute("data-dbx-unified-advanced", "1");
+        advancedDetails.innerHTML = `
+          <summary style="cursor:pointer;font-weight:600;color:#555;">高级选项（表头兼容 / 保存为导出方案）</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;">
+              <input type="checkbox" id="dbx-unified-legacy-headers">
+              <span>使用旧版中英双语表头（兼容已建好的旧 Notion / Excel 模板）</span>
+            </label>
+          </div>
+        `;
+        const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
+
+        const readSelection = () => {
+          const statuses = {};
+          const include = {};
+          for (const section of sections) {
+            const picked = new Set(section.list.selectedValues());
+            for (const task of section.tasks) include[task.key] = picked.has(task.key);
+            if (section.subject) {
+              statuses[section.media] = section.tasks.filter((t) => picked.has(t.key)).map((t) => t.statusCode);
+            }
+          }
+          return { statuses, include };
+        };
+
+        try {
+          const inlineSave = profileUi().createInlineSaveRow({
+            getRun: () => {
+              const { include } = readSelection();
+              const base = activeProfile() || {};
+              return {
+                fields: base.fields || null,
+                formats: [...formatGroup.selectedValues()],
+                scope: Object.entries(include).filter(([, v]) => v).map(([k]) => k),
+                time: readTimeSpec(),
+                enrich: Boolean(enrichInput && enrichInput.checked),
+                columnLabels: base.columnLabels || null,
+              };
+            },
+          });
+          if (inlineSave && inlineSave.node) {
+            advancedDetails.querySelector("div").appendChild(inlineSave.node);
+          }
+        } catch (_) {
+          // 方案条初始化失败不影响自定义导出对话框
+        }
+
+        // 实时摘要
+        const summary = document.createElement("p");
+        summary.style.cssText = "margin:10px 0 0 0;padding:8px 10px;border-radius:6px;background:#f6f8fa;font-size:12px;color:#555;line-height:1.6;white-space:pre-line;";
+        summary.setAttribute("data-dbx-scope-summary", "1");
+        const MEDIA_CN = { book: "书籍", movie: "电影", music: "音乐" };
+        const renderSummary = () => {
+          const { statuses, include } = readSelection();
+          const pickedFormats = formatGroup.selectedValues();
+          const lines = [];
+          for (const media of ["book", "movie", "music"]) {
+            const codes = statuses[media] || [];
+            lines.push(codes.length ? `· ${MEDIA_CN[media]}：${codes.map((c) => labelForCode(media, c)).join("、")}` : `· ${MEDIA_CN[media]}：不抓`);
+          }
+          lines.push(`· 日记：${include.notes ? "抓" : "不抓"} / 广播：${include.broadcasts ? "抓" : "不抓"}`);
+          lines.push(`· 模式：${enrichInput && enrichInput.checked ? "完整模式（含详情页与日记正文）" : "快速模式（仅列表页）"} · 格式：${pickedFormats.length} 种`);
+          summary.textContent = `本次导出预览：\n${lines.join("\n")}`;
+          return { statuses, include, formats: pickedFormats };
+        };
+        for (const section of sections) {
+          for (const input of section.list.inputs) input.addEventListener("change", renderSummary);
+        }
+        for (const input of formatGroup.inputs) input.addEventListener("change", renderSummary);
+        enrichInput?.addEventListener("change", renderSummary);
+        renderSummary();
+
+        const contentNodes = [];
+        // 顶部一键场景预设：让新手和有明确目标的用户点一下就同时配好范围、时间、格式与抓取深度
+        const scenarioWrap = document.createElement("div");
+        scenarioWrap.style.cssText = "margin:0 0 10px 0;padding:8px 10px;border-radius:8px;background:#f4f8ff;border:1px solid #d6e4ff;";
+        scenarioWrap.setAttribute("data-dbx-unified-presets", "1");
+        const scenarioTitle = document.createElement("div");
+        scenarioTitle.style.cssText = "font-size:12px;font-weight:600;color:#1a3a6c;margin-bottom:6px;";
+        scenarioTitle.textContent = "快捷场景（一键套用范围、时间、格式与抓取深度）";
+        scenarioWrap.appendChild(scenarioTitle);
+        const scenarioRow = document.createElement("div");
+        scenarioRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+        const SCENARIO_PRESETS = [
+          {
+            key: "full_archive",
+            label: "📦 完整全量归档",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null,
+          },
+          {
+            key: "this_year",
+            label: "📅 只导今年记录",
+            timeMode: TIME_FILTER_MODES.YEAR,
+            year: String(new Date().getFullYear()),
+            formats: [EXPORT_FORMATS.XLSX, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null,
+          },
+          {
+            key: "notion_migration",
+            label: "🧩 Notion 分库迁移",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.NOTION, EXPORT_FORMATS.JSON],
+            enrich: true,
+            pickScope: null,
+          },
+          {
+            key: "quick_preview",
+            label: "⚡ 极速清单预览",
+            timeMode: TIME_FILTER_MODES.ALL,
+            formats: [EXPORT_FORMATS.XLSX],
+            enrich: false,
+            pickScope: null,
+          },
+        ];
+        for (const sp of SCENARIO_PRESETS) {
+          const btnS = document.createElement("button");
+          btnS.type = "button";
+          btnS.setAttribute("data-dbx-preset", sp.key);
+          btnS.style.cssText = "border:1px solid #bcd4ff;background:#fff;color:#1a3a6c;border-radius:6px;padding:4px 9px;font-size:12px;cursor:pointer;";
+          btnS.textContent = sp.label;
+          btnS.addEventListener("click", () => {
+            for (const section of sections) {
+              const keys = section.tasks.map((t) => t.key).filter((key) => !sp.pickScope || sp.pickScope(key));
+              section.list.setAll(false);
+              section.list.apply(keys);
+            }
+            if (timeRangeEl) {
+              timeRangeEl.value = sp.timeMode;
+              if (sp.year && timeYearEl) timeYearEl.value = sp.year;
+              syncTimeExtra();
+            }
+            formatGroup.setAll(false);
+            formatGroup.apply(sp.formats);
+            if (enrichInput) enrichInput.checked = Boolean(sp.enrich);
+            renderSummary();
+          });
+          scenarioRow.appendChild(btnS);
+        }
+        scenarioWrap.appendChild(scenarioRow);
+
+        contentNodes.push(scenarioWrap, h1, presetBar);
+        for (const section of sections) contentNodes.push(section.title, section.list.container);
+        contentNodes.push(h2, timeWrap, h3, formatGroup.container, h4, depthWrap, advancedDetails, summary);
+
+        openDialog(document, {
+          title: "自定义导出配置",
+          description: `将从 ${people} 的公开主页本地只读抓取并打包下载，一次配置即可自动完成，无需中途反复确认。`,
+          contentNodes,
+          validate: () => {
+            const { include } = readSelection();
+            if (!Object.values(include).some(Boolean)) {
+              return "请至少勾选一项要导出的内容或收藏状态。";
+            }
+            if (!formatGroup.selectedValues().length) {
+              return "请至少勾选一种导出格式。";
+            }
+            const tCheck = createDateFilter(readTimeSpec(), { now: new Date() });
+            if (!tCheck.ok) {
+              return `时间范围无效：${tCheck.error}`;
+            }
+            return "";
+          },
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "ok", label: "开始自定义导出", kind: "primary" },
+          ],
+          backdrop: "close",
+          onClose: (reason, action) => {
+            if (!action || action.value !== "ok") {
+              resolve(null);
+              return;
+            }
+            const { statuses, include, formats } = renderSummary();
+            resolve({
+              include,
+              statuses,
+              enrichDetails: Boolean(enrichInput && enrichInput.checked),
+              formats,
+              timeSpec: readTimeSpec(),
+              legacyBilingualHeaders: Boolean(legacyHeadersInput && legacyHeadersInput.checked),
+              preconfigured: true,
+            });
+          },
+        });
+      });
+    }
+
     /** 把一页抓回来的 HTML 交给对应媒介的解析器（三种 kind 共用一条出口） */
     function parseBackupPageItems(task, doc, url, filter) {
       if (task.kind === "note") {
         const result = parseNoteItems(doc, "note");
-        return { items: result.items, status: result.status, reason: result.reason };
+        let items = result.items;
+        let skipped = 0;
+        if (result.status === PARSE_STATUS.OK && filter && filter.active) {
+          const filtered = filterItemsByTime(items, filter);
+          skipped = filtered.dropped.length;
+          items = filtered.kept;
+        }
+        return { items, rawItems: result.items, status: result.status, reason: result.reason, skippedByFilter: skipped };
       }
       if (task.kind === "broadcast") {
         const result = parseBroadcastItems(doc, { now: new Date(), baseUrl: url });
@@ -4158,10 +4834,20 @@ import {
           skipped = filtered.dropped.length;
           items = filtered.kept;
         }
-        return { items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
+        return { items, rawItems: result.items, status: result.status, reason: result.reason, skippedByFilter: skipped, page: summarizeBroadcastPage({ items: result.items, filter, start: readStartFromUrl(url), pageType: result.status }) };
       }
-      const items = parseCurrentPageItems(task.media, task.mode, doc, url);
-      if (items.length) return { items, status: PARSE_STATUS.OK, reason: "" };
+      const rawItems = parseCurrentPageItems(task.media, task.mode, doc, url);
+      if (rawItems.length) {
+        let items = rawItems;
+        let skipped = 0;
+        if (filter && filter.active) {
+          const filtered = filterItemsByTime(rawItems, filter);
+          skipped = filtered.dropped.length;
+          items = filtered.kept;
+        }
+        return { items, rawItems, status: PARSE_STATUS.OK, reason: "", skippedByFilter: skipped };
+      }
+      const items = rawItems;
       // 零条目有两种完全不同的原因（§一-5 要求"某档没数据"不能和"抓坏了"混成一个状态）：
       //   A. 页面结构正常，用户这一档确实没东西 —— 例如从来不标「在听」的人；
       //   B. 豆瓣改版 / 容器认不出来 —— 必须报结构问题，不能假装"你就是没数据"。
@@ -4366,7 +5052,7 @@ import {
         sub.setAttribute("data-dbx-backup-preview-warnings", String(plan.warnings.length));
         const tip = document.createElement("p");
         tip.style.cssText = "margin:10px 0 0 0;font-size:12px;color:#666;";
-        tip.textContent = "\u5907\u4efd\u4f1a\u5728\u5f53\u524d\u9875\u9762\u91cc\u4ee5\u53ea\u8bfb\u65b9\u5f0f\u6293\u53d6\uff0c\u5168\u7a0b\u5728\u672c\u5730\u6d4f\u89c8\u5668\u5b8c\u6210\uff0c\u4e0d\u4e0a\u4f20\u4efb\u4f55\u6570\u636e\u3002\u4e2d\u9014\u53ef\u505c\uff0c\u4e0b\u6b21\u4ece\u65ad\u70b9\u7ee7\u7eed\u3002";
+        tip.textContent = "\u5404\u5A92\u4ECB\u5C06\u6309\u4E13\u5C5E\u6E05\u723D\u4E2D\u6587\u8868\u5934\u72EC\u7ACB\u5206\u8868\uFF08\u52FE\u9009 Excel \u65F6\u9644\u591A\u8868\u6C47\u603B\u5DE5\u4F5C\u7C3F\uFF0C\u65E5\u8BB0\u81EA\u52A8\u8865\u6293\u5B8C\u6574\u6B63\u6587\uFF09\u3002\u5168\u7A0B\u5728\u672C\u5730\u6D4F\u89C8\u5668\u53EA\u8BFB\u5B8C\u6210\uFF0C\u4E0D\u4E0A\u4F20\u4EFB\u4F55\u6570\u636E\u3002\u4E2D\u9014\u53EF\u505C\uFF0C\u4E0B\u6B21\u4ECE\u65AD\u70B9\u7EE7\u7EED\u3002";
         const scope = { include, statuses, enrichDetails: !autoPlan || autoPlan.enrich !== false };
         openDialog(document, {
           title: "\u8fd9\u6b21\u4e00\u952e\u5168\u91cf\u5907\u4efd\u4f1a\u5bfc\u51fa\u4ec0\u4e48",
@@ -4464,6 +5150,7 @@ import {
       tasks = tasks.filter((t) => scope.include[t.key] || t.status === "skipped");
       // 直接导出时时间范围也来自方案（否则"按方案跑"会漏掉这一维，产出比预期多一倍东西）
       const spec =
+        (scope && scope.timeSpec) ||
         (autoPlan && autoPlan.time) ||
         readTimeFilterParams(new URLSearchParams(location.search)) || { mode: TIME_FILTER_MODES.ALL };
       const filter = createDateFilter(spec, { now: new Date() });
@@ -4485,17 +5172,30 @@ import {
       renderCancelButton();
 
       let abortAll = "";
+      const updateBackupVisualProgress = (phaseLabel) => {
+        const snap = summarizeBackupStages(tasks);
+        renderOverlayProgress({
+          phase: phaseLabel || "\u6B63\u5728\u6293\u53D6\u5217\u8868",
+          percent: snap.percent,
+          stages: snap.stages,
+          elapsedMs: Date.now() - startedAtMs,
+          tone: "active",
+        });
+      };
+      if (!repackOnly) updateBackupVisualProgress("\u6B63\u5728\u51C6\u5907\u5168\u91CF\u5907\u4EFD");
       for (const task of repackOnly ? [] : tasks) {
         if (task.status === "skipped" || task.status === "done") continue;
         if (runToken.cancelled) { abortAll = "用户停止"; break; }
         task.status = "running";
         task.startedAt = task.startedAt || new Date().toISOString();
+        updateBackupVisualProgress(`\u6B63\u5728\u6293\u53D6\uFF1A${task.label}`);
         // 续跑从**上一轮最后记账的那一页**接着翻（task.url 由 recordBackupPage 写入），
         // 已抓到的条目靠 data-sid / Subject ID 去重，所以重翻一页不会变成两条记录。
         // 注意 visited 只装本轮访问过的 URL：跨轮记住它们会让续跑在第一页就
         // 撞上"下一页已经访问过"而停住（防死循环的闸不该拦住合法的续抓）。
         let url = task.status === "running" && task.pages > 0 ? task.url : buildBackupTaskUrl(task, people, 0);
         const visited = new Set();
+        const rawPages = [];
         visited.add(url);
         while (true) {
           if (runToken.cancelled) { abortAll = "用户停止"; break; }
@@ -4554,6 +5254,15 @@ import {
           });
           state.backup.skippedByFilter = (state.backup.skippedByFilter || 0) + (parsed.skippedByFilter || 0);
           saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
+          if (filter && filter.active && Array.isArray(parsed.rawItems)) {
+            rawPages.push(parsed.rawItems);
+            const stopDecision = decideStopPaging({ filter, pages: rawPages });
+            if (stopDecision.stop) {
+              task.stoppedBy = `time-filter:${stopDecision.reason}`;
+              settleBackupTask(task);
+              break;
+            }
+          }
           const decision = nextBackupPage({
             task,
             nextHref: getRawNextPageHref(doc),
@@ -4571,6 +5280,7 @@ import {
           task.url = url;
         }
         settleBackupTask(task);
+        updateBackupVisualProgress(`\u5DF2\u5B8C\u6210\uFF1A${task.label}`);
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
         // 风控/取消之后**不许再去抓后面的类别**：继续抓只会加深封禁，
         // 而且每一类都会再撞一次墙，把"部分备份"拖成"整轮卡死"
@@ -4583,12 +5293,13 @@ import {
         // 待补清单的口径来自 fetch-status：只要不是 completed 就还要抓
         //（旧代码写死 !== "completed" 但没排除"本轮决定不抓"的语义，两者在这里等价，
         //  区别是现在 skipped 条目也会被这轮增量补上，正是任务书 §七-3 要的行为）
+        // 书影音 + 日记都需要抓详情页：书影音拿作者/导演/出版社/ISBN，日记拿完整正文/图片/标签
         const pendingSubjects = state.items.filter(
-          (item) => item && isDetailEnrichable(item) && !isDetailFetched(item)
+          (item) => item && (isDetailEnrichable(item) || (isNoteItem(item) && Boolean(item.link))) && !isDetailFetched(item)
         );
         enrichment = { enabled: true, requested: pendingSubjects.length };
         if (pendingSubjects.length) {
-          setOverlayStatus(`列表抓取完成，开始补全 ${pendingSubjects.length} 个条目的详情页（每条 ≥2 秒）...`);
+          setOverlayStatus(`列表抓取完成，开始补全 ${pendingSubjects.length} 个条目的详情页（含日记正文，每条 ≥2 秒）...`);
           const { blocked, cancelled } = await enrichItemsSequentially(pendingSubjects, (batch) => {
             mergeItemsIntoState(state, batch);
             saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
@@ -4701,16 +5412,27 @@ import {
       }
       const auto = autoSelectionFor("backup");
       const plan = profileRunPlan() || {};
-      const selectedFields = auto ? auto.fields : await promptFieldSelection("backup");
-      if (!selectedFields) {
+      const backupScope = (state.backup && state.backup.scope) || {};
+      const isPreconfigured = Boolean(backupScope.preconfigured);
+      const legacyBilingualHeaders = Boolean(backupScope.legacyBilingualHeaders);
+      const selectedFields = auto
+        ? auto.fields
+        : isPreconfigured
+        ? null
+        : await promptFieldSelection("backup");
+      if (!isPreconfigured && !selectedFields) {
         setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
         return;
       }
-      const selectedFormats = auto ? auto.formats : await promptFormatSelection(EXPORT_FORMATS.ALL, {
-        profileScope: tasks.map((task) => task.key),
-        scopeNotice: "\u5168\u91CF\u5907\u4EFD\uff1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uff0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002",
-      });
-      if (!selectedFormats) {
+      const selectedFormats = auto
+        ? auto.formats
+        : isPreconfigured && Array.isArray(backupScope.formats) && backupScope.formats.length
+        ? new Set(backupScope.formats)
+        : await promptFormatSelection(EXPORT_FORMATS.ALL, {
+            profileScope: tasks.map((task) => task.key),
+            scopeNotice: "\u5168\u91CF\u5907\u4EFD\uff1A\u6BCF\u4E2A\u7C7B\u522B\u5404\u51FA\u4E00\u5957\u6240\u9009\u683C\u5F0F\u7684\u6587\u4EF6\uff0C\u6253\u8FDB\u540C\u4E00\u4E2A zip\u3002",
+          });
+      if (!selectedFormats || !selectedFormats.size) {
         setOverlayStatus("已取消导出。存档保持不变，下次可继续。");
         return;
       }
@@ -4772,7 +5494,7 @@ import {
         // 「按方案直接导出」（auto）时不弹这个框：懒人路径零配置 = 交出全部已抓到的。
         const fetchStatuses = (state.backup && state.backup.scope && state.backup.scope.statuses) || null;
         let statusFilter = { fetch: fetchStatuses, export: null, stats: null, skipped: "" };
-        if (!auto) {
+        if (!auto && !isPreconfigured) {
           const picked = await promptExportStatusFilter("导出备份：选择要交付的收藏状态", {
             items: [...grouped.values()].flat(),
             description: "只影响这一次交付的文件，不会重新抓取，也不会改动本地断点存档。",
@@ -4826,7 +5548,7 @@ import {
               fieldsForGroup(group),
               selectedFormats,
               // 备份包里的表头也跟着方案走：给 Notion 用的列名，备份里也该是他要的那套
-              { columnLabels: (auto && auto.columnLabels) || plan.columnLabels || null }
+              { columnLabels: (auto && auto.columnLabels) || plan.columnLabels || null, legacyBilingualHeaders }
             );
           } catch (error) {
             // 单个类别构造失败不能带走整包（例如该类别对某格式不适用）
@@ -4845,6 +5567,28 @@ import {
             entries.push(entry);
           }
           manifestTotals[dirName] = groupItems.length;
+        }
+        // 多 Sheet 汇总工作簿：选了 Excel 时在压缩包根目录放一份按类型分 Sheet 的总表（书籍 / 电影 / 音乐 / 日记 / 广播）
+        let hasMultiSheetXlsx = false;
+        if (selectedFormats.has(EXPORT_FORMATS.XLSX)) {
+          try {
+            const wb = buildBackupWorkbook(grouped, {
+              baseName,
+              fieldsForGroup,
+              columnLabels: (auto && auto.columnLabels) || plan.columnLabels || null,
+              legacyBilingualHeaders,
+            });
+            if (wb) {
+              const wbName = `${baseName}/${wb.fileName}`;
+              if (!taken.has(wbName)) {
+                taken.add(wbName);
+                entries.push({ name: wbName, data: wb.content, kind: "xlsx" });
+                hasMultiSheetXlsx = true;
+              }
+            }
+          } catch (error) {
+            warnings.push(`多工作表 Excel 汇总生成失败：${String(error?.message || error)}`);
+          }
         }
         if (!entries.length) {
           throw new Error("所选格式没有生成任何文件");
@@ -4926,9 +5670,43 @@ import {
         const url = createBlobUrl(zipBytes, "application/zip");
         triggerDownload(url, fileName);
         const delivered = [{ format: "bundle", fileName, url, note: `${packed.files.length} 个文件 / ${(zipBytes.length / 1024).toFixed(0)} KB` }];
-        renderRedownloadLinks(delivered);
-        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
         const incomplete = manifest.incomplete || Boolean(abortAll) || warnings.length > 0;
+        const durationMs = Date.now() - startedAtMs;
+        const stageSnap = summarizeBackupStages(tasks);
+        renderOverlayProgress({
+          phase: incomplete ? "\u5907\u4EFD\u90E8\u5206\u5B8C\u6210" : "\u5168\u91CF\u5907\u4EFD\u5DF2\u5B8C\u6210",
+          percent: incomplete ? stageSnap.percent : 100,
+          stages: stageSnap.stages,
+          elapsedMs: durationMs,
+          tone: incomplete ? "warn" : "done",
+        });
+        renderRedownloadLinks(delivered);
+        const summaryData = buildCompletionSummaryData({
+          items,
+          manifestTotals,
+          zipBytes: zipBytes.length,
+          fileCount: packed.files.length,
+          durationMs,
+          incomplete,
+          hasMultiSheetXlsx,
+          warnings,
+          tasks,
+        });
+        const actionsWrap = qs("#douban-media-export-actions");
+        if (actionsWrap) {
+          const card = renderCompletionSummaryCard(summaryData, {
+            onResume: incomplete
+              ? () => {
+                  const resumeUrl = new URL(location.href);
+                  resumeUrl.searchParams.set(BACKUP_FLAG, "1");
+                  resumeUrl.searchParams.set("douban_backup_people", people);
+                  navigateTo(resumeUrl.toString(), "\u65AD\u70B9\u7EED\u6293");
+                }
+              : null,
+          });
+          actionsWrap.insertBefore(card, actionsWrap.firstChild);
+        }
+        releaseObjectUrl(url, OBJECT_URL_RELEASE_GRACE_MS);
         setOverlayStatus(
           `一键备份完成${incomplete ? "（部分完成）" : ""}。\n` +
           `条目：${items.length}（${Object.entries(manifestTotals).map(([d, n]) => `${d} ${n}`).join("、")}）\n` +
@@ -5058,12 +5836,19 @@ import {
         );
         return;
       }
+      const pageTimeSpec = readTimeFilterParams(new URLSearchParams(location.search));
+      const pageTimeFilter =
+        pageTimeSpec && pageTimeSpec.mode && pageTimeSpec.mode !== TIME_FILTER_MODES.ALL
+          ? createDateFilter(pageTimeSpec, { now: new Date() })
+          : null;
+      const activeTimeFilter = pageTimeFilter && pageTimeFilter.ok && pageTimeFilter.active ? pageTimeFilter : null;
+
       setOverlayStatus(
         `\u6B63\u5728\u6293\u53D6\u5217\u8868\u9875...
 \u6765\u6E90\uFF1A${sourceId}
 \u7C7B\u578B\uFF1A${selectedMedia}
 \u72B6\u6001\uFF1A${mode}
-\u5F53\u524D start=${currentStart}`
+\u5F53\u524D start=${currentStart}${activeTimeFilter ? `\n\u65F6\u95F4\u8303\u56F4\uFF1A${activeTimeFilter.label}` : ""}`
       );
       let pageItems;
       let noteParseStatus = null;
@@ -5151,6 +5936,7 @@ start=${currentStart}`
         );
         return;
       }
+      const filteredPageItems = activeTimeFilter ? filterItemsByTime(pageItems, activeTimeFilter).kept : pageItems;
       const stateItemMap = /* @__PURE__ */ new Map();
       state.items.forEach((item) => {
         stateItemMap.set(
@@ -5160,7 +5946,7 @@ start=${currentStart}`
       });
       const reusedItems = [];
       const itemsToFetch = [];
-      pageItems.forEach((pageItem) => {
+      filteredPageItems.forEach((pageItem) => {
         const normalized = withMediaTypeAliases(pageItem);
         const key = itemStateKey(normalized);
         const existing = stateItemMap.get(key);
@@ -5253,7 +6039,8 @@ start=${currentStart}`
         selectedMedia,
         mode,
         format,
-        sourceId
+        sourceId,
+        activeTimeFilter ? pageTimeSpec : null
       );
       if (nextPageUrl) {
         setOverlayStatus(
@@ -5286,6 +6073,9 @@ start=${currentStart}`
     }
     if (isHomepage()) {
       injectHomepageLinks();
+    }
+    if (isMediaListPage() && !isExportMode()) {
+      injectMediaListLinks();
     }
     if (isDoulistPage() && !isExportMode()) {
       injectDoulistLinks();
