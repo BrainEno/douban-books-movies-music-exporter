@@ -41,6 +41,8 @@ await test('A.1 书籍表头纯中文且不含电影/音乐/日记/广播列', (
   assert.ok(labels.includes('作者'), `应含作者: ${labels}`);
   assert.ok(labels.includes('出版社'), `应含出版社: ${labels}`);
   assert.ok(labels.includes('ISBN'), `应含ISBN: ${labels}`);
+  assert.ok(labels.includes('标签'), `应含标签: ${labels}`);
+  assert.ok(labels.includes('可见性'), `应含可见性: ${labels}`);
   for (const forbidden of ['导演', '编剧', '主演', 'IMDb', '发行厂牌', '介质', '广播内容']) {
     assert.ok(!labels.includes(forbidden), `书籍表不应出现 ${forbidden}`);
   }
