@@ -83,6 +83,16 @@ import {
   mergeBaselineItems,
 } from './incremental-sync.mjs';
 import { buildMigrationBundle } from './migration-adapters.mjs';
+import { buildHtmlGallery } from './html-gallery-builder.mjs';
+import { generateCultureReportMarkdown } from './archive-analytics.mjs';
+import {
+  buildExtendedMediaBundle,
+  buildExtendedMediaTasks,
+  parseReviewListPage,
+  parseGameListPage,
+  parseDramaListPage,
+} from './extended-media-parser.mjs';
+import { EXT_OPEN_PANEL_MESSAGE_TYPE } from './extension-popup-logic.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -4660,6 +4670,24 @@ import {
         advancedDetails.querySelector("div").appendChild(migrationWrap);
         const migrationPackInput = migrationWrap.querySelector("#dbx-unified-migration-pack");
 
+        const htmlGalleryWrap = document.createElement("label");
+        htmlGalleryWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        htmlGalleryWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-html-gallery">
+          <span>附带离线静态 HTML 书影音画廊与年度统计看板（<code>douban-archive.html</code> + <code>stats/culture-report.md</code>）</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(htmlGalleryWrap);
+        const htmlGalleryInput = htmlGalleryWrap.querySelector("#dbx-unified-html-gallery");
+
+        const extendedMediaWrap = document.createElement("label");
+        extendedMediaWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        extendedMediaWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-extended-media">
+          <span>附带扩展品类抓取（长评 / 游戏 / 舞台剧，输出到 <code>extended/</code>）</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(extendedMediaWrap);
+        const extendedMediaInput = extendedMediaWrap.querySelector("#dbx-unified-extended-media");
+
         // 增量同步：可选导入上次 JSON 备份作为基线，仅存内存（不占用 localStorage 配额）
         const baselineWrap = document.createElement("div");
         baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
@@ -4873,6 +4901,8 @@ import {
               setPendingBaselineItems(null);
             }
             setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
+            setPendingHtmlGallery(Boolean(htmlGalleryInput && htmlGalleryInput.checked));
+            setPendingExtendedMedia(Boolean(extendedMediaInput && extendedMediaInput.checked));
             resolve({
               include,
               statuses,
@@ -5066,6 +5096,24 @@ import {
     function takePendingMigrationPack() {
       const flag = pendingMigrationPack;
       pendingMigrationPack = false;
+      return flag;
+    }
+    let pendingHtmlGallery = false;
+    function setPendingHtmlGallery(enabled) {
+      pendingHtmlGallery = Boolean(enabled);
+    }
+    function takePendingHtmlGallery() {
+      const flag = pendingHtmlGallery;
+      pendingHtmlGallery = false;
+      return flag;
+    }
+    let pendingExtendedMedia = false;
+    function setPendingExtendedMedia(enabled) {
+      pendingExtendedMedia = Boolean(enabled);
+    }
+    function takePendingExtendedMedia() {
+      const flag = pendingExtendedMedia;
+      pendingExtendedMedia = false;
       return flag;
     }
     // 只给"刚刚在预览框里点过开始"这一轮用。超过 15 分钟就当没发生过：
@@ -5735,6 +5783,76 @@ import {
             warnings.push(`跨平台迁移包生成失败：${String(error?.message || error)}`);
           }
         }
+        // 可选离线静态 HTML 书影音画廊 + 文化档案统计报告（Issue #30）与扩展品类（Issue #31）
+        const wantHtmlGallery = takePendingHtmlGallery();
+        const wantExtendedMedia = takePendingExtendedMedia();
+        const extItemsCollected = [];
+        if (wantExtendedMedia && people) {
+          try {
+            const extTasks = buildExtendedMediaTasks(people, {
+              includeReviews: true,
+              includeGames: true,
+              includeDramas: true,
+            });
+            for (const extTask of extTasks) {
+              try {
+                const htmlText = await fetchWithRetry(extTask.url);
+                const doc = new DOMParser().parseFromString(htmlText, "text/html");
+                const parsed = extTask.media === "review"
+                  ? parseReviewListPage(doc, { currentUrl: extTask.url, peopleId: people })
+                  : extTask.media === "game"
+                    ? parseGameListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode })
+                    : parseDramaListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode });
+                if (parsed && Array.isArray(parsed.items) && parsed.items.length) {
+                  extItemsCollected.push(...parsed.items);
+                }
+              } catch (extErr) {
+                warnings.push(`扩展品类 ${extTask.label} 抓取跳过：${String(extErr?.message || extErr)}`);
+              }
+            }
+            if (extItemsCollected.length) {
+              const extBundle = buildExtendedMediaBundle(extItemsCollected, { datePart: new Date().toISOString().slice(0, 10) });
+              for (const ef of extBundle.files) {
+                const eName = `${baseName}/extended/${ef.fileName}`;
+                if (!taken.has(eName)) {
+                  taken.add(eName);
+                  entries.push({ name: eName, data: ef.content, kind: "extended" });
+                }
+              }
+            }
+          } catch (error) {
+            warnings.push(`扩展品类打包失败：${String(error?.message || error)}`);
+          }
+        }
+        if (wantHtmlGallery) {
+          try {
+            const allExportItems = [];
+            for (const list of grouped.values()) {
+              if (Array.isArray(list)) allExportItems.push(...list);
+            }
+            if (extItemsCollected.length) {
+              allExportItems.push(...extItemsCollected);
+            }
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const gallery = buildHtmlGallery(allExportItems, {
+              ownerName: people || "",
+              generatedAt: todayStr,
+            });
+            const galleryName = `${baseName}/${gallery.fileName}`;
+            if (!taken.has(galleryName)) {
+              taken.add(galleryName);
+              entries.push({ name: galleryName, data: gallery.html, kind: "html-gallery" });
+            }
+            const reportMd = generateCultureReportMarkdown(allExportItems, { generatedAt: todayStr });
+            const reportName = `${baseName}/stats/culture-report.md`;
+            if (!taken.has(reportName)) {
+              taken.add(reportName);
+              entries.push({ name: reportName, data: reportMd, kind: "report" });
+            }
+          } catch (error) {
+            warnings.push(`离线 HTML 画廊生成失败：${String(error?.message || error)}`);
+          }
+        }
         if (!entries.length) {
           throw new Error("所选格式没有生成任何文件");
         }
@@ -6215,6 +6333,38 @@ start=${currentStart}`
       } finally {
         clearRunControls();
       }
+    }
+    // Chrome / Edge MV3 扩展 Popup 唤醒当前页面导出浮窗（Issue #32）
+    if (
+      typeof chrome !== "undefined" &&
+      chrome &&
+      chrome.runtime &&
+      chrome.runtime.onMessage &&
+      typeof chrome.runtime.onMessage.addListener === "function"
+    ) {
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || message.type !== EXT_OPEN_PANEL_MESSAGE_TYPE) return false;
+        const panel =
+          document.querySelector("[data-dbx-panel]") ||
+          document.getElementById("dbx-export-panel") ||
+          document.getElementById("douban-exporter-panel") ||
+          document.querySelector(".dbx-panel, .douban-export-panel");
+        if (panel) {
+          panel.style.display = "";
+          if (typeof panel.scrollIntoView === "function") {
+            panel.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+          const prevShadow = panel.style.boxShadow;
+          panel.style.boxShadow = "0 0 0 3px #1b7f4b, 0 8px 24px rgba(27,127,75,0.28)";
+          setTimeout(() => {
+            panel.style.boxShadow = prevShadow;
+          }, 1600);
+          sendResponse({ ok: true });
+          return false;
+        }
+        sendResponse({ ok: false, reason: "panel-not-found" });
+        return false;
+      });
     }
     if (isHomepage()) {
       injectHomepageLinks();

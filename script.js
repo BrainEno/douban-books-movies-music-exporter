@@ -3602,6 +3602,2990 @@ var doubanExporter = (() => {
     };
   }
 
+  // src/archive-analytics.mjs
+  var ANALYTICS_MEDIA_ORDER = Object.freeze([
+    "book",
+    "movie",
+    "music",
+    "game",
+    "drama",
+    "review",
+    "note",
+    "broadcast"
+  ]);
+  var ANALYTICS_MEDIA_META = Object.freeze({
+    book: Object.freeze({ label: "\u4E66\u7C4D", color: "#2b8a57", short: "\u4E66" }),
+    movie: Object.freeze({ label: "\u7535\u5F71", color: "#2563eb", short: "\u5F71" }),
+    music: Object.freeze({ label: "\u97F3\u4E50", color: "#d97706", short: "\u97F3" }),
+    game: Object.freeze({ label: "\u6E38\u620F", color: "#7c3aed", short: "\u6E38" }),
+    drama: Object.freeze({ label: "\u821E\u53F0\u5267", color: "#db2777", short: "\u5267" }),
+    review: Object.freeze({ label: "\u957F\u8BC4", color: "#0891b2", short: "\u8BC4" }),
+    note: Object.freeze({ label: "\u65E5\u8BB0", color: "#4f46e5", short: "\u8BB0" }),
+    broadcast: Object.freeze({ label: "\u5E7F\u64AD", color: "#64748b", short: "\u5E7F" }),
+    other: Object.freeze({ label: "\u5176\u4ED6", color: "#94a3b8", short: "\u4ED6" })
+  });
+  var STATUS_BUCKET_MAP = Object.freeze({
+    wish: "wish",
+    \u60F3\u8BFB: "wish",
+    \u60F3\u770B: "wish",
+    \u60F3\u542C: "wish",
+    \u60F3\u73A9: "wish",
+    do: "do",
+    \u5728\u8BFB: "do",
+    \u5728\u770B: "do",
+    \u5728\u542C: "do",
+    \u5728\u73A9: "do",
+    collect: "collect",
+    \u8BFB\u8FC7: "collect",
+    \u770B\u8FC7: "collect",
+    \u542C\u8FC7: "collect",
+    \u73A9\u8FC7: "collect"
+  });
+  function toStr(value) {
+    if (value === null || value === void 0) return "";
+    return String(value).trim();
+  }
+  function roundTo(num, digits = 2) {
+    if (!Number.isFinite(num)) return 0;
+    const factor = 10 ** digits;
+    return Math.round(num * factor) / factor;
+  }
+  function escapeXml(raw) {
+    return String(raw ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function resolveAnalyticsMedia(item) {
+    if (!item || typeof item !== "object") return "other";
+    const raw = toStr(item.media || item.mediaType).toLowerCase();
+    if (raw === "review" || raw === "game" || raw === "drama") return raw;
+    const base = resolveItemMediaType(item);
+    if (base && ANALYTICS_MEDIA_META[base]) return base;
+    const url = toStr(item.url || item.doubanUrl);
+    if (/\/review\/\d+/i.test(url)) return "review";
+    if (/\/game\/\d+/i.test(url)) return "game";
+    if (/\/location\/drama\/\d+/i.test(url)) return "drama";
+    return "other";
+  }
+  function extractItemDateParts(item) {
+    if (!item || typeof item !== "object") {
+      return { isoDate: "", year: null, month: null, ym: "" };
+    }
+    const candidates = [
+      item.markedAt,
+      item.publishedAt,
+      item.createdAt,
+      item.dateText,
+      item.date
+    ];
+    for (const raw of candidates) {
+      const text = toStr(raw);
+      if (!text) continue;
+      const full = text.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+      if (full) {
+        const y = Number(full[1]);
+        const m = Number(full[2]);
+        const d = Number(full[3]);
+        if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          const mm = String(m).padStart(2, "0");
+          const dd = String(d).padStart(2, "0");
+          return { isoDate: `${y}-${mm}-${dd}`, year: y, month: m, ym: `${y}-${mm}` };
+        }
+      }
+      const ymMatch = text.match(/(\d{4})[-/.年](\d{1,2})/);
+      if (ymMatch) {
+        const y = Number(ymMatch[1]);
+        const m = Number(ymMatch[2]);
+        if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12) {
+          const mm = String(m).padStart(2, "0");
+          return { isoDate: `${y}-${mm}`, year: y, month: m, ym: `${y}-${mm}` };
+        }
+      }
+      const yOnly = text.match(/\b(19\d{2}|20\d{2})\b/);
+      if (yOnly) {
+        const y = Number(yOnly[1]);
+        return { isoDate: String(y), year: y, month: null, ym: "" };
+      }
+    }
+    return { isoDate: "", year: null, month: null, ym: "" };
+  }
+  function extractReleaseYear(item) {
+    if (!item || typeof item !== "object") return null;
+    const candidates = [
+      item.year,
+      item.publishDate,
+      item.releaseDate,
+      item.premiereDate,
+      item.pubDate
+    ];
+    for (const raw of candidates) {
+      const text = toStr(raw);
+      if (!text) continue;
+      const m = text.match(/\b(18\d{2}|19\d{2}|20\d{2})\b/);
+      if (m) {
+        const y = Number(m[1]);
+        if (y >= 1800 && y <= 2100) return y;
+      }
+    }
+    return null;
+  }
+  function parseMyRating(item) {
+    if (!item || typeof item !== "object") return null;
+    const raw = item.myRating ?? item.rating;
+    if (raw === null || raw === void 0 || raw === "") return null;
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const rounded = Math.round(raw);
+      return rounded >= 1 && rounded <= 5 ? rounded : null;
+    }
+    const text = toStr(raw);
+    if (!text) return null;
+    const stars = (text.match(/★/g) || []).length;
+    if (stars >= 1 && stars <= 5) return stars;
+    const num = Number(text.replace(/星|分/g, "").trim());
+    if (Number.isFinite(num)) {
+      const rounded = Math.round(num);
+      if (rounded >= 1 && rounded <= 5) return rounded;
+    }
+    return null;
+  }
+  function parseDoubanRating(item) {
+    if (!item || typeof item !== "object") return null;
+    const raw = item.doubanRating ?? item.averageRating;
+    if (raw === null || raw === void 0 || raw === "") return null;
+    const num = Number(String(raw).trim());
+    if (!Number.isFinite(num) || num <= 0 || num > 10) return null;
+    return roundTo(num, 1);
+  }
+  function extractItemTags(item) {
+    if (!item || typeof item !== "object") return [];
+    const raw = item.tags;
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    const push = (val) => {
+      const cleaned = toStr(val).replace(/^#+/, "").trim();
+      if (!cleaned || seen.has(cleaned)) return;
+      seen.add(cleaned);
+      out.push(cleaned);
+    };
+    if (Array.isArray(raw)) {
+      for (const t of raw) push(t);
+    } else if (typeof raw === "string" && raw.trim()) {
+      for (const part of raw.split(/[\s,，、/|]+/)) push(part);
+    }
+    return out;
+  }
+  function extractItemCreators(item) {
+    if (!item || typeof item !== "object") return [];
+    const fields = [
+      item.author,
+      item.director,
+      item.performer,
+      item.creator,
+      item.developer,
+      item.troupe
+    ];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const field of fields) {
+      const list = Array.isArray(field) ? field : [field];
+      for (const entry of list) {
+        const text = toStr(entry);
+        if (!text) continue;
+        for (const part of text.split(/\s*[/、,，;；]\s*/)) {
+          const cleaned = part.replace(/^\[[^\]]+\]\s*/, "").replace(/^（[^）]+）\s*/, "").trim();
+          if (!cleaned || cleaned.length > 60 || seen.has(cleaned)) continue;
+          seen.add(cleaned);
+          out.push(cleaned);
+        }
+      }
+    }
+    return out;
+  }
+  function resolveStatusBucket(item) {
+    const raw = toStr(item && (item.collectionStatus || item.status || item.mode)).toLowerCase();
+    if (!raw) return "other";
+    return STATUS_BUCKET_MAP[raw] || STATUS_BUCKET_MAP[toStr(item.collectionStatus || item.status)] || "other";
+  }
+  function getReviewBodyText(item) {
+    if (!item || typeof item !== "object") return "";
+    return toStr(item.bodyMarkdown || item.bodyText || item.content || item.comment || item.shortComment || item.review);
+  }
+  function computeMedian(sortedNums) {
+    if (!sortedNums.length) return 0;
+    const mid = Math.floor(sortedNums.length / 2);
+    if (sortedNums.length % 2 === 1) return sortedNums[mid];
+    return roundTo((sortedNums[mid - 1] + sortedNums[mid]) / 2, 2);
+  }
+  function computeLongestMonthStreak(ymList) {
+    if (!Array.isArray(ymList) || !ymList.length) {
+      return { months: 0, startMonth: "", endMonth: "" };
+    }
+    const unique = Array.from(new Set(ymList.filter((s) => /^\d{4}-\d{2}$/.test(s)))).sort();
+    if (!unique.length) return { months: 0, startMonth: "", endMonth: "" };
+    const toMonthIndex = (ym) => {
+      const [y, m] = ym.split("-").map(Number);
+      return y * 12 + (m - 1);
+    };
+    let bestLen = 1;
+    let bestStart = unique[0];
+    let bestEnd = unique[0];
+    let curLen = 1;
+    let curStart = unique[0];
+    let prevIdx = toMonthIndex(unique[0]);
+    for (let i = 1; i < unique.length; i++) {
+      const idx = toMonthIndex(unique[i]);
+      if (idx === prevIdx + 1) {
+        curLen += 1;
+        if (curLen > bestLen) {
+          bestLen = curLen;
+          bestStart = curStart;
+          bestEnd = unique[i];
+        }
+      } else {
+        curLen = 1;
+        curStart = unique[i];
+      }
+      prevIdx = idx;
+    }
+    return { months: bestLen, startMonth: bestStart, endMonth: bestEnd };
+  }
+  function classifyRatingStyle(avgRating, ratedCount) {
+    if (ratedCount < 3) return "\u6837\u672C\u8F83\u5C11";
+    if (avgRating >= 4.4) return "\u70ED\u60C5\u8D5E\u8D4F\u578B";
+    if (avgRating >= 3.8) return "\u6E29\u548C\u504F\u9AD8\u578B";
+    if (avgRating >= 3.2) return "\u5747\u8861\u5BA2\u89C2\u578B";
+    if (avgRating >= 2.6) return "\u5BA1\u614E\u6311\u5254\u578B";
+    return "\u4E25\u82DB\u5F71\u8BC4\u578B";
+  }
+  function analyzeArchive(rawItems, options = {}) {
+    const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
+    const filterYear = options.year ? Number(options.year) : null;
+    const topN = Math.max(3, Math.min(50, Number(options.topN) || 15));
+    const items = filterYear ? list.filter((item) => extractItemDateParts(item).year === filterYear) : list;
+    const byMediaMap = /* @__PURE__ */ new Map();
+    const ratingHist = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    const myRatings = [];
+    const doubanRatings = [];
+    const yearlyMap = /* @__PURE__ */ new Map();
+    const monthlyMap = /* @__PURE__ */ new Map();
+    const calendarMonthCounts = Array.from({ length: 12 }, (_, i) => ({ month: i + 1, count: 0 }));
+    const tagMap = /* @__PURE__ */ new Map();
+    const creatorMap = /* @__PURE__ */ new Map();
+    const decadeMap = /* @__PURE__ */ new Map();
+    const contrasts = [];
+    const longTexts = [];
+    let commentedCount = 0;
+    let totalCommentChars = 0;
+    let privateCount = 0;
+    let firstDate = "";
+    let lastDate = "";
+    const ensureMediaBucket = (media) => {
+      if (!byMediaMap.has(media)) {
+        const meta = ANALYTICS_MEDIA_META[media] || ANALYTICS_MEDIA_META.other;
+        byMediaMap.set(media, {
+          media,
+          label: meta.label,
+          color: meta.color,
+          count: 0,
+          share: 0,
+          status: { wish: 0, do: 0, collect: 0, other: 0 },
+          ratedCount: 0,
+          ratingSum: 0,
+          avgRating: 0,
+          doubanRatedCount: 0,
+          doubanRatingSum: 0,
+          avgDoubanRating: 0,
+          commentedCount: 0
+        });
+      }
+      return byMediaMap.get(media);
+    };
+    for (const item of items) {
+      const media = resolveAnalyticsMedia(item);
+      const bucket = ensureMediaBucket(media);
+      bucket.count += 1;
+      const statusBucket = resolveStatusBucket(item);
+      bucket.status[statusBucket] = (bucket.status[statusBucket] || 0) + 1;
+      if (item.visibility === "private" || item.isPrivate === true) {
+        privateCount += 1;
+      }
+      const myRating = parseMyRating(item);
+      if (myRating !== null) {
+        ratingHist[myRating] += 1;
+        myRatings.push(myRating);
+        bucket.ratedCount += 1;
+        bucket.ratingSum += myRating;
+      }
+      const dbRating = parseDoubanRating(item);
+      if (dbRating !== null) {
+        doubanRatings.push(dbRating);
+        bucket.doubanRatedCount += 1;
+        bucket.doubanRatingSum += dbRating;
+      }
+      const bodyText = getReviewBodyText(item);
+      if (bodyText) {
+        commentedCount += 1;
+        bucket.commentedCount += 1;
+        totalCommentChars += bodyText.length;
+        if (bodyText.length >= 40) {
+          longTexts.push({
+            title: toStr(item.title || item.subjectTitle) || "\uFF08\u65E0\u6807\u9898\uFF09",
+            media,
+            mediaLabel: bucket.label,
+            chars: bodyText.length,
+            myRating,
+            date: extractItemDateParts(item).isoDate,
+            url: toStr(item.url || item.doubanUrl),
+            excerpt: bodyText.slice(0, 120).replace(/\s+/g, " ")
+          });
+        }
+      }
+      if (myRating !== null && dbRating !== null) {
+        const scaledMy = myRating * 2;
+        const delta = roundTo(scaledMy - dbRating, 1);
+        contrasts.push({
+          title: toStr(item.title) || "\uFF08\u65E0\u6807\u9898\uFF09",
+          media,
+          mediaLabel: bucket.label,
+          myRating,
+          doubanRating: dbRating,
+          delta,
+          date: extractItemDateParts(item).isoDate,
+          url: toStr(item.url || item.doubanUrl),
+          comment: toStr(item.comment || item.shortComment).slice(0, 100)
+        });
+      }
+      const dateParts = extractItemDateParts(item);
+      if (dateParts.isoDate) {
+        if (!firstDate || dateParts.isoDate < firstDate) firstDate = dateParts.isoDate;
+        if (!lastDate || dateParts.isoDate > lastDate) lastDate = dateParts.isoDate;
+      }
+      if (dateParts.year) {
+        if (!yearlyMap.has(dateParts.year)) {
+          yearlyMap.set(dateParts.year, {
+            year: dateParts.year,
+            total: 0,
+            byMedia: {},
+            ratedCount: 0,
+            ratingSum: 0,
+            avgRating: 0,
+            commentedCount: 0
+          });
+        }
+        const yRow = yearlyMap.get(dateParts.year);
+        yRow.total += 1;
+        yRow.byMedia[media] = (yRow.byMedia[media] || 0) + 1;
+        if (myRating !== null) {
+          yRow.ratedCount += 1;
+          yRow.ratingSum += myRating;
+        }
+        if (bodyText) yRow.commentedCount += 1;
+      }
+      if (dateParts.ym) {
+        if (!monthlyMap.has(dateParts.ym)) {
+          monthlyMap.set(dateParts.ym, {
+            month: dateParts.ym,
+            year: dateParts.year,
+            monthNum: dateParts.month,
+            count: 0,
+            byMedia: {}
+          });
+        }
+        const mRow = monthlyMap.get(dateParts.ym);
+        mRow.count += 1;
+        mRow.byMedia[media] = (mRow.byMedia[media] || 0) + 1;
+      }
+      if (dateParts.month && dateParts.month >= 1 && dateParts.month <= 12) {
+        calendarMonthCounts[dateParts.month - 1].count += 1;
+      }
+      for (const tag of extractItemTags(item)) {
+        if (!tagMap.has(tag)) {
+          tagMap.set(tag, { tag, count: 0, byMedia: {}, ratedCount: 0, ratingSum: 0, avgRating: 0, weight: 0 });
+        }
+        const tRow = tagMap.get(tag);
+        tRow.count += 1;
+        tRow.byMedia[media] = (tRow.byMedia[media] || 0) + 1;
+        if (myRating !== null) {
+          tRow.ratedCount += 1;
+          tRow.ratingSum += myRating;
+        }
+      }
+      for (const creator of extractItemCreators(item)) {
+        if (!creatorMap.has(creator)) {
+          creatorMap.set(creator, {
+            name: creator,
+            count: 0,
+            medias: /* @__PURE__ */ new Set(),
+            ratedCount: 0,
+            ratingSum: 0,
+            avgRating: 0,
+            titles: []
+          });
+        }
+        const cRow = creatorMap.get(creator);
+        cRow.count += 1;
+        cRow.medias.add(media);
+        if (myRating !== null) {
+          cRow.ratedCount += 1;
+          cRow.ratingSum += myRating;
+        }
+        const title = toStr(item.title);
+        if (title && cRow.titles.length < 5 && !cRow.titles.includes(title)) {
+          cRow.titles.push(title);
+        }
+      }
+      const releaseYear = extractReleaseYear(item);
+      if (releaseYear) {
+        const decadeStart = Math.floor(releaseYear / 10) * 10;
+        const key = `${decadeStart}s`;
+        if (!decadeMap.has(key)) {
+          decadeMap.set(key, { decade: key, decadeStart, count: 0, ratedCount: 0, ratingSum: 0, avgRating: 0 });
+        }
+        const dRow = decadeMap.get(key);
+        dRow.count += 1;
+        if (myRating !== null) {
+          dRow.ratedCount += 1;
+          dRow.ratingSum += myRating;
+        }
+      }
+    }
+    const total = items.length;
+    const byMedia = [];
+    for (const media of [...ANALYTICS_MEDIA_ORDER, "other"]) {
+      const b = byMediaMap.get(media);
+      if (!b || b.count === 0) continue;
+      b.share = total > 0 ? roundTo(b.count / total * 100, 1) : 0;
+      b.avgRating = b.ratedCount > 0 ? roundTo(b.ratingSum / b.ratedCount, 2) : 0;
+      b.avgDoubanRating = b.doubanRatedCount > 0 ? roundTo(b.doubanRatingSum / b.doubanRatedCount, 2) : 0;
+      delete b.ratingSum;
+      delete b.doubanRatingSum;
+      byMedia.push(b);
+    }
+    myRatings.sort((a, b) => a - b);
+    const avgMyRating = myRatings.length ? roundTo(myRatings.reduce((s, n) => s + n, 0) / myRatings.length, 2) : 0;
+    const medianMyRating = computeMedian(myRatings);
+    const avgDoubanRating = doubanRatings.length ? roundTo(doubanRatings.reduce((s, n) => s + n, 0) / doubanRatings.length, 2) : 0;
+    const ratingDistribution = [5, 4, 3, 2, 1].map((star) => ({
+      star,
+      count: ratingHist[star],
+      percent: myRatings.length ? roundTo(ratingHist[star] / myRatings.length * 100, 1) : 0
+    }));
+    const yearlyTimeline = Array.from(yearlyMap.values()).sort((a, b) => a.year - b.year).map((y) => ({
+      year: y.year,
+      total: y.total,
+      byMedia: y.byMedia,
+      ratedCount: y.ratedCount,
+      avgRating: y.ratedCount > 0 ? roundTo(y.ratingSum / y.ratedCount, 2) : 0,
+      commentedCount: y.commentedCount
+    }));
+    const monthlyHeatmap = Array.from(monthlyMap.values()).sort((a, b) => a.month.localeCompare(b.month));
+    const peakYear = yearlyTimeline.reduce((best, cur) => !best || cur.total > best.total ? cur : best, null);
+    const peakMonth = monthlyHeatmap.reduce((best, cur) => !best || cur.count > best.count ? cur : best, null);
+    const streak = computeLongestMonthStreak(monthlyHeatmap.map((m) => m.month));
+    const sortedTags = Array.from(tagMap.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+    const maxTagCount = sortedTags.length ? sortedTags[0].count : 1;
+    const topTags = sortedTags.slice(0, topN).map((t) => ({
+      tag: t.tag,
+      count: t.count,
+      byMedia: t.byMedia,
+      avgRating: t.ratedCount > 0 ? roundTo(t.ratingSum / t.ratedCount, 2) : 0,
+      weight: roundTo(t.count / maxTagCount, 2)
+    }));
+    const topCreators = Array.from(creatorMap.values()).sort((a, b) => b.count - a.count || b.ratingSum - a.ratingSum || a.name.localeCompare(b.name)).slice(0, topN).map((c) => ({
+      name: c.name,
+      count: c.count,
+      medias: Array.from(c.medias),
+      avgRating: c.ratedCount > 0 ? roundTo(c.ratingSum / c.ratedCount, 2) : 0,
+      titles: c.titles
+    }));
+    const decadesDistribution = Array.from(decadeMap.values()).sort((a, b) => a.decadeStart - b.decadeStart).map((d) => ({
+      decade: d.decade,
+      decadeStart: d.decadeStart,
+      count: d.count,
+      avgRating: d.ratedCount > 0 ? roundTo(d.ratingSum / d.ratedCount, 2) : 0
+    }));
+    const underratedGems = contrasts.filter((c) => c.myRating >= 4 && c.delta >= 1).sort((a, b) => b.delta - a.delta || b.myRating - a.myRating).slice(0, 10);
+    const overratedDissent = contrasts.filter((c) => c.myRating <= 3 && c.delta <= -1.5).sort((a, b) => a.delta - b.delta || a.myRating - b.myRating).slice(0, 10);
+    const consensusFavorites = contrasts.filter((c) => c.myRating === 5 && c.doubanRating >= 8.5).sort((a, b) => b.doubanRating - a.doubanRating).slice(0, 10);
+    const topLongestReviews = longTexts.sort((a, b) => b.chars - a.chars).slice(0, 10);
+    return {
+      filterYear,
+      overview: {
+        total,
+        ratedCount: myRatings.length,
+        ratedRate: total > 0 ? roundTo(myRatings.length / total * 100, 1) : 0,
+        commentedCount,
+        commentedRate: total > 0 ? roundTo(commentedCount / total * 100, 1) : 0,
+        totalCommentChars,
+        privateCount,
+        avgMyRating,
+        medianMyRating,
+        avgDoubanRating,
+        ratingStyle: classifyRatingStyle(avgMyRating, myRatings.length),
+        firstDate,
+        lastDate,
+        activeYears: yearlyTimeline.length,
+        activeMonths: monthlyHeatmap.length,
+        longestStreak: streak,
+        peakYear: peakYear ? { year: peakYear.year, total: peakYear.total } : null,
+        peakMonth: peakMonth ? { month: peakMonth.month, count: peakMonth.count } : null
+      },
+      byMedia,
+      ratingDistribution,
+      yearlyTimeline,
+      monthlyHeatmap,
+      calendarMonthCounts,
+      topTags,
+      topCreators,
+      decadesDistribution,
+      ratingContrasts: {
+        comparedCount: contrasts.length,
+        underratedGems,
+        overratedDissent,
+        consensusFavorites
+      },
+      topLongestReviews
+    };
+  }
+  function renderRatingBarChartSvg(ratingDistribution, options = {}) {
+    const rows = Array.isArray(ratingDistribution) ? ratingDistribution : [];
+    const width = Number(options.width) || 360;
+    const barH = 22;
+    const gap = 10;
+    const padTop = 14;
+    const padBottom = 14;
+    const labelW = 64;
+    const valueW = 74;
+    const trackW = Math.max(80, width - labelW - valueW - 16);
+    const height = padTop + rows.length * (barH + gap) - gap + padBottom;
+    const maxCount = Math.max(1, ...rows.map((r) => Number(r.count) || 0));
+    const colors = { 5: "#16a34a", 4: "#22c55e", 3: "#eab308", 2: "#f97316", 1: "#ef4444" };
+    const parts = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="\u8BC4\u5206\u5206\u5E03\u56FE">`
+    ];
+    rows.forEach((row, idx) => {
+      const y = padTop + idx * (barH + gap);
+      const count = Number(row.count) || 0;
+      const pct = Number(row.percent) || 0;
+      const w = count > 0 ? Math.max(4, Math.round(count / maxCount * trackW)) : 0;
+      const color = colors[row.star] || "#3b82f6";
+      const stars = "\u2605".repeat(Math.max(1, Math.min(5, Number(row.star) || 1)));
+      parts.push(
+        `<text x="4" y="${y + 15}" font-size="12" fill="currentColor" opacity="0.85">${escapeXml(stars)}</text>`,
+        `<rect x="${labelW}" y="${y + 2}" width="${trackW}" height="${barH - 4}" rx="4" fill="currentColor" opacity="0.08"/>`,
+        w > 0 ? `<rect x="${labelW}" y="${y + 2}" width="${w}" height="${barH - 4}" rx="4" fill="${color}"/>` : "",
+        `<text x="${labelW + trackW + 8}" y="${y + 15}" font-size="11" fill="currentColor" opacity="0.75">${count} (${pct}%)</text>`
+      );
+    });
+    parts.push("</svg>");
+    return parts.join("");
+  }
+  function renderYearlyTrendSvg(yearlyTimeline, options = {}) {
+    const rows = Array.isArray(yearlyTimeline) ? yearlyTimeline.slice(-14) : [];
+    const width = Number(options.width) || 480;
+    const height = Number(options.height) || 190;
+    if (!rows.length) {
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="\u5E74\u5EA6\u8D8B\u52BF\u56FE"><text x="${width / 2}" y="${height / 2}" text-anchor="middle" font-size="13" fill="currentColor" opacity="0.5">\u6682\u65E0\u5E26\u65E5\u671F\u7684\u5E74\u5EA6\u8BB0\u5F55</text></svg>`;
+    }
+    const padX = 20;
+    const padTop = 26;
+    const padBottom = 30;
+    const plotW = width - padX * 2;
+    const plotH = height - padTop - padBottom;
+    const maxVal = Math.max(1, ...rows.map((r) => Number(r.total) || 0));
+    const slotW = plotW / rows.length;
+    const barW = Math.max(10, Math.min(34, Math.floor(slotW * 0.62)));
+    const parts = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="\u5E74\u5EA6\u6D3B\u8DC3\u8D8B\u52BF\u56FE">`,
+      `<line x1="${padX}" y1="${padTop + plotH}" x2="${width - padX}" y2="${padTop + plotH}" stroke="currentColor" stroke-opacity="0.18"/>`
+    ];
+    rows.forEach((row, idx) => {
+      const val = Number(row.total) || 0;
+      const h = val > 0 ? Math.max(4, Math.round(val / maxVal * plotH)) : 0;
+      const cx = padX + idx * slotW + slotW / 2;
+      const x = Math.round(cx - barW / 2);
+      const y = padTop + plotH - h;
+      parts.push(
+        `<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="#1b7f4b" opacity="0.88"><title>${escapeXml(row.year)} \u5E74\uFF1A${val} \u6761</title></rect>`,
+        `<text x="${cx}" y="${Math.max(14, y - 6)}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.8">${val}</text>`,
+        `<text x="${cx}" y="${padTop + plotH + 16}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${escapeXml(String(row.year).slice(-2))}</text>`
+      );
+    });
+    parts.push("</svg>");
+    return parts.join("");
+  }
+  function renderMediaDonutSvg(byMedia, options = {}) {
+    const rows = Array.isArray(byMedia) ? byMedia.filter((r2) => r2.count > 0) : [];
+    const size = Number(options.size) || 176;
+    const cx = size / 2;
+    const cy = size / 2;
+    const r = size * 0.36;
+    const strokeW = size * 0.14;
+    const circumference = 2 * Math.PI * r;
+    const total = rows.reduce((s, item) => s + item.count, 0);
+    const parts = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="\u5A92\u4F53\u5360\u6BD4\u73AF\u5F62\u56FE">`,
+      `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="currentColor" stroke-opacity="0.08" stroke-width="${strokeW}"/>`
+    ];
+    let offset = 0;
+    for (const row of rows) {
+      const frac = total > 0 ? row.count / total : 0;
+      const segLen = frac * circumference;
+      parts.push(
+        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${escapeXml(row.color)}" stroke-width="${strokeW}" stroke-dasharray="${roundTo(segLen, 2)} ${roundTo(circumference - segLen, 2)}" stroke-dashoffset="${roundTo(-offset, 2)}" transform="rotate(-90 ${cx} ${cy})"><title>${escapeXml(row.label)}\uFF1A${row.count} \u6761 (${row.share}%)</title></circle>`
+      );
+      offset += segLen;
+    }
+    parts.push(
+      `<text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="20" font-weight="700" fill="currentColor">${total}</text>`,
+      `<text x="${cx}" y="${cy + 16}" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.65">\u603B\u6761\u76EE</text>`,
+      "</svg>"
+    );
+    return parts.join("");
+  }
+  function renderAnalyticsSvgCharts(stats) {
+    const safe = stats && typeof stats === "object" ? stats : analyzeArchive([]);
+    return {
+      ratingBarSvg: renderRatingBarChartSvg(safe.ratingDistribution),
+      yearlyTrendSvg: renderYearlyTrendSvg(safe.yearlyTimeline),
+      mediaDonutSvg: renderMediaDonutSvg(safe.byMedia)
+    };
+  }
+  function generateCultureReportMarkdown(rawItems, options = {}) {
+    const stats = analyzeArchive(rawItems, options);
+    const ov = stats.overview;
+    const title = options.title || (stats.filterYear ? `${stats.filterYear} \u5E74\u8C46\u74E3\u4E66\u5F71\u97F3\u5E74\u5EA6\u6587\u5316\u6863\u6848` : "\u4E2A\u4EBA\u8C46\u74E3\u4E66\u5F71\u97F3\u6587\u5316\u6863\u6848\u7EDF\u8BA1\u62A5\u544A");
+    const lines = [];
+    lines.push(`# ${title}`);
+    lines.push("");
+    lines.push(`- \u751F\u6210\u65F6\u95F4\uFF1A${options.generatedAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`);
+    lines.push(`- \u6536\u5F55\u603B\u8BA1\uFF1A**${ov.total}** \u6761\uFF08\u5DF2\u8BC4\u5206 ${ov.ratedCount} \u6761 / \u5360\u6BD4 ${ov.ratedRate}%\uFF0C\u542B\u77ED\u8BC4\u6216\u6B63\u6587 ${ov.commentedCount} \u6761 / \u7D2F\u8BA1 ${ov.totalCommentChars} \u5B57\uFF09`);
+    if (ov.firstDate && ov.lastDate) {
+      lines.push(`- \u65F6\u95F4\u8DE8\u5EA6\uFF1A${ov.firstDate} \u81F3 ${ov.lastDate}\uFF08\u8986\u76D6 ${ov.activeYears} \u4E2A\u5E74\u4EFD / ${ov.activeMonths} \u4E2A\u6D3B\u8DC3\u6708\u4EFD\uFF09`);
+    }
+    if (ov.ratedCount > 0) {
+      lines.push(`- \u8BC4\u5206\u753B\u50CF\uFF1A\u6211\u7684\u5747\u5206 **${ov.avgMyRating} / 5**\uFF08\u4E2D\u4F4D\u6570 ${ov.medianMyRating}\uFF0C${ov.ratingStyle}\uFF09\uFF1B\u540C\u671F\u8C46\u74E3\u5747\u5206 ${ov.avgDoubanRating || "\u2014"} / 10`);
+    }
+    if (ov.longestStreak && ov.longestStreak.months > 1) {
+      lines.push(`- \u6700\u957F\u8FDE\u7EED\u6253\u5361\uFF1A**${ov.longestStreak.months} \u4E2A\u6708**\uFF08${ov.longestStreak.startMonth} ~ ${ov.longestStreak.endMonth}\uFF09`);
+    }
+    if (ov.peakYear) {
+      lines.push(`- \u6700\u6D3B\u8DC3\u5E74\u4EFD\uFF1A**${ov.peakYear.year} \u5E74**\uFF08${ov.peakYear.total} \u6761\uFF09`);
+    }
+    if (ov.privateCount > 0) {
+      lines.push(`- \u79C1\u5BC6\u6761\u76EE\uFF08\u4EC5\u81EA\u5DF1\u53EF\u89C1\uFF09\uFF1A${ov.privateCount} \u6761`);
+    }
+    lines.push("");
+    if (stats.byMedia.length) {
+      lines.push("## \u4E00\u3001\u5A92\u4F53\u6784\u6210\u4E0E\u72B6\u6001\u5206\u5E03");
+      lines.push("");
+      lines.push("| \u5A92\u4F53 | \u603B\u6570 | \u5360\u6BD4 | \u5DF2\u5B8C\u6210 | \u8FDB\u884C\u4E2D | \u610F\u5411 | \u6211\u7684\u5747\u5206 | \u8C46\u74E3\u5747\u5206 |");
+      lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+      for (const m of stats.byMedia) {
+        lines.push(
+          `| ${m.label} | ${m.count} | ${m.share}% | ${m.status.collect} | ${m.status.do} | ${m.status.wish} | ${m.avgRating || "\u2014"} | ${m.avgDoubanRating || "\u2014"} |`
+        );
+      }
+      lines.push("");
+    }
+    if (ov.ratedCount > 0) {
+      lines.push("## \u4E8C\u3001\u8BC4\u5206\u5206\u5E03");
+      lines.push("");
+      for (const r of stats.ratingDistribution) {
+        const bar = "\u2588".repeat(Math.round(r.percent / 5));
+        lines.push(`- ${"\u2605".repeat(r.star)}${"\u2606".repeat(5 - r.star)}\uFF1A${r.count} \u6761\uFF08${r.percent}%\uFF09 ${bar}`);
+      }
+      lines.push("");
+    }
+    if (stats.yearlyTimeline.length) {
+      lines.push("## \u4E09\u3001\u5E74\u5EA6\u6D3B\u8DC3\u8D8B\u52BF");
+      lines.push("");
+      lines.push("| \u5E74\u4EFD | \u6761\u6570 | \u5DF2\u8BC4\u5206 | \u6211\u7684\u5747\u5206 | \u542B\u8BC4\u8BBA/\u6B63\u6587 |");
+      lines.push("| --- | ---: | ---: | ---: | ---: |");
+      for (const y of stats.yearlyTimeline) {
+        lines.push(`| ${y.year} | ${y.total} | ${y.ratedCount} | ${y.avgRating || "\u2014"} | ${y.commentedCount} |`);
+      }
+      lines.push("");
+    }
+    if (stats.topTags.length) {
+      lines.push("## \u56DB\u3001\u9AD8\u9891\u4E2A\u4EBA\u6807\u7B7E");
+      lines.push("");
+      lines.push(stats.topTags.map((t) => `\`#${t.tag}\` (${t.count})`).join(" \xB7 "));
+      lines.push("");
+    }
+    if (stats.topCreators.length) {
+      lines.push("## \u4E94\u3001\u9AD8\u9891\u521B\u4F5C\u8005\uFF08\u4F5C\u8005 / \u5BFC\u6F14 / \u97F3\u4E50\u4EBA / \u5F00\u53D1\u5546\uFF09");
+      lines.push("");
+      lines.push("| \u521B\u4F5C\u8005 | \u4F5C\u54C1\u6570 | \u6211\u7684\u5747\u5206 | \u4EE3\u8868\u4F5C\u54C1 |");
+      lines.push("| --- | ---: | ---: | --- |");
+      for (const c of stats.topCreators.slice(0, 12)) {
+        lines.push(`| ${c.name} | ${c.count} | ${c.avgRating || "\u2014"} | ${c.titles.slice(0, 3).join(" / ")} |`);
+      }
+      lines.push("");
+    }
+    const rc = stats.ratingContrasts;
+    if (rc.consensusFavorites.length || rc.underratedGems.length || rc.overratedDissent.length) {
+      lines.push("## \u516D\u3001\u8BC4\u5206\u6D1E\u5BDF");
+      lines.push("");
+      if (rc.consensusFavorites.length) {
+        lines.push("### \u795E\u4F5C\u5171\u8BC6\uFF08\u6211\u6253 5 \u661F & \u8C46\u74E3 \u2265 8.5\uFF09");
+        for (const x of rc.consensusFavorites.slice(0, 5)) {
+          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u8C46\u74E3 ${x.doubanRating}\uFF09`);
+        }
+        lines.push("");
+      }
+      if (rc.underratedGems.length) {
+        lines.push("### \u79C1\u85CF\u5B9D\u85CF\uFF08\u6211\u7684\u8BC4\u5206\u663E\u8457\u9AD8\u4E8E\u8C46\u74E3\u5927\u4F17\u5747\u5206\uFF09");
+        for (const x of rc.underratedGems.slice(0, 5)) {
+          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C +${x.delta}\uFF09`);
+        }
+        lines.push("");
+      }
+      if (rc.overratedDissent.length) {
+        lines.push("### \u9006\u98CE\u62D4\u8349\uFF08\u8C46\u74E3\u9AD8\u5206\u4F46\u6211\u7ED9\u5206\u514B\u5236\uFF09");
+        for (const x of rc.overratedDissent.slice(0, 5)) {
+          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C ${x.delta}\uFF09`);
+        }
+        lines.push("");
+      }
+    }
+    if (stats.decadesDistribution.length) {
+      lines.push("## \u4E03\u3001\u4F5C\u54C1\u5E74\u4EE3\u5206\u5E03");
+      lines.push("");
+      lines.push(stats.decadesDistribution.map((d) => `${d.decade}\uFF1A${d.count} \u90E8`).join(" | "));
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+
+  // src/html-gallery-builder.mjs
+  var STATUS_LABEL_MAP = Object.freeze({
+    book: { wish: "\u60F3\u8BFB", do: "\u5728\u8BFB", collect: "\u8BFB\u8FC7" },
+    movie: { wish: "\u60F3\u770B", do: "\u5728\u770B", collect: "\u770B\u8FC7" },
+    music: { wish: "\u60F3\u542C", do: "\u5728\u542C", collect: "\u542C\u8FC7" },
+    game: { wish: "\u60F3\u73A9", do: "\u5728\u73A9", collect: "\u73A9\u8FC7" },
+    drama: { wish: "\u60F3\u770B", do: "\u5728\u770B", collect: "\u770B\u8FC7" }
+  });
+  var STATUS_CODE_ALIASES = Object.freeze({
+    wish: "wish",
+    \u60F3\u8BFB: "wish",
+    \u60F3\u770B: "wish",
+    \u60F3\u542C: "wish",
+    \u60F3\u73A9: "wish",
+    do: "do",
+    \u5728\u8BFB: "do",
+    \u5728\u770B: "do",
+    \u5728\u542C: "do",
+    \u5728\u73A9: "do",
+    collect: "collect",
+    \u8BFB\u8FC7: "collect",
+    \u770B\u8FC7: "collect",
+    \u542C\u8FC7: "collect",
+    \u73A9\u8FC7: "collect"
+  });
+  function toStr2(value) {
+    if (value === null || value === void 0) return "";
+    return String(value).trim();
+  }
+  function escapeHtml(raw) {
+    return String(raw ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function escapeJsonForScript(data) {
+    return JSON.stringify(data).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  }
+  function sanitizeHttpUrl(rawUrl) {
+    const s = toStr2(rawUrl);
+    if (!s) return "";
+    try {
+      const u = new URL(s);
+      if (u.protocol === "https:" || u.protocol === "http:") {
+        return u.href;
+      }
+      return "";
+    } catch (_) {
+      return "";
+    }
+  }
+  function resolveStatusInfo(item, media) {
+    const raw = toStr2(item.collectionStatus || item.status || item.mode);
+    const code = STATUS_CODE_ALIASES[raw.toLowerCase()] || STATUS_CODE_ALIASES[raw] || "";
+    const table = STATUS_LABEL_MAP[media];
+    if (code && table && table[code]) {
+      return { code, label: table[code] };
+    }
+    if (raw && !["pending", "completed", "failed", "skipped"].includes(raw.toLowerCase())) {
+      return { code: code || "other", label: raw };
+    }
+    return { code: "", label: "" };
+  }
+  function collectExtraMeta(item, media) {
+    const pairs = [];
+    const push = (label, val) => {
+      const s = Array.isArray(val) ? val.filter(Boolean).join(" / ") : toStr2(val);
+      if (s) pairs.push([label, s]);
+    };
+    if (media === "book") {
+      push("\u51FA\u7248\u793E", item.publisher);
+      push("\u51FA\u7248\u5E74", item.publishDate || item.year);
+      push("\u9875\u6570", item.pages);
+      push("\u5B9A\u4EF7", item.price);
+      push("\u88C5\u5E27", item.binding);
+      push("ISBN", item.isbn);
+      push("\u8BD1\u8005", item.translator);
+    } else if (media === "movie") {
+      push("\u5BFC\u6F14", item.director);
+      push("\u7F16\u5267", item.writer);
+      push("\u4E3B\u6F14", item.actors || item.cast);
+      push("\u7C7B\u578B", item.genres || item.genre);
+      push("\u5730\u533A", item.region || item.country);
+      push("\u4E0A\u6620", item.releaseDate || item.year);
+      push("\u7247\u957F", item.runtime || item.duration);
+      push("IMDb", item.imdb);
+    } else if (media === "music") {
+      push("\u8868\u6F14\u8005", item.performer || item.author);
+      push("\u6D41\u6D3E", item.genre || item.genres);
+      push("\u53D1\u884C\u65F6\u95F4", item.releaseDate || item.publishDate || item.year);
+      push("\u51FA\u7248\u8005", item.publisher);
+      push("\u4ECB\u8D28", item.medium);
+      push("\u5531\u7247\u6570", item.discCount);
+    } else if (media === "game") {
+      push("\u5E73\u53F0", item.platforms || item.platform);
+      push("\u7C7B\u578B", item.genres || item.genre);
+      push("\u5F00\u53D1\u5546", item.developer);
+      push("\u53D1\u884C\u5546", item.publisher);
+      push("\u53D1\u884C\u65E5\u671F", item.releaseDate || item.year);
+      push("\u522B\u540D", item.aliases);
+    } else if (media === "drama") {
+      push("\u5BFC\u6F14", item.director);
+      push("\u7F16\u5267", item.writer);
+      push("\u4E3B\u6F14", item.actors || item.cast);
+      push("\u5267\u56E2", item.troupe || item.producer);
+      push("\u5267\u573A", item.venue);
+      push("\u7C7B\u578B", item.genres || item.genre);
+      push("\u9996\u6F14\u65E5\u671F", item.premiereDate || item.releaseDate || item.year);
+    } else if (media === "review") {
+      push("\u5173\u8054\u6761\u76EE", item.subjectTitle);
+      push("\u6761\u76EE\u5206\u7C7B", item.subjectMediaLabel || item.subjectMedia);
+      push("\u6709\u7528\u6570", item.usefulCount);
+      push("\u56DE\u5E94\u6570", item.replyCount);
+      if (item.hasSpoiler) push("\u5267\u900F\u63D0\u793A", "\u542B\u5267\u900F");
+    } else if (media === "note") {
+      push("\u53D1\u5E03\u65F6\u95F4", item.publishedAt || item.dateText);
+      push("\u5206\u7C7B", item.category);
+    } else if (media === "broadcast") {
+      push("\u52A8\u6001\u7C7B\u578B", item.activityLabel || item.activity);
+      if (item.repost && item.repost.author) {
+        push("\u8F6C\u64AD\u81EA", item.repost.author);
+      }
+    }
+    return pairs;
+  }
+  function normalizeGalleryItem(item, index = 0) {
+    const safe = item && typeof item === "object" ? item : {};
+    const media = resolveAnalyticsMedia(safe);
+    const meta = ANALYTICS_MEDIA_META[media] || ANALYTICS_MEDIA_META.other;
+    const dateParts = extractItemDateParts(safe);
+    const statusInfo = resolveStatusInfo(safe, media);
+    const creators = extractItemCreators(safe);
+    const tags = extractItemTags(safe);
+    const myRating = parseMyRating(safe);
+    const doubanRating = parseDoubanRating(safe);
+    const releaseYear = extractReleaseYear(safe);
+    let title = toStr2(safe.title || safe.subjectTitle);
+    if (!title && media === "broadcast") {
+      const snippet = toStr2(safe.text || safe.bodyText || safe.content).replace(/\s+/g, " ");
+      title = snippet ? snippet.length > 48 ? `${snippet.slice(0, 48)}\u2026` : snippet : "\u8C46\u74E3\u5E7F\u64AD";
+    }
+    if (!title) title = `\u672A\u547D\u540D${meta.label} #${index + 1}`;
+    const comment = toStr2(safe.comment || safe.shortComment || safe.review);
+    const body = toStr2(safe.bodyMarkdown || safe.bodyText || safe.text || safe.content);
+    const summary = toStr2(safe.summary || safe.intro || safe.description);
+    const cover = sanitizeHttpUrl(safe.cover || safe.coverUrl || safe.image || (Array.isArray(safe.images) ? safe.images[0] : ""));
+    const url = sanitizeHttpUrl(safe.url || safe.doubanUrl || safe.permalink);
+    const visibility = safe.visibility === "private" || safe.isPrivate === true ? "private" : "public";
+    return {
+      id: toStr2(safe.subjectId || safe.id || `${media}-${index + 1}`),
+      media,
+      mediaLabel: meta.label,
+      mediaColor: meta.color,
+      mediaShort: meta.short,
+      title,
+      subtitle: toStr2(safe.subtitle || safe.originalTitle || safe.subjectTitle),
+      creators,
+      status: statusInfo.code,
+      statusLabel: statusInfo.label,
+      myRating,
+      doubanRating,
+      date: dateParts.isoDate,
+      year: dateParts.year,
+      releaseYear,
+      tags,
+      comment,
+      body: body && body !== comment ? body : "",
+      summary,
+      cover,
+      url,
+      visibility,
+      extra: collectExtraMeta(safe, media)
+    };
+  }
+  function buildCssStyles() {
+    return `
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-alt: #f1f5f9;
+  --text: #182230;
+  --text-muted: #5b6778;
+  --border: #e2e8f0;
+  --accent: #1b7f4b;
+  --accent-soft: #e6f4ec;
+  --star: #f59e0b;
+  --shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 18px 40px rgba(15, 23, 42, 0.18);
+  --radius: 12px;
+}
+[data-theme="dark"] {
+  --bg: #0f141c;
+  --surface: #171f2b;
+  --surface-alt: #1f2a3a;
+  --text: #edf2f7;
+  --text-muted: #9aa7b8;
+  --border: #2a374b;
+  --accent: #34d399;
+  --accent-soft: rgba(52, 211, 153, 0.14);
+  --star: #fbbf24;
+  --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
+.topbar-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 14px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.brand-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 16px;
+}
+.brand-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+.brand-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mode-switch {
+  display: inline-flex;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 3px;
+}
+.mode-btn {
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.mode-btn.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
+.icon-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+.icon-btn:hover { background: var(--surface-alt); }
+
+.container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 20px;
+}
+.summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.kpi-value {
+  font-size: 24px;
+  font-weight: 800;
+  margin-top: 2px;
+  letter-spacing: -0.02em;
+}
+.kpi-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.media-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.tab-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 6px 13px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tab-pill.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+.tab-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.14);
+}
+.tab-pill.active .tab-count {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.toolbar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow);
+}
+.search-input {
+  flex: 1 1 220px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+  outline: none;
+}
+.search-input:focus { border-color: var(--accent); }
+.filter-select {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.toolbar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.active-tag-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.tag-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+.tag-chip.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 16px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+.card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lg);
+  border-color: var(--accent);
+}
+.card-cover {
+  position: relative;
+  height: 180px;
+  background: var(--surface-alt);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.card-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.cover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  color: #fff;
+  font-weight: 700;
+}
+.cover-fallback-char {
+  font-size: 40px;
+  line-height: 1;
+  opacity: 0.92;
+  margin-bottom: 8px;
+}
+.cover-fallback-sub {
+  font-size: 12px;
+  opacity: 0.85;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card-badges {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(4px);
+}
+.card-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+.card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.card-creator {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-rating-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.stars { color: var(--star); letter-spacing: 1px; font-weight: 700; }
+.db-score { color: var(--text-muted); font-size: 11px; }
+.card-comment {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.card-footer {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mini-tag {
+  background: var(--surface-alt);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.gallery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.list-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  display: grid;
+  grid-template-columns: 56px 1fr auto;
+  gap: 14px;
+  align-items: center;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+}
+.list-row:hover { border-color: var(--accent); }
+.list-thumb {
+  width: 56px;
+  height: 74px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--surface-alt);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 18px;
+}
+.list-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+.load-more-wrap {
+  text-align: center;
+  margin: 24px 0 12px;
+}
+.load-more-btn {
+  border: 1px solid var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 600;
+  padding: 9px 26px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.load-more-btn:hover { background: var(--accent-soft); }
+.empty-state {
+  text-align: center;
+  padding: 56px 20px;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+}
+
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: var(--shadow);
+}
+.panel h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 700;
+}
+.donut-wrap {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.legend-list {
+  flex: 1;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.legend-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  display: inline-block;
+  margin-right: 6px;
+}
+.rank-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+.rank-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.rank-item:last-child { border-bottom: none; padding-bottom: 0; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(15, 23, 42, 0.62);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-dialog {
+  width: 100%;
+  max-width: 720px;
+  max-height: 88vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  padding: 22px;
+}
+.modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+.modal-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px 14px;
+  background: var(--surface-alt);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 14px 0;
+  font-size: 12.5px;
+}
+.modal-body-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14px;
+  line-height: 1.7;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-top: 12px;
+}
+.modal-nav {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.hidden { display: none !important; }
+
+@media (max-width: 640px) {
+  .topbar-inner { padding: 12px 14px; }
+  .container { padding: 14px; }
+  .gallery-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  .list-row { grid-template-columns: 46px 1fr; }
+}
+@media print {
+  .topbar, .toolbar, .media-tabs, .active-tag-bar, .load-more-wrap, .modal-backdrop { display: none !important; }
+  body { background: #fff; color: #000; }
+  .card { break-inside: avoid; box-shadow: none; }
+}
+`;
+  }
+  function buildAnalyticsSectionHtml(stats) {
+    const charts = renderAnalyticsSvgCharts(stats);
+    const ov = stats.overview;
+    const legendRows = stats.byMedia.map((m) => `
+    <div class="legend-item">
+      <span><span class="legend-dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.label)}</span>
+      <span><b>${m.count}</b> (${m.share}%)</span>
+    </div>`).join("");
+    const creatorRows = stats.topCreators.slice(0, 10).map((c) => `
+    <li class="rank-item">
+      <span><b>${escapeHtml(c.name)}</b> <span style="color:var(--text-muted);font-size:12px;">${escapeHtml(c.titles.slice(0, 2).join(" / "))}</span></span>
+      <span>${c.count} \u90E8${c.avgRating ? ` \xB7 ${c.avgRating}\u2605` : ""}</span>
+    </li>`).join("") || '<li style="color:var(--text-muted);">\u6682\u65E0\u521B\u4F5C\u8005\u7EDF\u8BA1</li>';
+    const tagCloud = stats.topTags.slice(0, 24).map((t) => `
+    <button type="button" class="tag-chip" data-analytics-tag="${escapeHtml(t.tag)}">#${escapeHtml(t.tag)} (${t.count})</button>
+  `).join("") || '<span style="color:var(--text-muted);font-size:13px;">\u6682\u65E0\u4E2A\u4EBA\u6807\u7B7E</span>';
+    const rc = stats.ratingContrasts;
+    const gemsHtml = rc.underratedGems.slice(0, 6).map((x) => `
+    <li class="rank-item">
+      <span><b>${escapeHtml(x.title)}</b> (${escapeHtml(x.mediaLabel)})</span>
+      <span>\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating} (+${x.delta})</span>
+    </li>`).join("") || '<li style="color:var(--text-muted);">\u6682\u65E0\u9AD8\u53CD\u5DEE\u79C1\u85CF\u4F5C\u54C1</li>';
+    const dissentHtml = rc.overratedDissent.slice(0, 6).map((x) => `
+    <li class="rank-item">
+      <span><b>${escapeHtml(x.title)}</b> (${escapeHtml(x.mediaLabel)})</span>
+      <span>\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating} (${x.delta})</span>
+    </li>`).join("") || '<li style="color:var(--text-muted);">\u6682\u65E0\u9006\u98CE\u62D4\u8349\u8BB0\u5F55</li>';
+    const decadeHtml = stats.decadesDistribution.map((d) => `
+    <li class="rank-item">
+      <span><b>${escapeHtml(d.decade)}</b></span>
+      <span>${d.count} \u90E8${d.avgRating ? ` \xB7 \u5747\u5206 ${d.avgRating}\u2605` : ""}</span>
+    </li>`).join("") || '<li style="color:var(--text-muted);">\u6682\u65E0\u53D1\u884C\u5E74\u4EE3\u4FE1\u606F</li>';
+    return `
+    <section id="view-analytics" class="hidden" aria-label="\u4E2A\u4EBA\u6587\u5316\u6863\u6848\u7EDF\u8BA1\u770B\u677F">
+      <div class="summary-strip">
+        <div class="kpi-card">
+          <div class="kpi-label">\u8BC4\u5206\u753B\u50CF</div>
+          <div class="kpi-value">${ov.avgMyRating ? `${ov.avgMyRating}\u2605` : "\u2014"}</div>
+          <div class="kpi-hint">${escapeHtml(ov.ratingStyle)} \xB7 \u5DF2\u8BC4 ${ov.ratedCount} \u6761</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u6587\u5B57\u6C89\u6DC0</div>
+          <div class="kpi-value">${ov.totalCommentChars.toLocaleString("en-US")}</div>
+          <div class="kpi-hint">${ov.commentedCount} \u6761\u542B\u77ED\u8BC4\u6216\u6B63\u6587</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u6700\u957F\u8FDE\u7EED\u6D3B\u8DC3</div>
+          <div class="kpi-value">${ov.longestStreak && ov.longestStreak.months ? `${ov.longestStreak.months} \u6708` : "\u2014"}</div>
+          <div class="kpi-hint">${ov.longestStreak && ov.longestStreak.startMonth ? `${escapeHtml(ov.longestStreak.startMonth)} ~ ${escapeHtml(ov.longestStreak.endMonth)}` : "\u6682\u65E0\u6708\u5EA6\u8FDE\u7EED\u8BB0\u5F55"}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u6700\u6D3B\u8DC3\u5E74\u4EFD</div>
+          <div class="kpi-value">${ov.peakYear ? `${ov.peakYear.year}` : "\u2014"}</div>
+          <div class="kpi-hint">${ov.peakYear ? `\u5168\u5E74 ${ov.peakYear.total} \u6761\u8BB0\u5F55` : "\u6682\u65E0\u5E74\u4EFD\u6570\u636E"}</div>
+        </div>
+      </div>
+      <div class="analytics-grid">
+        <div class="panel">
+          <h3>\u5A92\u4F53\u6784\u6210</h3>
+          <div class="donut-wrap">
+            <div>${charts.mediaDonutSvg}</div>
+            <div class="legend-list">${legendRows}</div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>\u6211\u7684\u8BC4\u5206\u5206\u5E03</h3>
+          <div>${charts.ratingBarSvg}</div>
+        </div>
+        <div class="panel">
+          <h3>\u5E74\u5EA6\u6D3B\u8DC3\u8D8B\u52BF</h3>
+          <div>${charts.yearlyTrendSvg}</div>
+        </div>
+        <div class="panel">
+          <h3>\u9AD8\u9891\u4E2A\u4EBA\u6807\u7B7E\uFF08\u70B9\u51FB\u8DF3\u56DE\u753B\u5ECA\u7B5B\u9009\uFF09</h3>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">${tagCloud}</div>
+        </div>
+        <div class="panel">
+          <h3>\u9AD8\u9891\u521B\u4F5C\u8005 Top 10</h3>
+          <ul class="rank-list">${creatorRows}</ul>
+        </div>
+        <div class="panel">
+          <h3>\u4F5C\u54C1\u5E74\u4EE3\u5206\u5E03</h3>
+          <ul class="rank-list">${decadeHtml}</ul>
+        </div>
+        <div class="panel">
+          <h3>\u79C1\u85CF\u5B9D\u85CF\uFF08\u6211\u7ED9\u9AD8\u5206 \xB7 \u5927\u4F17\u504F\u4F4E\uFF09</h3>
+          <ul class="rank-list">${gemsHtml}</ul>
+        </div>
+        <div class="panel">
+          <h3>\u9006\u98CE\u62D4\u8349\uFF08\u5927\u4F17\u9AD8\u5206 \xB7 \u6211\u7ED9\u5206\u514B\u5236\uFF09</h3>
+          <ul class="rank-list">${dissentHtml}</ul>
+        </div>
+      </div>
+    </section>
+  `;
+  }
+  function buildClientScript() {
+    return `
+(function () {
+  var rawEl = document.getElementById('dbx-archive-data');
+  if (!rawEl) return;
+  var payload;
+  try {
+    payload = JSON.parse(rawEl.textContent || '{}');
+  } catch (e) {
+    return;
+  }
+  var ALL_ITEMS = Array.isArray(payload.items) ? payload.items : [];
+  var MEDIA_ORDER = Array.isArray(payload.mediaOrder) ? payload.mediaOrder : [];
+  var MEDIA_LABELS = payload.mediaLabels || {};
+  var PAGE_SIZE = 48;
+
+  var state = {
+    mode: 'gallery',
+    media: 'all',
+    status: 'all',
+    rating: 'all',
+    year: 'all',
+    visibility: 'all',
+    tag: '',
+    query: '',
+    sort: 'date_desc',
+    view: 'grid',
+    limit: PAGE_SIZE,
+    filtered: [],
+    modalIndex: -1
+  };
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(u) {
+    var str = String(u || '').trim();
+    return /^https?:\\/\\//i.test(str) ? str : '';
+  }
+
+  function starsText(n) {
+    if (!n || n < 1) return '';
+    var k = Math.max(1, Math.min(5, Math.round(n)));
+    return '\u2605'.repeat(k) + '\u2606'.repeat(5 - k);
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    var btn = document.getElementById('btn-theme');
+    if (btn) btn.textContent = theme === 'dark' ? '\u6D45\u8272\u6A21\u5F0F' : '\u6DF1\u8272\u6A21\u5F0F';
+    try { localStorage.setItem('dbx_gallery_theme', theme); } catch (_) {}
+  }
+
+  try {
+    var savedTheme = localStorage.getItem('dbx_gallery_theme');
+    if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+  } catch (_) {}
+
+  function initFilterOptions() {
+    var yearSel = document.getElementById('filter-year');
+    if (!yearSel) return;
+    var years = {};
+    for (var i = 0; i < ALL_ITEMS.length; i++) {
+      if (ALL_ITEMS[i].year) years[ALL_ITEMS[i].year] = true;
+    }
+    var sortedYears = Object.keys(years).map(Number).sort(function (a, b) { return b - a; });
+    for (var j = 0; j < sortedYears.length; j++) {
+      var opt = document.createElement('option');
+      opt.value = String(sortedYears[j]);
+      opt.textContent = sortedYears[j] + ' \u5E74';
+      yearSel.appendChild(opt);
+    }
+  }
+
+  function renderMediaTabs() {
+    var wrap = document.getElementById('media-tabs');
+    if (!wrap) return;
+    var counts = { all: ALL_ITEMS.length };
+    for (var i = 0; i < ALL_ITEMS.length; i++) {
+      var m = ALL_ITEMS[i].media;
+      counts[m] = (counts[m] || 0) + 1;
+    }
+    var tabs = [['all', '\u5168\u90E8', counts.all]];
+    for (var k = 0; k < MEDIA_ORDER.length; k++) {
+      var code = MEDIA_ORDER[k];
+      if (counts[code]) tabs.push([code, MEDIA_LABELS[code] || code, counts[code]]);
+    }
+    if (counts.other) tabs.push(['other', '\u5176\u4ED6', counts.other]);
+
+    wrap.innerHTML = tabs.map(function (t) {
+      var active = state.media === t[0] ? ' active' : '';
+      return '<button type="button" class="tab-pill' + active + '" data-media="' + esc(t[0]) + '">' +
+        esc(t[1]) + '<span class="tab-count">' + t[2] + '</span></button>';
+    }).join('');
+  }
+
+  function computeFiltered() {
+    var q = state.query.trim().toLowerCase();
+    var out = ALL_ITEMS.filter(function (item) {
+      if (state.media !== 'all' && item.media !== state.media) return false;
+      if (state.status !== 'all' && item.status !== state.status) return false;
+      if (state.year !== 'all' && String(item.year || '') !== state.year) return false;
+      if (state.visibility === 'private' && item.visibility !== 'private') return false;
+      if (state.tag && (!Array.isArray(item.tags) || item.tags.indexOf(state.tag) === -1)) return false;
+      if (state.rating === 'rated' && !item.myRating) return false;
+      if (state.rating === 'unrated' && item.myRating) return false;
+      if (/^[1-5]$/.test(state.rating)) {
+        var minR = Number(state.rating);
+        if (!item.myRating || item.myRating < minR) return false;
+      }
+      if (q) {
+        var hay = [
+          item.title,
+          item.subtitle,
+          (item.creators || []).join(' '),
+          item.comment,
+          item.body,
+          item.summary,
+          (item.tags || []).join(' ')
+        ].join(' ').toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    out.sort(function (a, b) {
+      if (state.sort === 'date_asc') return (a.date || '9999').localeCompare(b.date || '9999');
+      if (state.sort === 'my_rating_desc') return (b.myRating || 0) - (a.myRating || 0) || (b.date || '').localeCompare(a.date || '');
+      if (state.sort === 'douban_rating_desc') return (b.doubanRating || 0) - (a.doubanRating || 0) || (b.date || '').localeCompare(a.date || '');
+      if (state.sort === 'release_desc') return (b.releaseYear || 0) - (a.releaseYear || 0);
+      if (state.sort === 'title_asc') return (a.title || '').localeCompare(b.title || '', 'zh-Hans-CN');
+      return (b.date || '').localeCompare(a.date || '');
+    });
+
+    state.filtered = out;
+  }
+
+  function renderFallbackCover(item) {
+    var ch = (item.title || item.mediaShort || '\u8C46').slice(0, 1);
+    return '<div class="cover-fallback" style="background:' + esc(item.mediaColor || '#1b7f4b') + '">' +
+      '<div class="cover-fallback-char">' + esc(ch) + '</div>' +
+      '<div class="cover-fallback-sub">' + esc(item.title) + '</div></div>';
+  }
+
+  function renderCard(item, idx) {
+    var coverUrl = safeUrl(item.cover);
+    var coverHtml = coverUrl
+      ? '<img src="' + esc(coverUrl) + '" alt="' + esc(item.title) + '" loading="lazy" referrerpolicy="no-referrer" data-fallback-idx="' + idx + '">'
+      : renderFallbackCover(item);
+    var statusBadge = item.statusLabel ? '<span class="badge">' + esc(item.statusLabel) + '</span>' : '';
+    var privBadge = item.visibility === 'private' ? '<span class="badge">\u4EC5\u81EA\u5DF1\u53EF\u89C1</span>' : '';
+    var creators = (item.creators || []).slice(0, 2).join(' / ');
+    var snippet = item.comment || item.body || item.summary || '';
+    var tagsHtml = (item.tags || []).slice(0, 3).map(function (t) {
+      return '<span class="mini-tag">#' + esc(t) + '</span>';
+    }).join('');
+
+    return '<article class="card" data-open-idx="' + idx + '" tabindex="0">' +
+      '<div class="card-cover">' + coverHtml +
+        '<div class="card-badges"><span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+        '<span>' + statusBadge + ' ' + privBadge + '</span></div>' +
+      '</div>' +
+      '<div class="card-body">' +
+        '<h4 class="card-title">' + esc(item.title) + '</h4>' +
+        (creators ? '<div class="card-creator">' + esc(creators) + '</div>' : '') +
+        '<div class="card-rating-row">' +
+          '<span class="stars">' + esc(starsText(item.myRating)) + '</span>' +
+          (item.doubanRating ? '<span class="db-score">\u8C46\u74E3 ' + esc(item.doubanRating) + '</span>' : '') +
+        '</div>' +
+        (snippet ? '<p class="card-comment">' + esc(snippet.slice(0, 110)) + '</p>' : '') +
+        '<div class="card-footer">' +
+          '<div class="card-tags">' + tagsHtml + '</div>' +
+          '<span>' + esc(item.date || (item.releaseYear ? String(item.releaseYear) : '')) + '</span>' +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function renderListRow(item, idx) {
+    var coverUrl = safeUrl(item.cover);
+    var thumb = coverUrl
+      ? '<div class="list-thumb"><img src="' + esc(coverUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer"></div>'
+      : '<div class="list-thumb" style="background:' + esc(item.mediaColor) + '">' + esc((item.title || '\u8C46').slice(0, 1)) + '</div>';
+    var creators = (item.creators || []).slice(0, 3).join(' / ');
+    var snippet = (item.comment || item.body || '').slice(0, 90);
+    return '<article class="list-row" data-open-idx="' + idx + '" tabindex="0">' +
+      thumb +
+      '<div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+          (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
+          '<strong>' + esc(item.title) + '</strong>' +
+        '</div>' +
+        (creators ? '<div class="card-creator" style="margin-top:3px;">' + esc(creators) + '</div>' : '') +
+        (snippet ? '<div style="font-size:12.5px;color:var(--text-muted);margin-top:4px;">' + esc(snippet) + '</div>' : '') +
+      '</div>' +
+      '<div style="text-align:right;font-size:12px;">' +
+        '<div class="stars">' + esc(starsText(item.myRating)) + '</div>' +
+        '<div style="color:var(--text-muted);">' + esc(item.date || '') + '</div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function renderActiveTagBar() {
+    var bar = document.getElementById('active-tag-bar');
+    if (!bar) return;
+    if (!state.tag) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.innerHTML = '<span style="font-size:12px;color:var(--text-muted);">\u5F53\u524D\u6807\u7B7E\u7B5B\u9009\uFF1A</span>' +
+      '<button type="button" class="tag-chip active" id="btn-clear-tag">#' + esc(state.tag) + ' \xD7</button>';
+  }
+
+  function renderGallery() {
+    computeFiltered();
+    renderMediaTabs();
+    renderActiveTagBar();
+
+    var container = document.getElementById('gallery-items');
+    var countEl = document.getElementById('result-count');
+    var moreWrap = document.getElementById('load-more-wrap');
+    if (!container) return;
+
+    if (countEl) {
+      countEl.textContent = '\u5171\u5339\u914D ' + state.filtered.length + ' / ' + ALL_ITEMS.length + ' \u6761\u8BB0\u5F55';
+    }
+
+    if (!state.filtered.length) {
+      container.className = '';
+      container.innerHTML = '<div class="empty-state">\u6CA1\u6709\u627E\u5230\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u6761\u4EF6\u7684\u8BB0\u5F55\uFF0C\u8BD5\u8BD5\u6E05\u7A7A\u5173\u952E\u8BCD\u6216\u5207\u6362\u5A92\u4F53\u5206\u7C7B\u3002</div>';
+      if (moreWrap) moreWrap.classList.add('hidden');
+      return;
+    }
+
+    var slice = state.filtered.slice(0, state.limit);
+    container.className = state.view === 'list' ? 'gallery-list' : 'gallery-grid';
+    container.innerHTML = slice.map(function (item, i) {
+      return state.view === 'list' ? renderListRow(item, i) : renderCard(item, i);
+    }).join('');
+
+    var imgs = container.querySelectorAll('img[data-fallback-idx]');
+    for (var i = 0; i < imgs.length; i++) {
+      imgs[i].addEventListener('error', function () {
+        var idx = Number(this.getAttribute('data-fallback-idx'));
+        var target = state.filtered[idx];
+        if (target && this.parentNode) {
+          this.parentNode.innerHTML = renderFallbackCover(target);
+        }
+      });
+    }
+
+    if (moreWrap) {
+      if (state.filtered.length > slice.length) {
+        moreWrap.classList.remove('hidden');
+        var btn = document.getElementById('btn-load-more');
+        if (btn) btn.textContent = '\u52A0\u8F7D\u66F4\u591A\uFF08\u5269\u4F59 ' + (state.filtered.length - slice.length) + ' \u6761\uFF09';
+      } else {
+        moreWrap.classList.add('hidden');
+      }
+    }
+  }
+
+  function openModal(idx) {
+    if (idx < 0 || idx >= state.filtered.length) return;
+    state.modalIndex = idx;
+    var item = state.filtered[idx];
+    var backdrop = document.getElementById('detail-modal');
+    var content = document.getElementById('modal-content');
+    if (!backdrop || !content) return;
+
+    var linkUrl = safeUrl(item.url);
+    var extraHtml = (item.extra || []).map(function (pair) {
+      return '<div><span style="color:var(--text-muted);">' + esc(pair[0]) + '\uFF1A</span><b>' + esc(pair[1]) + '</b></div>';
+    }).join('');
+    var tagsHtml = (item.tags || []).map(function (t) {
+      return '<button type="button" class="tag-chip" data-modal-tag="' + esc(t) + '">#' + esc(t) + '</button>';
+    }).join('');
+
+    content.innerHTML =
+      '<div class="modal-head">' +
+        '<div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">' +
+            '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+            (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
+            (item.visibility === 'private' ? '<span class="mini-tag">\u4EC5\u81EA\u5DF1\u53EF\u89C1</span>' : '') +
+          '</div>' +
+          '<h2 style="margin:0;font-size:20px;">' + esc(item.title) + '</h2>' +
+          (item.creators && item.creators.length ? '<div style="color:var(--text-muted);font-size:13px;margin-top:4px;">' + esc(item.creators.join(' / ')) + '</div>' : '') +
+        '</div>' +
+        '<button type="button" class="icon-btn" id="btn-modal-close">\u5173\u95ED</button>' +
+      '</div>' +
+      '<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;">' +
+        (item.myRating ? '<span class="stars" style="font-size:15px;">' + esc(starsText(item.myRating)) + ' (' + item.myRating + '/5)</span>' : '<span style="color:var(--text-muted);">\u672A\u8BC4\u5206</span>') +
+        (item.doubanRating ? '<span>\u8C46\u74E3\u8BC4\u5206\uFF1A<b>' + esc(item.doubanRating) + '</b></span>' : '') +
+        (item.date ? '<span>\u6807\u8BB0/\u53D1\u5E03\uFF1A<b>' + esc(item.date) + '</b></span>' : '') +
+        (linkUrl ? '<a href="' + esc(linkUrl) + '" target="_blank" rel="noopener noreferrer">\u5728\u8C46\u74E3\u67E5\u770B\u539F\u6587 \u2197</a>' : '') +
+      '</div>' +
+      (extraHtml ? '<div class="modal-meta-grid">' + extraHtml + '</div>' : '') +
+      (tagsHtml ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;">' + tagsHtml + '</div>' : '') +
+      (item.comment ? '<div class="modal-body-text"><b>\u6211\u7684\u77ED\u8BC4\uFF1A</b>\\n' + esc(item.comment) + '</div>' : '') +
+      (item.body ? '<div class="modal-body-text">' + esc(item.body) + '</div>' : '') +
+      (item.summary ? '<div class="modal-body-text" style="color:var(--text-muted);"><b>\u7B80\u4ECB\uFF1A</b>\\n' + esc(item.summary) + '</div>' : '') +
+      '<div class="modal-nav">' +
+        '<button type="button" class="icon-btn" id="btn-modal-prev"' + (idx <= 0 ? ' disabled' : '') + '>\u2190 \u4E0A\u4E00\u6761</button>' +
+        '<span style="font-size:12px;color:var(--text-muted);">' + (idx + 1) + ' / ' + state.filtered.length + '</span>' +
+        '<button type="button" class="icon-btn" id="btn-modal-next"' + (idx >= state.filtered.length - 1 ? ' disabled' : '') + '>\u4E0B\u4E00\u6761 \u2192</button>' +
+      '</div>';
+
+    backdrop.classList.add('open');
+  }
+
+  function closeModal() {
+    var backdrop = document.getElementById('detail-modal');
+    if (backdrop) backdrop.classList.remove('open');
+    state.modalIndex = -1;
+  }
+
+  function switchMode(mode) {
+    state.mode = mode;
+    var gView = document.getElementById('view-gallery');
+    var aView = document.getElementById('view-analytics');
+    var gBtn = document.getElementById('btn-mode-gallery');
+    var aBtn = document.getElementById('btn-mode-analytics');
+    if (gView) gView.classList.toggle('hidden', mode !== 'gallery');
+    if (aView) aView.classList.toggle('hidden', mode !== 'analytics');
+    if (gBtn) gBtn.classList.toggle('active', mode === 'gallery');
+    if (aBtn) aBtn.classList.toggle('active', mode === 'analytics');
+  }
+
+  document.addEventListener('click', function (ev) {
+    var target = ev.target;
+    if (!target || !target.closest) return;
+
+    var tabBtn = target.closest('[data-media]');
+    if (tabBtn) {
+      state.media = tabBtn.getAttribute('data-media') || 'all';
+      state.limit = PAGE_SIZE;
+      renderGallery();
+      return;
+    }
+
+    var openCard = target.closest('[data-open-idx]');
+    if (openCard) {
+      openModal(Number(openCard.getAttribute('data-open-idx')));
+      return;
+    }
+
+    var aTag = target.closest('[data-analytics-tag]');
+    if (aTag) {
+      state.tag = aTag.getAttribute('data-analytics-tag') || '';
+      state.limit = PAGE_SIZE;
+      switchMode('gallery');
+      renderGallery();
+      return;
+    }
+
+    var mTag = target.closest('[data-modal-tag]');
+    if (mTag) {
+      state.tag = mTag.getAttribute('data-modal-tag') || '';
+      state.limit = PAGE_SIZE;
+      closeModal();
+      renderGallery();
+      return;
+    }
+
+    if (target.id === 'btn-clear-tag') {
+      state.tag = '';
+      state.limit = PAGE_SIZE;
+      renderGallery();
+      return;
+    }
+    if (target.id === 'btn-load-more') {
+      state.limit += PAGE_SIZE;
+      renderGallery();
+      return;
+    }
+    if (target.id === 'btn-modal-close' || target.id === 'detail-modal') {
+      closeModal();
+      return;
+    }
+    if (target.id === 'btn-modal-prev') {
+      openModal(state.modalIndex - 1);
+      return;
+    }
+    if (target.id === 'btn-modal-next') {
+      openModal(state.modalIndex + 1);
+      return;
+    }
+    if (target.id === 'btn-mode-gallery') {
+      switchMode('gallery');
+      return;
+    }
+    if (target.id === 'btn-mode-analytics') {
+      switchMode('analytics');
+      return;
+    }
+    if (target.id === 'btn-theme') {
+      var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      applyTheme(cur);
+      return;
+    }
+    if (target.id === 'btn-view-toggle') {
+      state.view = state.view === 'grid' ? 'list' : 'grid';
+      target.textContent = state.view === 'grid' ? '\u5207\u6362\u5217\u8868\u89C6\u56FE' : '\u5207\u6362\u5361\u7247\u89C6\u56FE';
+      renderGallery();
+      return;
+    }
+    if (target.id === 'btn-reset-filters') {
+      state.media = 'all';
+      state.status = 'all';
+      state.rating = 'all';
+      state.year = 'all';
+      state.visibility = 'all';
+      state.tag = '';
+      state.query = '';
+      state.sort = 'date_desc';
+      state.limit = PAGE_SIZE;
+      var sEl = document.getElementById('search-input'); if (sEl) sEl.value = '';
+      var stEl = document.getElementById('filter-status'); if (stEl) stEl.value = 'all';
+      var rEl = document.getElementById('filter-rating'); if (rEl) rEl.value = 'all';
+      var yEl = document.getElementById('filter-year'); if (yEl) yEl.value = 'all';
+      var vEl = document.getElementById('filter-visibility'); if (vEl) vEl.value = 'all';
+      var soEl = document.getElementById('sort-select'); if (soEl) soEl.value = 'date_desc';
+      renderGallery();
+    }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (state.modalIndex < 0) return;
+    if (ev.key === 'Escape') closeModal();
+    if (ev.key === 'ArrowLeft' && state.modalIndex > 0) openModal(state.modalIndex - 1);
+    if (ev.key === 'ArrowRight' && state.modalIndex < state.filtered.length - 1) openModal(state.modalIndex + 1);
+  });
+
+  function bindChange(id, prop) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', function () {
+      state[prop] = el.value;
+      state.limit = PAGE_SIZE;
+      renderGallery();
+    });
+  }
+
+  var searchTimer = null;
+  var searchEl = document.getElementById('search-input');
+  if (searchEl) {
+    searchEl.addEventListener('input', function () {
+      var val = searchEl.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () {
+        state.query = val;
+        state.limit = PAGE_SIZE;
+        renderGallery();
+      }, 120);
+    });
+  }
+
+  bindChange('filter-status', 'status');
+  bindChange('filter-rating', 'rating');
+  bindChange('filter-year', 'year');
+  bindChange('filter-visibility', 'visibility');
+  bindChange('sort-select', 'sort');
+
+  initFilterOptions();
+  renderGallery();
+})();
+`;
+  }
+  function buildHtmlGallery(rawItems, options = {}) {
+    const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
+    const normalized = list.map((item, idx) => normalizeGalleryItem(item, idx));
+    const stats = analyzeArchive(list);
+    const ov = stats.overview;
+    const generatedAt = toStr2(options.generatedAt) || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const ownerName = toStr2(options.ownerName);
+    const pageTitle = toStr2(options.title) || (ownerName ? `${ownerName} \u7684\u8C46\u74E3\u4E66\u5F71\u97F3\u79BB\u7EBF\u753B\u5ECA` : "\u6211\u7684\u8C46\u74E3\u4E66\u5F71\u97F3\u79BB\u7EBF\u753B\u5ECA");
+    const fileName = toStr2(options.fileName) || "douban-archive.html";
+    const mediaLabels = {};
+    for (const key of Object.keys(ANALYTICS_MEDIA_META)) {
+      mediaLabels[key] = ANALYTICS_MEDIA_META[key].label;
+    }
+    const embeddedPayload = {
+      generatedAt,
+      ownerName,
+      mediaOrder: ANALYTICS_MEDIA_ORDER,
+      mediaLabels,
+      items: normalized
+    };
+    const html = `<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(pageTitle)}</title>
+  <style>${buildCssStyles()}</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge" aria-hidden="true">\u8C46</span>
+        <div>
+          <h1 class="brand-title">${escapeHtml(pageTitle)}</h1>
+          <div class="brand-sub">\u79BB\u7EBF\u5355\u6587\u4EF6\u5F52\u6863 \xB7 \u751F\u6210\u4E8E ${escapeHtml(generatedAt)} \xB7 \u5171 ${ov.total} \u6761\u8BB0\u5F55</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div class="mode-switch" role="tablist" aria-label="\u89C6\u56FE\u5207\u6362">
+          <button type="button" class="mode-btn active" id="btn-mode-gallery">\u753B\u5ECA\u6D4F\u89C8</button>
+          <button type="button" class="mode-btn" id="btn-mode-analytics">\u7EDF\u8BA1\u770B\u677F</button>
+        </div>
+        <button type="button" class="icon-btn" id="btn-theme">\u6DF1\u8272\u6A21\u5F0F</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="view-gallery">
+      <div class="summary-strip">
+        <div class="kpi-card">
+          <div class="kpi-label">\u6536\u5F55\u603B\u8BA1</div>
+          <div class="kpi-value">${ov.total}</div>
+          <div class="kpi-hint">${ov.firstDate && ov.lastDate ? `${escapeHtml(ov.firstDate)} ~ ${escapeHtml(ov.lastDate)}` : "\u4E2A\u4EBA\u4E66\u5F71\u97F3\u6863\u6848"}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u5DF2\u8BC4\u5206\u6761\u76EE</div>
+          <div class="kpi-value">${ov.ratedCount}</div>
+          <div class="kpi-hint">\u5747\u5206 ${ov.avgMyRating ? `${ov.avgMyRating} / 5` : "\u2014"}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u542B\u77ED\u8BC4 / \u6B63\u6587</div>
+          <div class="kpi-value">${ov.commentedCount}</div>
+          <div class="kpi-hint">\u7D2F\u8BA1 ${ov.totalCommentChars.toLocaleString("en-US")} \u5B57</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">\u8986\u76D6\u54C1\u7C7B</div>
+          <div class="kpi-value">${stats.byMedia.length}</div>
+          <div class="kpi-hint">${escapeHtml(stats.byMedia.map((m) => m.label).join(" / ") || "\u6682\u65E0")}</div>
+        </div>
+      </div>
+
+      <nav class="media-tabs" id="media-tabs" aria-label="\u5A92\u4F53\u5206\u7C7B"></nav>
+
+      <div class="toolbar">
+        <input type="search" id="search-input" class="search-input" placeholder="\u641C\u7D22\u6807\u9898\u3001\u4F5C\u8005/\u5BFC\u6F14\u3001\u77ED\u8BC4\u3001\u6B63\u6587\u6216\u6807\u7B7E\u2026" aria-label="\u641C\u7D22\u6761\u76EE">
+        <select id="filter-status" class="filter-select" aria-label="\u6309\u72B6\u6001\u7B5B\u9009">
+          <option value="all">\u5168\u90E8\u72B6\u6001</option>
+          <option value="collect">\u5DF2\u5B8C\u6210\uFF08\u8BFB/\u770B/\u542C/\u73A9\u8FC7\uFF09</option>
+          <option value="do">\u8FDB\u884C\u4E2D\uFF08\u5728\u8BFB/\u770B/\u542C/\u73A9\uFF09</option>
+          <option value="wish">\u610F\u5411\uFF08\u60F3\u8BFB/\u770B/\u542C/\u73A9\uFF09</option>
+        </select>
+        <select id="filter-rating" class="filter-select" aria-label="\u6309\u8BC4\u5206\u7B5B\u9009">
+          <option value="all">\u5168\u90E8\u8BC4\u5206</option>
+          <option value="5">\u4EC5 5 \u661F</option>
+          <option value="4">4 \u661F\u53CA\u4EE5\u4E0A</option>
+          <option value="3">3 \u661F\u53CA\u4EE5\u4E0A</option>
+          <option value="rated">\u5DF2\u8BC4\u5206</option>
+          <option value="unrated">\u672A\u8BC4\u5206</option>
+        </select>
+        <select id="filter-year" class="filter-select" aria-label="\u6309\u5E74\u4EFD\u7B5B\u9009">
+          <option value="all">\u5168\u90E8\u5E74\u4EFD</option>
+        </select>
+        <select id="filter-visibility" class="filter-select" aria-label="\u6309\u53EF\u89C1\u6027\u7B5B\u9009">
+          <option value="all">\u5168\u90E8\u53EF\u89C1\u6027</option>
+          <option value="private">\u4EC5\u81EA\u5DF1\u53EF\u89C1</option>
+        </select>
+        <select id="sort-select" class="filter-select" aria-label="\u6392\u5E8F\u65B9\u5F0F">
+          <option value="date_desc">\u6807\u8BB0\u65F6\u95F4\uFF1A\u65B0 \u2192 \u65E7</option>
+          <option value="date_asc">\u6807\u8BB0\u65F6\u95F4\uFF1A\u65E7 \u2192 \u65B0</option>
+          <option value="my_rating_desc">\u6211\u7684\u8BC4\u5206\uFF1A\u9AD8 \u2192 \u4F4E</option>
+          <option value="douban_rating_desc">\u8C46\u74E3\u8BC4\u5206\uFF1A\u9AD8 \u2192 \u4F4E</option>
+          <option value="release_desc">\u53D1\u884C\u5E74\u4EFD\uFF1A\u65B0 \u2192 \u65E7</option>
+          <option value="title_asc">\u6807\u9898\uFF1AA \u2192 Z</option>
+        </select>
+        <button type="button" class="icon-btn" id="btn-view-toggle">\u5207\u6362\u5217\u8868\u89C6\u56FE</button>
+        <button type="button" class="icon-btn" id="btn-reset-filters">\u91CD\u7F6E</button>
+      </div>
+
+      <div id="active-tag-bar" class="active-tag-bar hidden"></div>
+      <div class="toolbar-meta">
+        <span id="result-count"></span>
+        <span>\u70B9\u51FB\u4EFB\u610F\u5361\u7247\u67E5\u770B\u5B8C\u6574\u8BE6\u60C5 \xB7 \u652F\u6301\u952E\u76D8 \u2190 / \u2192 \u5207\u6362</span>
+      </div>
+
+      <div id="gallery-items"></div>
+      <div id="load-more-wrap" class="load-more-wrap hidden">
+        <button type="button" class="load-more-btn" id="btn-load-more">\u52A0\u8F7D\u66F4\u591A</button>
+      </div>
+    </section>
+
+    ${buildAnalyticsSectionHtml(stats)}
+  </main>
+
+  <div class="modal-backdrop" id="detail-modal" role="dialog" aria-modal="true" aria-label="\u6761\u76EE\u8BE6\u60C5">
+    <div class="modal-dialog" id="modal-content"></div>
+  </div>
+
+  <script id="dbx-archive-data" type="application/json">${escapeJsonForScript(embeddedPayload)}<\/script>
+  <script>${buildClientScript()}<\/script>
+</body>
+</html>
+`;
+    return {
+      fileName,
+      html,
+      stats,
+      itemCount: normalized.length
+    };
+  }
+
+  // src/xlsx-builder.mjs
+  var TEXT_FIELDS = /* @__PURE__ */ new Set([
+    "identifier",
+    "subjectId",
+    "link",
+    "cover",
+    "publishedAt",
+    "markedAt",
+    "dateText",
+    "mediaType",
+    "status",
+    "fetchStatus",
+    "fetchError",
+    "year",
+    "price",
+    "genre",
+    "bodyMarkdown",
+    "bodyText",
+    "rawInfo",
+    "imdb",
+    "broadcastId"
+  ]);
+  var NUMERIC_FIELDS = /* @__PURE__ */ new Set([
+    "doubanRating",
+    "myRating"
+  ]);
+  var WIDE_FIELDS = /* @__PURE__ */ new Set(["title", "comment", "summary", "bodyMarkdown", "repost", "link", "cover"]);
+  var NARROW_FIELDS = /* @__PURE__ */ new Set(["status", "myRating", "doubanRating", "year", "pages", "discCount", "price"]);
+  function escapeXml2(text) {
+    return cleanXmlControlChars(
+      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
+    );
+  }
+  function toCellString(value) {
+    if (value === null || value === void 0) return "";
+    return String(value);
+  }
+  function colName(n) {
+    let result = "";
+    let idx = n;
+    while (idx >= 0) {
+      result = String.fromCharCode(65 + idx % 26) + result;
+      idx = Math.floor(idx / 26) - 1;
+    }
+    return result;
+  }
+  function isNumericCell(key, rawValue) {
+    if (TEXT_FIELDS.has(key)) return false;
+    if (NUMERIC_FIELDS.has(key)) {
+      const n = Number(rawValue);
+      return Number.isFinite(n) && String(rawValue).trim() !== "";
+    }
+    return false;
+  }
+  function sanitizeSheetName(rawName, usedNames = /* @__PURE__ */ new Set()) {
+    const cleaned = String(rawName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim();
+    const base = Array.from(cleaned || "Sheet").slice(0, 31).join("") || "Sheet";
+    let candidate = base;
+    let seq = 2;
+    while (usedNames.has(candidate.toLowerCase())) {
+      const suffix = ` (${seq})`;
+      candidate = Array.from(base).slice(0, Math.max(1, 31 - suffix.length)).join("") + suffix;
+      seq += 1;
+    }
+    usedNames.add(candidate.toLowerCase());
+    return candidate;
+  }
+  function buildMultiSheetXlsx(sheets) {
+    const list = Array.isArray(sheets) && sheets.length ? sheets.filter((s) => s && Array.isArray(s.headers) && s.headers.length > 0) : [];
+    if (!list.length) {
+      throw new Error("buildMultiSheetXlsx \u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u542B\u8868\u5934\u7684\u5DE5\u4F5C\u8868");
+    }
+    const sharedStrings = [];
+    const sharedStringIndex = /* @__PURE__ */ new Map();
+    let stringCellRefs = 0;
+    const getStringIndex = (text) => {
+      const cached = sharedStringIndex.get(text);
+      if (cached !== void 0) {
+        stringCellRefs += 1;
+        return cached;
+      }
+      const idx = sharedStrings.length;
+      sharedStrings.push(text);
+      sharedStringIndex.set(text, idx);
+      stringCellRefs += 1;
+      return idx;
+    };
+    const usedSheetNames = /* @__PURE__ */ new Set();
+    const sheetEntries = [];
+    list.forEach((sheet, idx) => {
+      const sheetNum = idx + 1;
+      const sheetName = sanitizeSheetName(sheet.name || `Sheet${sheetNum}`, usedSheetNames);
+      const headers = sheet.headers;
+      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+      const colKeys = headers.map((h) => h.key);
+      const colLabels = headers.map((h) => h.label);
+      const colCount = colKeys.length;
+      const lastCol = colName(colCount - 1);
+      const lastRow = rows.length + 1;
+      let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
+      for (let ci = 0; ci < colCount; ci++) {
+        const c = ci + 1;
+        const key = colKeys[ci];
+        const width = WIDE_FIELDS.has(key) ? 32 : NARROW_FIELDS.has(key) ? 12 : 20;
+        sheetXml += `<col min="${c}" max="${c}" width="${width}" customWidth="1"/>`;
+      }
+      sheetXml += '</cols><sheetData><row r="1">';
+      for (let ci = 0; ci < colCount; ci++) {
+        const colChar = colName(ci);
+        sheetXml += `<c r="${colChar}1" t="s"><v>${getStringIndex(colLabels[ci])}</v></c>`;
+      }
+      sheetXml += "</row>";
+      rows.forEach((row, ri) => {
+        const r = ri + 2;
+        sheetXml += `<row r="${r}">`;
+        colKeys.forEach((key, ci) => {
+          const colChar = colName(ci);
+          const rawVal = row && row[key] !== void 0 && row[key] !== null ? row[key] : "";
+          if (isNumericCell(key, rawVal)) {
+            sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml2(String(rawVal))}</v></c>`;
+          } else {
+            const si = getStringIndex(toCellString(rawVal));
+            sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
+          }
+        });
+        sheetXml += "</row>";
+      });
+      sheetXml += "</sheetData></worksheet>";
+      sheetEntries.push({
+        sheetNum,
+        sheetName,
+        relId: `rId${sheetNum}`,
+        partPath: `xl/worksheets/sheet${sheetNum}.xml`,
+        target: `worksheets/sheet${sheetNum}.xml`,
+        xml: sheetXml
+      });
+    });
+    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml2(s)}</t></si>`).join("") + "</sst>";
+    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheetEntries.map((s) => `<sheet name="${escapeXml2(s.sheetName)}" sheetId="${s.sheetNum}" r:id="${s.relId}"/>`).join("") + "</sheets></workbook>";
+    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheetEntries.map(
+      (s) => `<Override PartName="/${s.partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    ).join("") + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
+    const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
+    const sstRelId = `rId${sheetEntries.length + 1}`;
+    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheetEntries.map(
+      (s) => `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.target}"/>`
+    ).join("") + `<Relationship Id="${sstRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
+    const files = [
+      { name: "[Content_Types].xml", content: contentTypesXml2 },
+      { name: "_rels/.rels", content: relsXml },
+      { name: "xl/workbook.xml", content: workbookXml },
+      { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
+      ...sheetEntries.map((s) => ({ name: s.partPath, content: s.xml })),
+      { name: "xl/sharedStrings.xml", content: sstXml }
+    ];
+    return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
+  }
+  function buildXlsx(rows, headers, options = {}) {
+    return buildMultiSheetXlsx([
+      {
+        name: options && options.sheetName || "Sheet1",
+        rows,
+        headers
+      }
+    ]);
+  }
+  var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+  // src/extended-media-parser.mjs
+  var EXTENDED_MEDIA_TYPES = Object.freeze({
+    REVIEW: "review",
+    GAME: "game",
+    DRAMA: "drama"
+  });
+  var EXTENDED_STATUS_LABELS = Object.freeze({
+    game: Object.freeze({ collect: "\u73A9\u8FC7", do: "\u5728\u73A9", wish: "\u60F3\u73A9" }),
+    drama: Object.freeze({ collect: "\u770B\u8FC7", do: "\u5728\u770B", wish: "\u60F3\u770B" })
+  });
+  var EXTENDED_TASK_DEFS = Object.freeze([
+    Object.freeze({ key: "review", media: "review", mode: "all", label: "\u957F\u8BC4\uFF08\u4E66\u8BC4/\u5F71\u8BC4/\u4E50\u8BC4\uFF09", path: "reviews", action: "" }),
+    Object.freeze({ key: "game-collect", media: "game", mode: "collect", label: "\u73A9\u8FC7\u7684\u6E38\u620F", path: "games", action: "collect" }),
+    Object.freeze({ key: "game-do", media: "game", mode: "do", label: "\u5728\u73A9\u7684\u6E38\u620F", path: "games", action: "do" }),
+    Object.freeze({ key: "game-wish", media: "game", mode: "wish", label: "\u60F3\u73A9\u7684\u6E38\u620F", path: "games", action: "wish" }),
+    Object.freeze({ key: "drama-collect", media: "drama", mode: "collect", label: "\u770B\u8FC7\u7684\u821E\u53F0\u5267", path: "drama", action: "collect" }),
+    Object.freeze({ key: "drama-do", media: "drama", mode: "do", label: "\u5728\u770B\u7684\u821E\u53F0\u5267", path: "drama", action: "do" }),
+    Object.freeze({ key: "drama-wish", media: "drama", mode: "wish", label: "\u60F3\u770B\u7684\u821E\u53F0\u5267", path: "drama", action: "wish" })
+  ]);
+  var UTF8_BOM = "\uFEFF";
+  function toStr3(value) {
+    if (value === null || value === void 0) return "";
+    return String(value).trim();
+  }
+  function cleanText(raw) {
+    return normalizeText(toStr3(raw));
+  }
+  function normalizeIsoDate(raw) {
+    const s = toStr3(raw);
+    if (!s) return "";
+    const m = s.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      }
+    }
+    const ym = s.match(/(\d{4})[-/.年](\d{1,2})/);
+    if (ym) {
+      const y = Number(ym[1]);
+      const mo = Number(ym[2]);
+      if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12) {
+        return `${y}-${String(mo).padStart(2, "0")}`;
+      }
+    }
+    return s;
+  }
+  function parseRatingFromNode(node) {
+    if (!node || typeof node.querySelectorAll !== "function") return "";
+    const candidates = node.querySelectorAll('[class*="allstar"], [class*="rating"]');
+    for (const starEl of candidates) {
+      const cls = String(starEl.className || "");
+      const mAll = cls.match(/allstar([1-5])0\b/);
+      if (mAll) return Number(mAll[1]);
+      const mRat = cls.match(/rating([1-5])-t\b/);
+      if (mRat) return Number(mRat[1]);
+    }
+    return "";
+  }
+  function parseTagsFromNode(node) {
+    if (!node || typeof node.querySelector !== "function") return [];
+    const tags = [];
+    const seen = /* @__PURE__ */ new Set();
+    const addTag = (raw) => {
+      const t = cleanText(raw).replace(/^标签[:：]\s*/, "").replace(/^#+/, "").trim();
+      if (!t || seen.has(t)) return;
+      seen.add(t);
+      tags.push(t);
+    };
+    const tagEl = node.querySelector(".tags, .tag-list");
+    if (tagEl) {
+      const text = cleanText(tagEl.textContent || "").replace(/^标签[:：]\s*/, "");
+      for (const part of text.split(/[\s,，、/]+/)) {
+        addTag(part);
+      }
+    }
+    return tags;
+  }
+  function parseVisibilityFromNode(node) {
+    if (!node || typeof node.querySelector !== "function") return "public";
+    const privBadge = node.querySelector('.private, .only-self, .lock-icon, [data-visibility="private"]');
+    if (privBadge) return "private";
+    const metaEls = node.querySelectorAll(".date, .status, .meta, .info-meta, header");
+    for (const el of metaEls) {
+      const txt = cleanText(el.textContent || "");
+      if (/仅自己可见/.test(txt)) return "private";
+    }
+    return "public";
+  }
+  function parseCountNumber(raw) {
+    const m = toStr3(raw).match(/(\d+)/);
+    return m ? Number(m[1]) : 0;
+  }
+  function inferSubjectMediaFromUrl(url) {
+    const s = toStr3(url).toLowerCase();
+    if (s.includes("book.douban.com")) return { code: "book", label: "\u4E66\u8BC4" };
+    if (s.includes("movie.douban.com")) return { code: "movie", label: "\u5F71\u8BC4" };
+    if (s.includes("music.douban.com")) return { code: "music", label: "\u4E50\u8BC4" };
+    if (s.includes("/game/")) return { code: "game", label: "\u6E38\u620F\u8BC4\u8BBA" };
+    if (s.includes("/drama/")) return { code: "drama", label: "\u5267\u8BC4" };
+    return { code: "other", label: "\u8BC4\u8BBA" };
+  }
+  function buildExtendedMediaTasks(peopleId, options = {}) {
+    const pid = toStr3(peopleId);
+    if (!pid) {
+      throw new Error("\u7F3A\u5C11\u8C46\u74E3\u7528\u6237\u6807\u8BC6 peopleId\uFF0C\u65E0\u6CD5\u6784\u5EFA\u6269\u5C55\u54C1\u7C7B\u4EFB\u52A1");
+    }
+    const incReviews = options.includeReviews !== false;
+    const incGames = options.includeGames !== false;
+    const incDramas = options.includeDramas !== false;
+    const encodedId = encodeURIComponent(pid);
+    const tasks = [];
+    for (const def of EXTENDED_TASK_DEFS) {
+      if (def.media === "review" && !incReviews) continue;
+      if (def.media === "game" && !incGames) continue;
+      if (def.media === "drama" && !incDramas) continue;
+      const query = def.action ? `?action=${encodeURIComponent(def.action)}` : "";
+      const url = `https://www.douban.com/people/${encodedId}/${def.path}${query}`;
+      tasks.push({
+        key: def.key,
+        media: def.media,
+        mode: def.mode,
+        label: def.label,
+        url,
+        status: "pending",
+        pages: 0,
+        items: 0
+      });
+    }
+    return tasks;
+  }
+  function extractExtendedNextPageUrl(doc, currentUrl, peopleId) {
+    if (!doc || typeof doc.querySelector !== "function" || !currentUrl) return "";
+    const nextLink = doc.querySelector('.paginator .next a[href], a[rel="next"][href]');
+    if (!nextLink) return "";
+    const rawHref = toStr3(nextLink.getAttribute("href"));
+    if (!rawHref) return "";
+    try {
+      const base = new URL(currentUrl);
+      const resolved = new URL(rawHref, base);
+      if (resolved.origin !== base.origin) return "";
+      if (resolved.href === base.href) return "";
+      if (peopleId && !resolved.pathname.includes(`/people/${encodeURIComponent(peopleId)}/`)) {
+        if (!resolved.pathname.includes(`/people/${peopleId}/`)) return "";
+      }
+      return resolved.href;
+    } catch (_) {
+      return "";
+    }
+  }
+  function parseReviewListPage(doc, options = {}) {
+    if (!doc || typeof doc.querySelector !== "function") {
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
+    }
+    if (isBlockedResponse(doc)) {
+      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
+    }
+    const container = doc.querySelector(".review-list, #content .article .main-review-list, #reviews, .tlst");
+    const cards = Array.from(doc.querySelectorAll(".review-list .review-item, .main.review-item, .tlst"));
+    if (!cards.length) {
+      if (container) {
+        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u957F\u8BC4\u5217\u8868\u4E3A\u7A7A" };
+      }
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u957F\u8BC4\u5217\u8868\u5BB9\u5668" };
+    }
+    const items = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const card of cards) {
+      const reviewLink = card.querySelector('h2 a[href*="/review/"], .title a[href*="/review/"], a[href*="/review/"]');
+      const reviewHref = toStr3(reviewLink && reviewLink.getAttribute("href"));
+      const idMatch = reviewHref.match(/\/review\/(\d+)/);
+      const subjectId = idMatch ? idMatch[1] : toStr3(card.getAttribute("data-cid") || card.getAttribute("id")).replace(/\D+/g, "");
+      if (!subjectId || seen.has(subjectId)) continue;
+      seen.add(subjectId);
+      const url = reviewHref ? reviewHref.startsWith("http") ? reviewHref : `https://www.douban.com${reviewHref.startsWith("/") ? "" : "/"}${reviewHref}` : `https://www.douban.com/review/${subjectId}/`;
+      const title = cleanText(reviewLink ? reviewLink.textContent : "") || `\u957F\u8BC4 ${subjectId}`;
+      const subjectLink = card.querySelector('.subject-img, a[href*="/subject/"], a[href*="/game/"], a[href*="/drama/"]');
+      const subjectUrl = toStr3(subjectLink && subjectLink.getAttribute("href"));
+      const subjectImg = card.querySelector(".subject-img img, img.subject-cover");
+      const subjectTitle = cleanText(
+        subjectLink && (subjectLink.getAttribute("title") || subjectLink.textContent) || subjectImg && subjectImg.getAttribute("alt") || ""
+      );
+      const subjectMediaInfo = inferSubjectMediaFromUrl(subjectUrl || url);
+      const dateEl = card.querySelector(".main-meta, .date, .pubtime");
+      const publishedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
+      const myRating = parseRatingFromNode(card);
+      const shortEl = card.querySelector(".short-content, .review-short, .clst");
+      const summary = shortEl ? cleanText(visibleText(shortEl)).replace(/\s*\(展开\)\s*$/, "").replace(/\s*这篇[书影乐]评可能有剧透\s*/g, "") : "";
+      const hasSpoiler = Boolean(card.querySelector(".spoiler-tip")) || /可能有剧透/.test(cleanText(card.textContent || ""));
+      const usefulEl = card.querySelector(".action-btn.up span, .useful_count");
+      const replyEl = card.querySelector('.reply, a[href*="#comments"]');
+      const cover = toStr3(subjectImg && subjectImg.getAttribute("src"));
+      const visibility = parseVisibilityFromNode(card);
+      items.push({
+        media: EXTENDED_MEDIA_TYPES.REVIEW,
+        mediaType: EXTENDED_MEDIA_TYPES.REVIEW,
+        subjectId,
+        title,
+        url,
+        subjectTitle,
+        subjectUrl,
+        subjectMedia: subjectMediaInfo.code,
+        subjectMediaLabel: subjectMediaInfo.label,
+        myRating,
+        publishedAt,
+        markedAt: publishedAt,
+        summary,
+        bodyMarkdown: "",
+        bodyText: "",
+        usefulCount: parseCountNumber(usefulEl ? usefulEl.textContent : ""),
+        replyCount: parseCountNumber(replyEl ? replyEl.textContent : ""),
+        hasSpoiler,
+        cover,
+        visibility,
+        images: [],
+        fetchStatus: "pending"
+      });
+    }
+    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
+    return {
+      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
+      items,
+      nextUrl,
+      reason: ""
+    };
+  }
+  function parseGameListPage(doc, options = {}) {
+    if (!doc || typeof doc.querySelector !== "function") {
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
+    }
+    if (isBlockedResponse(doc)) {
+      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
+    }
+    const container = doc.querySelector(".game-list, .common-list, #content .article");
+    const cards = Array.from(doc.querySelectorAll(".game-list .common-item, .game-item, .common-list .common-item"));
+    if (!cards.length) {
+      if (container && doc.querySelector(".game-list, .common-list")) {
+        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u6E38\u620F\u5217\u8868\u4E3A\u7A7A" };
+      }
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u6E38\u620F\u5217\u8868\u5BB9\u5668" };
+    }
+    const mode = toStr3(options.mode || "collect").toLowerCase();
+    const statusLabel = EXTENDED_STATUS_LABELS.game[mode] || "\u73A9\u8FC7";
+    const items = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const card of cards) {
+      const link = card.querySelector('.title a[href*="/game/"], a[href*="/game/"]');
+      const href = toStr3(link && link.getAttribute("href"));
+      const idMatch = href.match(/\/game\/(\d+)/);
+      const subjectId = idMatch ? idMatch[1] : "";
+      if (!subjectId || seen.has(subjectId)) continue;
+      seen.add(subjectId);
+      const url = href.startsWith("http") ? href : `https://www.douban.com${href.startsWith("/") ? "" : "/"}${href}`;
+      const title = cleanText(link ? link.textContent : "") || `\u6E38\u620F ${subjectId}`;
+      const img = card.querySelector("img[src]");
+      const cover = toStr3(img && img.getAttribute("src"));
+      const descEl = card.querySelector(".desc, .meta-desc");
+      const descText = cleanText(descEl ? descEl.textContent : "");
+      const descParts = descText ? descText.split(/\s*\/\s*/).filter(Boolean) : [];
+      const releaseDate = descParts.find((p) => /\d{4}-\d{2}-\d{2}|\d{4}年|\b(19|20)\d{2}\b/.test(p)) || "";
+      const platforms = descParts.filter((p) => p !== releaseDate && /PC|PS\d|Switch|Xbox|iOS|Android|Steam|Mac|Linux|3DS|Vita|Wii|GBA/i.test(p));
+      const genres = descParts.filter((p) => p !== releaseDate && !platforms.includes(p));
+      const dateEl = card.querySelector(".rating-info .date, .date");
+      const markedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
+      const myRating = parseRatingFromNode(card);
+      const commentEl = card.querySelector(".comment, .user-comment, p.quote");
+      const comment = commentEl ? cleanText(visibleText(commentEl)) : "";
+      const tags = parseTagsFromNode(card);
+      const visibility = parseVisibilityFromNode(card);
+      items.push({
+        media: EXTENDED_MEDIA_TYPES.GAME,
+        mediaType: EXTENDED_MEDIA_TYPES.GAME,
+        subjectId,
+        title,
+        url,
+        cover,
+        collectionStatus: statusLabel,
+        status: statusLabel,
+        mode,
+        myRating,
+        doubanRating: "",
+        markedAt,
+        releaseDate,
+        platforms: platforms.join(" / "),
+        genres: genres.join(" / "),
+        developer: "",
+        publisher: "",
+        aliases: "",
+        summary: "",
+        comment,
+        tags,
+        visibility,
+        fetchStatus: "pending"
+      });
+    }
+    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
+    return {
+      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
+      items,
+      nextUrl,
+      reason: ""
+    };
+  }
+  function parseDramaListPage(doc, options = {}) {
+    if (!doc || typeof doc.querySelector !== "function") {
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
+    }
+    if (isBlockedResponse(doc)) {
+      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
+    }
+    const container = doc.querySelector(".drama-list, .grid-view, .common-list");
+    const cards = Array.from(doc.querySelectorAll(".drama-list .item, .grid-view .item, .drama-item, .common-list .common-item"));
+    if (!cards.length) {
+      if (container) {
+        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u821E\u53F0\u5267\u5217\u8868\u4E3A\u7A7A" };
+      }
+      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u821E\u53F0\u5267\u5217\u8868\u5BB9\u5668" };
+    }
+    const mode = toStr3(options.mode || "collect").toLowerCase();
+    const statusLabel = EXTENDED_STATUS_LABELS.drama[mode] || "\u770B\u8FC7";
+    const items = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const card of cards) {
+      const link = card.querySelector('.title a[href*="/drama/"], a[href*="/location/drama/"], a[href*="/drama/"]');
+      const href = toStr3(link && link.getAttribute("href"));
+      const idMatch = href.match(/\/drama\/(\d+)/);
+      const subjectId = idMatch ? idMatch[1] : "";
+      if (!subjectId || seen.has(subjectId)) continue;
+      seen.add(subjectId);
+      const url = href.startsWith("http") ? href : `https://www.douban.com${href.startsWith("/") ? "" : "/"}${href}`;
+      const title = cleanText(link ? link.textContent : "") || `\u821E\u53F0\u5267 ${subjectId}`;
+      const img = card.querySelector("img[src]");
+      const cover = toStr3(img && img.getAttribute("src"));
+      const introEl = card.querySelector(".intro, .desc");
+      const introText = cleanText(introEl ? introEl.textContent : "");
+      const dateEl = card.querySelector(".date");
+      const markedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
+      const myRating = parseRatingFromNode(card);
+      const commentEl = card.querySelector(".comment, .user-comment");
+      const comment = commentEl ? cleanText(visibleText(commentEl)) : "";
+      const tags = parseTagsFromNode(card);
+      const visibility = parseVisibilityFromNode(card);
+      items.push({
+        media: EXTENDED_MEDIA_TYPES.DRAMA,
+        mediaType: EXTENDED_MEDIA_TYPES.DRAMA,
+        subjectId,
+        title,
+        url,
+        cover,
+        collectionStatus: statusLabel,
+        status: statusLabel,
+        mode,
+        myRating,
+        doubanRating: "",
+        markedAt,
+        director: "",
+        writer: "",
+        actors: "",
+        troupe: "",
+        venue: "",
+        genres: introText,
+        premiereDate: "",
+        duration: "",
+        summary: "",
+        comment,
+        tags,
+        visibility,
+        fetchStatus: "pending"
+      });
+    }
+    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
+    return {
+      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
+      items,
+      nextUrl,
+      reason: ""
+    };
+  }
+  var EXTENDED_CSV_SCHEMAS = Object.freeze({
+    review: Object.freeze([
+      { key: "title", label: "\u957F\u8BC4\u6807\u9898" },
+      { key: "subjectTitle", label: "\u5173\u8054\u6761\u76EE" },
+      { key: "subjectMediaLabel", label: "\u5206\u7C7B" },
+      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
+      { key: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4" },
+      { key: "usefulCount", label: "\u6709\u7528\u6570" },
+      { key: "replyCount", label: "\u56DE\u5E94\u6570" },
+      { key: "hasSpoiler", label: "\u542B\u5267\u900F" },
+      { key: "visibility", label: "\u53EF\u89C1\u6027" },
+      { key: "summary", label: "\u6458\u8981" },
+      { key: "bodyMarkdown", label: "\u957F\u8BC4\u6B63\u6587" },
+      { key: "url", label: "\u957F\u8BC4\u94FE\u63A5" },
+      { key: "subjectUrl", label: "\u6761\u76EE\u94FE\u63A5" }
+    ]),
+    game: Object.freeze([
+      { key: "title", label: "\u6E38\u620F\u540D" },
+      { key: "collectionStatus", label: "\u72B6\u6001" },
+      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
+      { key: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206" },
+      { key: "markedAt", label: "\u6807\u8BB0\u65E5\u671F" },
+      { key: "platforms", label: "\u5E73\u53F0" },
+      { key: "genres", label: "\u7C7B\u578B" },
+      { key: "developer", label: "\u5F00\u53D1\u5546" },
+      { key: "publisher", label: "\u53D1\u884C\u5546" },
+      { key: "releaseDate", label: "\u53D1\u884C\u65E5\u671F" },
+      { key: "tags", label: "\u6211\u7684\u6807\u7B7E" },
+      { key: "comment", label: "\u6211\u7684\u77ED\u8BC4" },
+      { key: "visibility", label: "\u53EF\u89C1\u6027" },
+      { key: "url", label: "\u8C46\u74E3\u94FE\u63A5" }
+    ]),
+    drama: Object.freeze([
+      { key: "title", label: "\u821E\u53F0\u5267\u540D" },
+      { key: "collectionStatus", label: "\u72B6\u6001" },
+      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
+      { key: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206" },
+      { key: "markedAt", label: "\u6807\u8BB0\u65E5\u671F" },
+      { key: "director", label: "\u5BFC\u6F14" },
+      { key: "writer", label: "\u7F16\u5267" },
+      { key: "actors", label: "\u4E3B\u6F14" },
+      { key: "troupe", label: "\u5267\u56E2/\u51FA\u54C1\u65B9" },
+      { key: "venue", label: "\u5267\u573A" },
+      { key: "genres", label: "\u7C7B\u578B" },
+      { key: "premiereDate", label: "\u9996\u6F14\u65E5\u671F" },
+      { key: "tags", label: "\u6211\u7684\u6807\u7B7E" },
+      { key: "comment", label: "\u6211\u7684\u77ED\u8BC4" },
+      { key: "visibility", label: "\u53EF\u89C1\u6027" },
+      { key: "url", label: "\u8C46\u74E3\u94FE\u63A5" }
+    ])
+  });
+  function formatCellValue(item, key) {
+    const val = item && item[key];
+    if (val === null || val === void 0) return "";
+    if (key === "tags") return Array.isArray(val) ? val.join(" / ") : toStr3(val);
+    if (key === "hasSpoiler") return val ? "\u662F" : "\u5426";
+    if (key === "visibility") return val === "private" ? "\u4EC5\u81EA\u5DF1\u53EF\u89C1" : "\u516C\u5F00";
+    return toStr3(val);
+  }
+  function buildExtendedMediaCsv(items, media) {
+    const schema = EXTENDED_CSV_SCHEMAS[media];
+    if (!schema) throw new Error(`\u672A\u77E5\u6269\u5C55\u54C1\u7C7B: ${media}`);
+    const rows = (Array.isArray(items) ? items : []).filter((x) => x && (x.media === media || x.mediaType === media));
+    const headerLine = schema.map((col) => escapeCsvValue(col.label)).join(",");
+    const dataLines = rows.map(
+      (item) => schema.map((col) => escapeCsvValue(formatCellValue(item, col.key))).join(",")
+    );
+    return UTF8_BOM + [headerLine, ...dataLines].join("\r\n") + "\r\n";
+  }
+  function buildExtendedMediaXlsx(items) {
+    const list = Array.isArray(items) ? items : [];
+    const sheetDefs = [
+      { media: "review", name: "\u957F\u8BC4" },
+      { media: "game", name: "\u6E38\u620F" },
+      { media: "drama", name: "\u821E\u53F0\u5267" }
+    ];
+    const sheets = [];
+    for (const def of sheetDefs) {
+      const sub = list.filter((x) => x && (x.media === def.media || x.mediaType === def.media));
+      if (!sub.length) continue;
+      const schema = EXTENDED_CSV_SCHEMAS[def.media];
+      const headers = schema.map((c) => ({ key: c.key, label: c.label }));
+      const rows = sub.map((item) => {
+        const obj = {};
+        for (const col of schema) {
+          obj[col.key] = formatCellValue(item, col.key);
+        }
+        return obj;
+      });
+      sheets.push({ name: def.name, headers, rows });
+    }
+    if (!sheets.length) return null;
+    return buildMultiSheetXlsx(sheets);
+  }
+  function buildExtendedObsidianMarkdown(item) {
+    const media = toStr3(item.media || item.mediaType);
+    const fm = ["---"];
+    fm.push(`title: ${yamlSerializeString(toStr3(item.title))}`);
+    fm.push(`media: ${yamlSerializeString(media)}`);
+    if (item.collectionStatus) fm.push(`status: ${yamlSerializeString(item.collectionStatus)}`);
+    if (item.myRating) fm.push(`my_rating: ${Number(item.myRating)}`);
+    if (item.doubanRating) fm.push(`douban_rating: ${Number(item.doubanRating) || yamlSerializeString(item.doubanRating)}`);
+    if (item.markedAt || item.publishedAt) fm.push(`date: ${yamlSerializeString(item.markedAt || item.publishedAt)}`);
+    if (media === "review" && item.subjectTitle) fm.push(`subject: ${yamlSerializeString(item.subjectTitle)}`);
+    if (media === "game" && item.platforms) fm.push(`platforms: ${yamlSerializeString(item.platforms)}`);
+    if (media === "drama" && item.director) fm.push(`director: ${yamlSerializeString(item.director)}`);
+    if (Array.isArray(item.tags) && item.tags.length) fm.push(`tags: ${yamlSerializeArray(item.tags)}`);
+    if (item.visibility === "private") fm.push('visibility: "private"');
+    if (item.url) fm.push(`douban_url: ${yamlSerializeString(item.url)}`);
+    fm.push("---", "");
+    const body = [];
+    body.push(`# ${toStr3(item.title) || "\u672A\u547D\u540D\u6761\u76EE"}`);
+    body.push("");
+    if (media === "review") {
+      if (item.subjectTitle) body.push(`> \u5173\u8054\u6761\u76EE\uFF1A${item.subjectTitle}${item.subjectUrl ? `\uFF08${item.subjectUrl}\uFF09` : ""}`);
+      if (item.hasSpoiler) body.push("> \u5267\u900F\u63D0\u793A\uFF1A\u672C\u7BC7\u957F\u8BC4\u5305\u542B\u5267\u900F");
+      body.push("");
+      body.push(toStr3(item.bodyMarkdown || item.bodyText || item.summary || "\uFF08\u6B63\u6587\u672A\u6293\u53D6\uFF09"));
+    } else {
+      if (item.comment) {
+        body.push("## \u6211\u7684\u77ED\u8BC4", "", toStr3(item.comment), "");
+      }
+      if (item.summary) {
+        body.push("## \u7B80\u4ECB", "", toStr3(item.summary), "");
+      }
+    }
+    return fm.join("\n") + body.join("\n") + "\n";
+  }
+  function buildExtendedMediaBundle(items, options = {}) {
+    const list = Array.isArray(items) ? items.filter((x) => x && typeof x === "object") : [];
+    const reviews = list.filter((x) => x.media === "review" || x.mediaType === "review");
+    const games = list.filter((x) => x.media === "game" || x.mediaType === "game");
+    const dramas = list.filter((x) => x.media === "drama" || x.mediaType === "drama");
+    const files = [];
+    if (reviews.length) {
+      files.push({ fileName: "reviews.csv", content: buildExtendedMediaCsv(reviews, "review") });
+    }
+    if (games.length) {
+      files.push({ fileName: "games.csv", content: buildExtendedMediaCsv(games, "game") });
+    }
+    if (dramas.length) {
+      files.push({ fileName: "dramas.csv", content: buildExtendedMediaCsv(dramas, "drama") });
+    }
+    const xlsxBytes = buildExtendedMediaXlsx(list);
+    if (xlsxBytes) {
+      files.push({ fileName: "douban-extended-media.xlsx", content: xlsxBytes });
+    }
+    const usedMdPaths = /* @__PURE__ */ new Set();
+    const addObsidianMd = (folder, arr) => {
+      arr.forEach((item, idx) => {
+        const base = normalizeFileBaseName(item.title || `${folder}-${item.subjectId || idx + 1}`, { maxLen: 64 });
+        let rel = `obsidian/${folder}/${base}.md`;
+        if (usedMdPaths.has(rel)) {
+          rel = `obsidian/${folder}/${base}-${item.subjectId || idx + 1}.md`;
+        }
+        usedMdPaths.add(rel);
+        files.push({ fileName: rel, content: buildExtendedObsidianMarkdown(item) });
+      });
+    };
+    addObsidianMd("reviews", reviews);
+    addObsidianMd("games", games);
+    addObsidianMd("dramas", dramas);
+    if (files.length) {
+      const readme = [
+        "\u8C46\u74E3\u6269\u5C55\u54C1\u7C7B\u5907\u4EFD\u8BF4\u660E\uFF08\u957F\u8BC4 / \u6E38\u620F / \u821E\u53F0\u5267\uFF09",
+        `\u751F\u6210\u65E5\u671F\uFF1A${options.datePart || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`,
+        "",
+        `\u7EDF\u8BA1\uFF1A\u957F\u8BC4 ${reviews.length} \u7BC7 | \u6E38\u620F ${games.length} \u6761 | \u821E\u53F0\u5267 ${dramas.length} \u6761`,
+        "",
+        "\u76EE\u5F55\u5305\u542B\uFF1A",
+        "- reviews.csv / games.csv / dramas.csv\uFF1A\u5206\u54C1\u7C7B UTF-8 CSV\uFF08\u53EF\u76F4\u63A5\u5BFC\u5165 Excel / Notion\uFF09",
+        "- douban-extended-media.xlsx\uFF1A\u591A\u5DE5\u4F5C\u8868\u6C47\u603B Excel",
+        "- obsidian/<\u54C1\u7C7B>/*.md\uFF1A\u5E26 YAML Frontmatter \u7684 Obsidian \u72EC\u7ACB\u7B14\u8BB0",
+        ""
+      ].join("\n");
+      files.push({ fileName: "README-extended.txt", content: readme });
+    }
+    return {
+      files,
+      counts: {
+        review: reviews.length,
+        game: games.length,
+        drama: dramas.length,
+        total: reviews.length + games.length + dramas.length
+      }
+    };
+  }
+
+  // src/extension-popup-logic.mjs
+  var EXT_OPEN_PANEL_MESSAGE_TYPE = "DBX_OPEN_PANEL";
+  var POPUP_QUICK_LINKS = Object.freeze([
+    Object.freeze({ id: "mine", label: "\u6211\u7684\u4E3B\u9875", url: "https://www.douban.com/mine/", group: "primary" }),
+    Object.freeze({ id: "book", label: "\u6211\u7684\u8BFB\u4E66", url: "https://book.douban.com/mine", group: "core" }),
+    Object.freeze({ id: "movie", label: "\u6211\u7684\u7535\u5F71", url: "https://movie.douban.com/mine", group: "core" }),
+    Object.freeze({ id: "music", label: "\u6211\u7684\u97F3\u4E50", url: "https://music.douban.com/mine", group: "core" }),
+    Object.freeze({ id: "note", label: "\u6211\u7684\u65E5\u8BB0", url: "https://www.douban.com/mine?status=notes", group: "core" }),
+    Object.freeze({ id: "broadcast", label: "\u6211\u7684\u5E7F\u64AD", url: "https://www.douban.com/mine?status=statuses", group: "core" }),
+    Object.freeze({ id: "review", label: "\u6211\u7684\u957F\u8BC4", url: "https://www.douban.com/mine?status=reviews", group: "extended" }),
+    Object.freeze({ id: "game", label: "\u6211\u7684\u6E38\u620F", url: "https://www.douban.com/mine?status=games", group: "extended" }),
+    Object.freeze({ id: "drama", label: "\u6211\u7684\u821E\u53F0\u5267", url: "https://www.douban.com/mine?status=drama", group: "extended" })
+  ]);
+
   // src/broadcast-parser.mjs
   var BROADCAST_ITEM_SELECTORS = Object.freeze([
     "div.stream-items div.new-status.status-wrapper",
@@ -7981,174 +10965,6 @@ var doubanExporter = (() => {
 - ${problems.join("\n- ")}`);
     return true;
   }
-
-  // src/xlsx-builder.mjs
-  var TEXT_FIELDS = /* @__PURE__ */ new Set([
-    "identifier",
-    "subjectId",
-    "link",
-    "cover",
-    "publishedAt",
-    "markedAt",
-    "dateText",
-    "mediaType",
-    "status",
-    "fetchStatus",
-    "fetchError",
-    "year",
-    "price",
-    "genre",
-    "bodyMarkdown",
-    "bodyText",
-    "rawInfo",
-    "imdb",
-    "broadcastId"
-  ]);
-  var NUMERIC_FIELDS = /* @__PURE__ */ new Set([
-    "doubanRating",
-    "myRating"
-  ]);
-  var WIDE_FIELDS = /* @__PURE__ */ new Set(["title", "comment", "summary", "bodyMarkdown", "repost", "link", "cover"]);
-  var NARROW_FIELDS = /* @__PURE__ */ new Set(["status", "myRating", "doubanRating", "year", "pages", "discCount", "price"]);
-  function escapeXml(text) {
-    return cleanXmlControlChars(
-      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
-    );
-  }
-  function toCellString(value) {
-    if (value === null || value === void 0) return "";
-    return String(value);
-  }
-  function colName(n) {
-    let result = "";
-    let idx = n;
-    while (idx >= 0) {
-      result = String.fromCharCode(65 + idx % 26) + result;
-      idx = Math.floor(idx / 26) - 1;
-    }
-    return result;
-  }
-  function isNumericCell(key, rawValue) {
-    if (TEXT_FIELDS.has(key)) return false;
-    if (NUMERIC_FIELDS.has(key)) {
-      const n = Number(rawValue);
-      return Number.isFinite(n) && String(rawValue).trim() !== "";
-    }
-    return false;
-  }
-  function sanitizeSheetName(rawName, usedNames = /* @__PURE__ */ new Set()) {
-    const cleaned = String(rawName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim();
-    const base = Array.from(cleaned || "Sheet").slice(0, 31).join("") || "Sheet";
-    let candidate = base;
-    let seq = 2;
-    while (usedNames.has(candidate.toLowerCase())) {
-      const suffix = ` (${seq})`;
-      candidate = Array.from(base).slice(0, Math.max(1, 31 - suffix.length)).join("") + suffix;
-      seq += 1;
-    }
-    usedNames.add(candidate.toLowerCase());
-    return candidate;
-  }
-  function buildMultiSheetXlsx(sheets) {
-    const list = Array.isArray(sheets) && sheets.length ? sheets.filter((s) => s && Array.isArray(s.headers) && s.headers.length > 0) : [];
-    if (!list.length) {
-      throw new Error("buildMultiSheetXlsx \u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u542B\u8868\u5934\u7684\u5DE5\u4F5C\u8868");
-    }
-    const sharedStrings = [];
-    const sharedStringIndex = /* @__PURE__ */ new Map();
-    let stringCellRefs = 0;
-    const getStringIndex = (text) => {
-      const cached = sharedStringIndex.get(text);
-      if (cached !== void 0) {
-        stringCellRefs += 1;
-        return cached;
-      }
-      const idx = sharedStrings.length;
-      sharedStrings.push(text);
-      sharedStringIndex.set(text, idx);
-      stringCellRefs += 1;
-      return idx;
-    };
-    const usedSheetNames = /* @__PURE__ */ new Set();
-    const sheetEntries = [];
-    list.forEach((sheet, idx) => {
-      const sheetNum = idx + 1;
-      const sheetName = sanitizeSheetName(sheet.name || `Sheet${sheetNum}`, usedSheetNames);
-      const headers = sheet.headers;
-      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
-      const colKeys = headers.map((h) => h.key);
-      const colLabels = headers.map((h) => h.label);
-      const colCount = colKeys.length;
-      const lastCol = colName(colCount - 1);
-      const lastRow = rows.length + 1;
-      let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
-      for (let ci = 0; ci < colCount; ci++) {
-        const c = ci + 1;
-        const key = colKeys[ci];
-        const width = WIDE_FIELDS.has(key) ? 32 : NARROW_FIELDS.has(key) ? 12 : 20;
-        sheetXml += `<col min="${c}" max="${c}" width="${width}" customWidth="1"/>`;
-      }
-      sheetXml += '</cols><sheetData><row r="1">';
-      for (let ci = 0; ci < colCount; ci++) {
-        const colChar = colName(ci);
-        sheetXml += `<c r="${colChar}1" t="s"><v>${getStringIndex(colLabels[ci])}</v></c>`;
-      }
-      sheetXml += "</row>";
-      rows.forEach((row, ri) => {
-        const r = ri + 2;
-        sheetXml += `<row r="${r}">`;
-        colKeys.forEach((key, ci) => {
-          const colChar = colName(ci);
-          const rawVal = row && row[key] !== void 0 && row[key] !== null ? row[key] : "";
-          if (isNumericCell(key, rawVal)) {
-            sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml(String(rawVal))}</v></c>`;
-          } else {
-            const si = getStringIndex(toCellString(rawVal));
-            sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
-          }
-        });
-        sheetXml += "</row>";
-      });
-      sheetXml += "</sheetData></worksheet>";
-      sheetEntries.push({
-        sheetNum,
-        sheetName,
-        relId: `rId${sheetNum}`,
-        partPath: `xl/worksheets/sheet${sheetNum}.xml`,
-        target: `worksheets/sheet${sheetNum}.xml`,
-        xml: sheetXml
-      });
-    });
-    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
-    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheetEntries.map((s) => `<sheet name="${escapeXml(s.sheetName)}" sheetId="${s.sheetNum}" r:id="${s.relId}"/>`).join("") + "</sheets></workbook>";
-    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheetEntries.map(
-      (s) => `<Override PartName="/${s.partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
-    ).join("") + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
-    const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
-    const sstRelId = `rId${sheetEntries.length + 1}`;
-    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheetEntries.map(
-      (s) => `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.target}"/>`
-    ).join("") + `<Relationship Id="${sstRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
-    const files = [
-      { name: "[Content_Types].xml", content: contentTypesXml2 },
-      { name: "_rels/.rels", content: relsXml },
-      { name: "xl/workbook.xml", content: workbookXml },
-      { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
-      ...sheetEntries.map((s) => ({ name: s.partPath, content: s.xml })),
-      { name: "xl/sharedStrings.xml", content: sstXml }
-    ];
-    return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
-  }
-  function buildXlsx(rows, headers, options = {}) {
-    return buildMultiSheetXlsx([
-      {
-        name: options && options.sheetName || "Sheet1",
-        rows,
-        headers
-      }
-    ]);
-  }
-  var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
   // src/docx-builder.mjs
   var DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -14212,6 +17028,22 @@ ${lines.join("\n")}${plan.warnings.length ? `
         `;
         advancedDetails.querySelector("div").appendChild(migrationWrap);
         const migrationPackInput = migrationWrap.querySelector("#dbx-unified-migration-pack");
+        const htmlGalleryWrap = document.createElement("label");
+        htmlGalleryWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        htmlGalleryWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-html-gallery">
+          <span>\u9644\u5E26\u79BB\u7EBF\u9759\u6001 HTML \u4E66\u5F71\u97F3\u753B\u5ECA\u4E0E\u5E74\u5EA6\u7EDF\u8BA1\u770B\u677F\uFF08<code>douban-archive.html</code> + <code>stats/culture-report.md</code>\uFF09</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(htmlGalleryWrap);
+        const htmlGalleryInput = htmlGalleryWrap.querySelector("#dbx-unified-html-gallery");
+        const extendedMediaWrap = document.createElement("label");
+        extendedMediaWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        extendedMediaWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-extended-media">
+          <span>\u9644\u5E26\u6269\u5C55\u54C1\u7C7B\u6293\u53D6\uFF08\u957F\u8BC4 / \u6E38\u620F / \u821E\u53F0\u5267\uFF0C\u8F93\u51FA\u5230 <code>extended/</code>\uFF09</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(extendedMediaWrap);
+        const extendedMediaInput = extendedMediaWrap.querySelector("#dbx-unified-extended-media");
         const baselineWrap = document.createElement("div");
         baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
         baselineWrap.setAttribute("data-dbx-incremental-wrap", "1");
@@ -14416,6 +17248,8 @@ ${lines.join("\n")}`;
               setPendingBaselineItems(null);
             }
             setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
+            setPendingHtmlGallery(Boolean(htmlGalleryInput && htmlGalleryInput.checked));
+            setPendingExtendedMedia(Boolean(extendedMediaInput && extendedMediaInput.checked));
             resolve({
               include,
               statuses,
@@ -14599,6 +17433,24 @@ ${lines.join("\n")}`;
     function takePendingMigrationPack() {
       const flag = pendingMigrationPack;
       pendingMigrationPack = false;
+      return flag;
+    }
+    let pendingHtmlGallery = false;
+    function setPendingHtmlGallery(enabled) {
+      pendingHtmlGallery = Boolean(enabled);
+    }
+    function takePendingHtmlGallery() {
+      const flag = pendingHtmlGallery;
+      pendingHtmlGallery = false;
+      return flag;
+    }
+    let pendingExtendedMedia = false;
+    function setPendingExtendedMedia(enabled) {
+      pendingExtendedMedia = Boolean(enabled);
+    }
+    function takePendingExtendedMedia() {
+      const flag = pendingExtendedMedia;
+      pendingExtendedMedia = false;
       return flag;
     }
     const PENDING_SCOPE_TTL_MS = 15 * 60 * 1e3;
@@ -15173,6 +18025,71 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             warnings.push(`\u8DE8\u5E73\u53F0\u8FC1\u79FB\u5305\u751F\u6210\u5931\u8D25\uFF1A${String(error?.message || error)}`);
           }
         }
+        const wantHtmlGallery = takePendingHtmlGallery();
+        const wantExtendedMedia = takePendingExtendedMedia();
+        const extItemsCollected = [];
+        if (wantExtendedMedia && people) {
+          try {
+            const extTasks = buildExtendedMediaTasks(people, {
+              includeReviews: true,
+              includeGames: true,
+              includeDramas: true
+            });
+            for (const extTask of extTasks) {
+              try {
+                const htmlText = await fetchWithRetry(extTask.url);
+                const doc = new DOMParser().parseFromString(htmlText, "text/html");
+                const parsed = extTask.media === "review" ? parseReviewListPage(doc, { currentUrl: extTask.url, peopleId: people }) : extTask.media === "game" ? parseGameListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode }) : parseDramaListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode });
+                if (parsed && Array.isArray(parsed.items) && parsed.items.length) {
+                  extItemsCollected.push(...parsed.items);
+                }
+              } catch (extErr) {
+                warnings.push(`\u6269\u5C55\u54C1\u7C7B ${extTask.label} \u6293\u53D6\u8DF3\u8FC7\uFF1A${String(extErr?.message || extErr)}`);
+              }
+            }
+            if (extItemsCollected.length) {
+              const extBundle = buildExtendedMediaBundle(extItemsCollected, { datePart: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) });
+              for (const ef of extBundle.files) {
+                const eName = `${baseName}/extended/${ef.fileName}`;
+                if (!taken.has(eName)) {
+                  taken.add(eName);
+                  entries.push({ name: eName, data: ef.content, kind: "extended" });
+                }
+              }
+            }
+          } catch (error) {
+            warnings.push(`\u6269\u5C55\u54C1\u7C7B\u6253\u5305\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+          }
+        }
+        if (wantHtmlGallery) {
+          try {
+            const allExportItems = [];
+            for (const list of grouped.values()) {
+              if (Array.isArray(list)) allExportItems.push(...list);
+            }
+            if (extItemsCollected.length) {
+              allExportItems.push(...extItemsCollected);
+            }
+            const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+            const gallery = buildHtmlGallery(allExportItems, {
+              ownerName: people || "",
+              generatedAt: todayStr
+            });
+            const galleryName = `${baseName}/${gallery.fileName}`;
+            if (!taken.has(galleryName)) {
+              taken.add(galleryName);
+              entries.push({ name: galleryName, data: gallery.html, kind: "html-gallery" });
+            }
+            const reportMd = generateCultureReportMarkdown(allExportItems, { generatedAt: todayStr });
+            const reportName = `${baseName}/stats/culture-report.md`;
+            if (!taken.has(reportName)) {
+              taken.add(reportName);
+              entries.push({ name: reportName, data: reportMd, kind: "report" });
+            }
+          } catch (error) {
+            warnings.push(`\u79BB\u7EBF HTML \u753B\u5ECA\u751F\u6210\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+          }
+        }
         if (!entries.length) {
           throw new Error("\u6240\u9009\u683C\u5F0F\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6");
         }
@@ -15631,6 +18548,27 @@ start=${currentStart}`
       } finally {
         clearRunControls();
       }
+    }
+    if (typeof chrome !== "undefined" && chrome && chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || message.type !== EXT_OPEN_PANEL_MESSAGE_TYPE) return false;
+        const panel = document.querySelector("[data-dbx-panel]") || document.getElementById("dbx-export-panel") || document.getElementById("douban-exporter-panel") || document.querySelector(".dbx-panel, .douban-export-panel");
+        if (panel) {
+          panel.style.display = "";
+          if (typeof panel.scrollIntoView === "function") {
+            panel.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+          const prevShadow = panel.style.boxShadow;
+          panel.style.boxShadow = "0 0 0 3px #1b7f4b, 0 8px 24px rgba(27,127,75,0.28)";
+          setTimeout(() => {
+            panel.style.boxShadow = prevShadow;
+          }, 1600);
+          sendResponse({ ok: true });
+          return false;
+        }
+        sendResponse({ ok: false, reason: "panel-not-found" });
+        return false;
+      });
     }
     if (isHomepage()) {
       injectHomepageLinks();
