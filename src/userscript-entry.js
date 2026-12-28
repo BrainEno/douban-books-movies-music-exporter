@@ -82,6 +82,7 @@ import {
   decideIncrementalStop,
   mergeBaselineItems,
 } from './incremental-sync.mjs';
+import { buildMigrationBundle } from './migration-adapters.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -4650,6 +4651,14 @@ import {
           </div>
         `;
         const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
+        const migrationWrap = document.createElement("label");
+        migrationWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        migrationWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-migration-pack">
+          <span>附带跨平台迁移包（Letterboxd / Goodreads / NeoDB CSV，打包到 <code>migration/</code>）</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(migrationWrap);
+        const migrationPackInput = migrationWrap.querySelector("#dbx-unified-migration-pack");
 
         // 增量同步：可选导入上次 JSON 备份作为基线，仅存内存（不占用 localStorage 配额）
         const baselineWrap = document.createElement("div");
@@ -4863,6 +4872,7 @@ import {
             } else {
               setPendingBaselineItems(null);
             }
+            setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
             resolve({
               include,
               statuses,
@@ -5048,6 +5058,15 @@ import {
       const items = pendingBaselineItems;
       pendingBaselineItems = null;
       return items;
+    }
+    let pendingMigrationPack = false;
+    function setPendingMigrationPack(enabled) {
+      pendingMigrationPack = Boolean(enabled);
+    }
+    function takePendingMigrationPack() {
+      const flag = pendingMigrationPack;
+      pendingMigrationPack = false;
+      return flag;
     }
     // 只给"刚刚在预览框里点过开始"这一轮用。超过 15 分钟就当没发生过：
     // 用户可能关掉标签页、跳转被拦、或者第二天重新打开豆瓣——那时他要的范围
@@ -5695,6 +5714,25 @@ import {
             }
           } catch (error) {
             warnings.push(`多工作表 Excel 汇总生成失败：${String(error?.message || error)}`);
+          }
+        }
+        // 可选跨平台迁移包（Letterboxd / Goodreads / NeoDB CSV）
+        if (takePendingMigrationPack()) {
+          try {
+            const allExportItems = [];
+            for (const list of grouped.values()) {
+              if (Array.isArray(list)) allExportItems.push(...list);
+            }
+            const migBundle = buildMigrationBundle(allExportItems, { datePart: new Date().toISOString().slice(0, 10) });
+            for (const mf of migBundle.files) {
+              const mName = `${baseName}/migration/${mf.fileName}`;
+              if (!taken.has(mName)) {
+                taken.add(mName);
+                entries.push({ name: mName, data: mf.content, kind: "migration" });
+              }
+            }
+          } catch (error) {
+            warnings.push(`跨平台迁移包生成失败：${String(error?.message || error)}`);
           }
         }
         if (!entries.length) {

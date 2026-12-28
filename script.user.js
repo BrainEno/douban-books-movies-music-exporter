@@ -3083,6 +3083,525 @@ var doubanExporter = (() => {
     return { items: out, stats };
   }
 
+  // src/zip-builder.mjs
+  var crc32Table = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let j = 0; j < 8; j++) {
+        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+      }
+      table[i] = c;
+    }
+    return table;
+  })();
+  function crc32(data) {
+    let crc = 4294967295;
+    for (let i = 0; i < data.length; i++) {
+      crc = crc32Table[(crc ^ data[i]) & 255] ^ crc >>> 8;
+    }
+    return (crc ^ 4294967295) >>> 0;
+  }
+  var XML_ILLEGAL_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+  function cleanXmlControlChars(text) {
+    if (text === null || text === void 0) return "";
+    return String(text).replace(XML_ILLEGAL_CONTROL_RE, "");
+  }
+  function escapeXmlText(text) {
+    return cleanXmlControlChars(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+  }
+  function escapeXmlUrl(url) {
+    return cleanXmlControlChars(String(url || "")).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+  }
+  var DOS_YEAR_MIN = 1980;
+  var DOS_YEAR_MAX = 1980 + 127;
+  var DEFAULT_ZIP_MTIME_ISO = "2020-01-01T00:00:00.000Z";
+  function toTimestamp(value) {
+    if (value === null || value === void 0) return null;
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (value instanceof Date) {
+      const t2 = value.getTime();
+      return Number.isNaN(t2) ? null : t2;
+    }
+    const t = Date.parse(String(value));
+    return Number.isNaN(t) ? null : t;
+  }
+  function encodeDosDateTime(value) {
+    let ts = toTimestamp(value);
+    let clamped = false;
+    if (ts === null) {
+      ts = Date.parse(DEFAULT_ZIP_MTIME_ISO);
+      clamped = true;
+    }
+    const d = new Date(ts);
+    let year = d.getUTCFullYear();
+    let month = d.getUTCMonth() + 1;
+    let day = d.getUTCDate();
+    if (year < DOS_YEAR_MIN || year > DOS_YEAR_MAX) {
+      clamped = true;
+      year = Math.min(Math.max(year, DOS_YEAR_MIN), DOS_YEAR_MAX);
+      month = Math.min(Math.max(month, 1), 12);
+      day = 1;
+    }
+    const dosDate = year - DOS_YEAR_MIN << 9 | month << 5 | day;
+    const second = Math.min(58, Math.floor(d.getUTCSeconds() / 2) * 2);
+    const dosTime = d.getUTCHours() << 11 | d.getUTCMinutes() << 5 | second / 2;
+    return { dosTime, dosDate, clamped };
+  }
+  var ZIP_LIMITS = Object.freeze({
+    maxEntries: 65535,
+    // 中央目录条目数是 16 位
+    maxNameBytes: 65535,
+    // 文件名字段长度是 16 位
+    maxEntryBytes: 4294967295,
+    // 单个入口的压缩/未压缩大小是 32 位
+    maxTotalBytes: 4294967295,
+    // 中央目录偏移量是 32 位
+    maxCentralDirectoryBytes: 4294967295
+  });
+  var NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+  function validateEntryName(name) {
+    if (typeof name !== "string" || name === "") return "\u5165\u53E3\u540D\u4E3A\u7A7A";
+    if (NAME_CONTROL_RE.test(name)) return "\u5165\u53E3\u540D\u542B\u63A7\u5236\u5B57\u7B26";
+    const bytes = utf8Bytes(name).length;
+    if (bytes > ZIP_LIMITS.maxNameBytes) return `\u5165\u53E3\u540D\u8FC7\u957F\uFF08${bytes} \u5B57\u8282 > ${ZIP_LIMITS.maxNameBytes}\uFF09`;
+    if (name.startsWith("/") || name.startsWith("\\")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u662F\u7EDD\u5BF9\u8DEF\u5F84: ${name}`;
+    if (/^[a-zA-Z]:/.test(name)) return `\u5165\u53E3\u540D\u4E0D\u80FD\u5E26\u76D8\u7B26: ${name}`;
+    if (name.includes("\\")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B\u53CD\u659C\u6760\uFF08\u5404\u89E3\u538B\u5668\u8BED\u4E49\u4E0D\u4E00\u81F4\uFF09: ${name}`;
+    if (name.includes(":")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B\u5192\u53F7: ${name}`;
+    if (name.endsWith("/")) return `\u76EE\u5F55\u5165\u53E3\u6682\u4E0D\u652F\u6301\uFF08\u672C\u6A21\u5757\u53EA\u6253\u5305\u6587\u4EF6\uFF09: ${name}`;
+    const segments = name.split("/");
+    for (const seg of segments) {
+      if (seg === "") return `\u5165\u53E3\u540D\u542B\u7A7A\u8DEF\u5F84\u6BB5: ${name}`;
+      if (seg === "." || seg === "..") return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B . \u6216 ..\uFF08\u9632\u6B62\u89E3\u538B\u8D8A\u754C\uFF09: ${name}`;
+    }
+    return null;
+  }
+  function writeU16(buf, off, value) {
+    buf[off] = value & 255;
+    buf[off + 1] = value >>> 8 & 255;
+  }
+  function writeU32(buf, off, value) {
+    buf[off] = value & 255;
+    buf[off + 1] = value >>> 8 & 255;
+    buf[off + 2] = value >>> 16 & 255;
+    buf[off + 3] = value >>> 24 & 255;
+  }
+  var textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  function utf8Bytes(str) {
+    if (textEncoder) return textEncoder.encode(str);
+    const out = [];
+    const s = String(str);
+    for (let i = 0; i < s.length; i++) {
+      let c = s.codePointAt(i);
+      if (c > 65535) i++;
+      if (c < 128) out.push(c);
+      else if (c < 2048) out.push(192 | c >> 6, 128 | c & 63);
+      else if (c < 65536) out.push(224 | c >> 12, 128 | c >> 6 & 63, 128 | c & 63);
+      else out.push(240 | c >> 18, 128 | c >> 12 & 63, 128 | c >> 6 & 63, 128 | c & 63);
+    }
+    return Uint8Array.from(out);
+  }
+  function createZip(files, options = {}) {
+    if (!Array.isArray(files)) throw new TypeError("createZip \u9700\u8981\u4E00\u4E2A\u6587\u4EF6\u6570\u7EC4");
+    const { dosTime, dosDate } = encodeDosDateTime(options.mtime || DEFAULT_ZIP_MTIME_ISO);
+    const prepared = [];
+    const seen = /* @__PURE__ */ new Set();
+    let totalBytes = 0;
+    let centralBytes = 0;
+    for (const file of files) {
+      const rawName = file && file.name;
+      if (typeof rawName !== "string" || rawName === "") {
+        throw new Error(`ZIP \u5165\u53E3\u7F3A\u5C11\u6587\u4EF6\u540D\uFF08\u7B2C ${prepared.length + 1} \u4E2A\uFF09`);
+      }
+      const nameError = validateEntryName(rawName);
+      if (nameError) throw new Error(`ZIP \u5165\u53E3\u975E\u6CD5\uFF1A${nameError}`);
+      if (seen.has(rawName)) throw new Error(`ZIP \u5165\u53E3\u540D\u91CD\u590D\uFF1A${rawName}`);
+      seen.add(rawName);
+      const data = file.data instanceof Uint8Array ? file.data : utf8Bytes(String(file.data == null ? "" : file.data));
+      const nameBytes = utf8Bytes(rawName);
+      if (data.length > ZIP_LIMITS.maxEntryBytes) {
+        throw new Error(`ZIP \u5355\u6587\u4EF6\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650\uFF08${data.length} > ${ZIP_LIMITS.maxEntryBytes}\uFF09\uFF1A${rawName}`);
+      }
+      prepared.push({ rawName, nameBytes, data, fileCrc: crc32(data) });
+      totalBytes += 30 + nameBytes.length + data.length;
+      centralBytes += 46 + nameBytes.length;
+      if (prepared.length > ZIP_LIMITS.maxEntries) {
+        throw new Error(`ZIP \u5165\u53E3\u6570\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 ${ZIP_LIMITS.maxEntries}\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`);
+      }
+    }
+    if (files.length > ZIP_LIMITS.maxEntries) {
+      throw new Error(`ZIP \u5165\u53E3\u6570\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 ${ZIP_LIMITS.maxEntries}\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`);
+    }
+    if (totalBytes + centralBytes + 22 > ZIP_LIMITS.maxTotalBytes) {
+      throw new Error(
+        `ZIP \u5305\u603B\u5927\u5C0F\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 4GB\uFF08\u7EA6 ${(totalBytes / 1024 / 1024).toFixed(0)}MB\uFF09\uFF0C\u8BF7\u5206\u6279\u5BFC\u51FA\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`
+      );
+    }
+    if (centralBytes > ZIP_LIMITS.maxCentralDirectoryBytes) {
+      throw new Error("ZIP \u4E2D\u592E\u76EE\u5F55\u8D85\u8FC7 4GB\uFF0C\u65E0\u6CD5\u5199\u5165\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09");
+    }
+    const entries = [];
+    let offset = 0;
+    for (const { rawName, nameBytes, data, fileCrc } of prepared) {
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      let lv = 0;
+      localHeader[lv++] = 80;
+      localHeader[lv++] = 75;
+      localHeader[lv++] = 3;
+      localHeader[lv++] = 4;
+      writeU16(localHeader, lv, 20);
+      lv += 2;
+      writeU16(localHeader, lv, 2048);
+      lv += 2;
+      writeU16(localHeader, lv, 0);
+      lv += 2;
+      writeU16(localHeader, lv, dosTime);
+      lv += 2;
+      writeU16(localHeader, lv, dosDate);
+      lv += 2;
+      writeU32(localHeader, lv, fileCrc);
+      lv += 4;
+      writeU32(localHeader, lv, data.length);
+      lv += 4;
+      writeU32(localHeader, lv, data.length);
+      lv += 4;
+      writeU16(localHeader, lv, nameBytes.length);
+      lv += 2;
+      writeU16(localHeader, lv, 0);
+      lv += 2;
+      localHeader.set(nameBytes, lv);
+      const cdEntry = new Uint8Array(46 + nameBytes.length);
+      let cv = 0;
+      cdEntry[cv++] = 80;
+      cdEntry[cv++] = 75;
+      cdEntry[cv++] = 1;
+      cdEntry[cv++] = 2;
+      writeU16(cdEntry, cv, 20);
+      cv += 2;
+      writeU16(cdEntry, cv, 20);
+      cv += 2;
+      writeU16(cdEntry, cv, 2048);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, dosTime);
+      cv += 2;
+      writeU16(cdEntry, cv, dosDate);
+      cv += 2;
+      writeU32(cdEntry, cv, fileCrc);
+      cv += 4;
+      writeU32(cdEntry, cv, data.length);
+      cv += 4;
+      writeU32(cdEntry, cv, data.length);
+      cv += 4;
+      writeU16(cdEntry, cv, nameBytes.length);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU16(cdEntry, cv, 0);
+      cv += 2;
+      writeU32(cdEntry, cv, 0);
+      cv += 4;
+      writeU32(cdEntry, cv, offset);
+      cv += 4;
+      cdEntry.set(nameBytes, cv);
+      entries.push({ localHeader, data, cdEntry });
+      offset += localHeader.length + data.length;
+    }
+    let cdTotalSize = 0;
+    for (const e of entries) cdTotalSize += e.cdEntry.length;
+    const cdStart = offset;
+    if (cdStart > ZIP_LIMITS.maxTotalBytes) {
+      throw new Error("ZIP \u4E2D\u592E\u76EE\u5F55\u504F\u79FB\u91CF\u8D85\u51FA 32 \u4F4D\u8303\u56F4\uFF0C\u62D2\u7EDD\u5199\u51FA\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09");
+    }
+    const eocd = new Uint8Array(22);
+    let ev = 0;
+    eocd[ev++] = 80;
+    eocd[ev++] = 75;
+    eocd[ev++] = 5;
+    eocd[ev++] = 6;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    writeU16(eocd, ev, entries.length);
+    ev += 2;
+    writeU16(eocd, ev, entries.length);
+    ev += 2;
+    writeU32(eocd, ev, cdTotalSize);
+    ev += 4;
+    writeU32(eocd, ev, cdStart);
+    ev += 4;
+    writeU16(eocd, ev, 0);
+    ev += 2;
+    const zipBytes = new Uint8Array(cdStart + cdTotalSize + eocd.length);
+    let pos = 0;
+    for (const e of entries) {
+      zipBytes.set(e.localHeader, pos);
+      pos += e.localHeader.length;
+      zipBytes.set(e.data, pos);
+      pos += e.data.length;
+    }
+    for (const e of entries) {
+      zipBytes.set(e.cdEntry, pos);
+      pos += e.cdEntry.length;
+    }
+    zipBytes.set(eocd, pos);
+    return zipBytes;
+  }
+
+  // src/migration-adapters.mjs
+  var LETTERBOXD_HEADERS = Object.freeze([
+    "Title",
+    "Year",
+    "Rating",
+    "WatchedDate",
+    "Review",
+    "Tags",
+    "Rewatch",
+    "imdbID"
+  ]);
+  var GOODREADS_HEADERS = Object.freeze([
+    "Title",
+    "Author",
+    "ISBN",
+    "ISBN13",
+    "My Rating",
+    "Average Rating",
+    "Publisher",
+    "Binding",
+    "Number of Pages",
+    "Year Published",
+    "Date Read",
+    "Bookshelves",
+    "Exclusive Shelf",
+    "My Review"
+  ]);
+  var NEODB_HEADERS = Object.freeze([
+    "media_type",
+    "title",
+    "year",
+    "status",
+    "rating",
+    "marked_at",
+    "comment",
+    "tags",
+    "visibility",
+    "douban_url",
+    "isbn",
+    "imdb"
+  ]);
+  function toIsoDate(value) {
+    const text = String(value ?? "").trim();
+    if (!text) return "";
+    const m = text.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/);
+    if (!m) return "";
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (year < 1e3 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return "";
+    return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+  function extractYear(item) {
+    const raw = String(item && (item.year || item.dateText) || "").trim();
+    const m = raw.match(/\b(1\d{3}|20\d{2}|2100)\b/);
+    return m ? m[1] : "";
+  }
+  function normalizeRating5(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0 || num > 5) return "";
+    return String(num);
+  }
+  function scaleRating10To5(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0 || num > 10) return "";
+    return (num / 2).toFixed(2);
+  }
+  function extractIsbnPair(item) {
+    const raw = String(item && (item.isbn || item.identifier) || "").toUpperCase().replace(/[^0-9X]/g, "");
+    if (raw.length === 13 && /^(978|979)/.test(raw)) {
+      return { isbn10: "", isbn13: raw };
+    }
+    if (raw.length === 10) {
+      return { isbn10: raw, isbn13: "" };
+    }
+    return { isbn10: "", isbn13: "" };
+  }
+  function normalizeTagsArray(item) {
+    if (!item || !Array.isArray(item.tags)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const t of item.tags) {
+      const clean = String(t ?? "").trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+  function mapGoodreadsShelf(status) {
+    const s = String(status ?? "").trim().toLowerCase();
+    if (s === "\u8BFB\u8FC7" || s === "collect" || s === "read") return "read";
+    if (s === "\u5728\u8BFB" || s === "do" || s === "currently-reading" || s === "reading") return "currently-reading";
+    if (s === "\u60F3\u8BFB" || s === "wish" || s === "to-read" || s === "toread") return "to-read";
+    return "read";
+  }
+  function mapNeoDbStatus(status) {
+    const s = String(status ?? "").trim().toLowerCase();
+    if (["\u8BFB\u8FC7", "\u770B\u8FC7", "\u542C\u8FC7", "collect", "complete", "done", "finished"].includes(s)) return "complete";
+    if (["\u5728\u8BFB", "\u5728\u770B", "\u5728\u542C", "do", "progress", "doing", "reading", "watching", "listening"].includes(s)) return "progress";
+    if (["\u60F3\u8BFB", "\u60F3\u770B", "\u60F3\u542C", "wish", "wishlist", "want", "to-read"].includes(s)) return "wishlist";
+    return "";
+  }
+  function rowsToCsv(headers, rows) {
+    const lines = [headers.map(escapeCsvValue).join(",")];
+    for (const row of rows) {
+      lines.push(row.map(escapeCsvValue).join(","));
+    }
+    return `\uFEFF${lines.join("\r\n")}`;
+  }
+  function buildLetterboxdCsv(items) {
+    const movies = (Array.isArray(items) ? items : []).filter((i) => resolveItemMediaType(i) === "movie");
+    const rows = movies.map((item) => {
+      const tags = normalizeTagsArray(item).join(", ");
+      const imdb = String(item.imdb || "").trim();
+      return [
+        String(item.title || "").trim(),
+        extractYear(item),
+        normalizeRating5(item.myRating),
+        toIsoDate(item.markedAt),
+        String(item.comment || "").trim(),
+        tags,
+        "false",
+        /^tt\d+$/i.test(imdb) ? imdb : ""
+      ];
+    });
+    return {
+      csv: rowsToCsv(LETTERBOXD_HEADERS, rows),
+      count: rows.length
+    };
+  }
+  function buildGoodreadsCsv(items) {
+    const books = (Array.isArray(items) ? items : []).filter((i) => resolveItemMediaType(i) === "book");
+    const rows = books.map((item) => {
+      const { isbn10, isbn13 } = extractIsbnPair(item);
+      const author = String(item.author || item.creators || "").trim();
+      const shelf = mapGoodreadsShelf(item.status);
+      const tags = normalizeTagsArray(item);
+      const bookshelves = tags.join(", ");
+      const pages = String(item.pages || "").replace(/[^\d]/g, "");
+      return [
+        String(item.title || "").trim(),
+        author,
+        isbn10,
+        isbn13,
+        normalizeRating5(item.myRating),
+        scaleRating10To5(item.doubanRating),
+        String(item.publisherOrStudio || item.publisher || "").trim(),
+        String(item.binding || "").trim(),
+        pages,
+        extractYear(item),
+        shelf === "read" ? toIsoDate(item.markedAt) : "",
+        bookshelves,
+        shelf,
+        String(item.comment || "").trim()
+      ];
+    });
+    return {
+      csv: rowsToCsv(GOODREADS_HEADERS, rows),
+      count: rows.length
+    };
+  }
+  function buildNeoDbCsv(items) {
+    const supported = /* @__PURE__ */ new Set(["book", "movie", "music"]);
+    const targets = (Array.isArray(items) ? items : []).filter((i) => supported.has(resolveItemMediaType(i)));
+    const rows = targets.map((item) => {
+      const media = resolveItemMediaType(item);
+      const { isbn10, isbn13 } = extractIsbnPair(item);
+      const imdb = String(item.imdb || "").trim();
+      return [
+        media,
+        String(item.title || "").trim(),
+        extractYear(item),
+        mapNeoDbStatus(item.status),
+        normalizeRating5(item.myRating),
+        toIsoDate(item.markedAt),
+        String(item.comment || "").trim(),
+        normalizeTagsArray(item).join(" / "),
+        String(item.visibility || "").trim(),
+        String(item.link || "").trim(),
+        isbn13 || isbn10,
+        /^tt\d+$/i.test(imdb) ? imdb : ""
+      ];
+    });
+    return {
+      csv: rowsToCsv(NEODB_HEADERS, rows),
+      count: rows.length
+    };
+  }
+  function buildMigrationBundle(items, options = {}) {
+    const files = [];
+    const lb = buildLetterboxdCsv(items);
+    const gr = buildGoodreadsCsv(items);
+    const nd = buildNeoDbCsv(items);
+    if (lb.count > 0) {
+      files.push({
+        fileName: "letterboxd-movies.csv",
+        content: lb.csv,
+        mimeType: "text/csv;charset=utf-8;"
+      });
+    }
+    if (gr.count > 0) {
+      files.push({
+        fileName: "goodreads-books.csv",
+        content: gr.csv,
+        mimeType: "text/csv;charset=utf-8;"
+      });
+    }
+    if (nd.count > 0) {
+      files.push({
+        fileName: "neodb-migration.csv",
+        content: nd.csv,
+        mimeType: "text/csv;charset=utf-8;"
+      });
+    }
+    const dateLabel = options.datePart || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const readme = [
+      `\u8C46\u74E3\u8DE8\u5E73\u53F0\u8FC1\u79FB\u5BFC\u51FA\u5305\uFF08\u751F\u6210\u65E5\u671F\uFF1A${dateLabel}\uFF09`,
+      "",
+      "\u5305\u542B\u6587\u4EF6\u4E0E\u7EDF\u8BA1\uFF1A",
+      `- letterboxd-movies.csv\uFF1A${lb.count} \u90E8\u7535\u5F71\uFF08\u9002\u7528\u4E8E Letterboxd -> Settings -> Import & Export\uFF09`,
+      `- goodreads-books.csv\uFF1A${gr.count} \u672C\u4E66\u7C4D\uFF08\u9002\u7528\u4E8E Goodreads -> My Books -> Import and export\uFF09`,
+      `- neodb-migration.csv\uFF1A${nd.count} \u6761\u4E66\u5F71\u97F3\u8BB0\u5F55\uFF08\u542B\u8C46\u74E3\u539F\u94FE\u3001\u8BC4\u5206\u3001\u72B6\u6001\u3001\u6807\u7B7E\u4E0E\u53EF\u89C1\u6027\uFF0C\u9002\u7528\u4E8E NeoDB \u6216\u81EA\u5EFA\u8FC1\u79FB\u811A\u672C\uFF09`,
+      "",
+      "\u8BF4\u660E\uFF1A",
+      "- \u6240\u6709 CSV \u5747\u4F7F\u7528 UTF-8 BOM \u7F16\u7801\uFF0C\u5E76\u542F\u7528\u7535\u5B50\u8868\u683C\u516C\u5F0F\u6CE8\u5165\u9632\u62A4\u3002",
+      "- \u65E5\u671F\u5DF2\u7EDF\u4E00\u5F52\u4E00\u4E3A YYYY-MM-DD\uFF1BGoodreads \u7684 Average Rating \u5DF2\u6309 10 \u5206\u5236 -> 5 \u5206\u5236\u6BD4\u4F8B\u6362\u7B97\u3002"
+    ].join("\n");
+    files.push({
+      fileName: "README-migration.txt",
+      content: readme,
+      mimeType: "text/plain;charset=utf-8;"
+    });
+    return {
+      files,
+      stats: {
+        letterboxd: lb.count,
+        goodreads: gr.count,
+        neodb: nd.count
+      }
+    };
+  }
+
   // src/broadcast-parser.mjs
   var BROADCAST_ITEM_SELECTORS = Object.freeze([
     "div.stream-items div.new-status.status-wrapper",
@@ -5040,278 +5559,6 @@ var doubanExporter = (() => {
     if (row.stale) bits.push("\u8D85\u8FC7 7 \u5929");
     bits.push(`${mb} KB`);
     return bits.join(" \xB7 ");
-  }
-
-  // src/zip-builder.mjs
-  var crc32Table = (() => {
-    const table = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let j = 0; j < 8; j++) {
-        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
-      }
-      table[i] = c;
-    }
-    return table;
-  })();
-  function crc32(data) {
-    let crc = 4294967295;
-    for (let i = 0; i < data.length; i++) {
-      crc = crc32Table[(crc ^ data[i]) & 255] ^ crc >>> 8;
-    }
-    return (crc ^ 4294967295) >>> 0;
-  }
-  var XML_ILLEGAL_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-  function cleanXmlControlChars(text) {
-    if (text === null || text === void 0) return "";
-    return String(text).replace(XML_ILLEGAL_CONTROL_RE, "");
-  }
-  function escapeXmlText(text) {
-    return cleanXmlControlChars(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-  }
-  function escapeXmlUrl(url) {
-    return cleanXmlControlChars(String(url || "")).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-  }
-  var DOS_YEAR_MIN = 1980;
-  var DOS_YEAR_MAX = 1980 + 127;
-  var DEFAULT_ZIP_MTIME_ISO = "2020-01-01T00:00:00.000Z";
-  function toTimestamp(value) {
-    if (value === null || value === void 0) return null;
-    if (typeof value === "number") return Number.isFinite(value) ? value : null;
-    if (value instanceof Date) {
-      const t2 = value.getTime();
-      return Number.isNaN(t2) ? null : t2;
-    }
-    const t = Date.parse(String(value));
-    return Number.isNaN(t) ? null : t;
-  }
-  function encodeDosDateTime(value) {
-    let ts = toTimestamp(value);
-    let clamped = false;
-    if (ts === null) {
-      ts = Date.parse(DEFAULT_ZIP_MTIME_ISO);
-      clamped = true;
-    }
-    const d = new Date(ts);
-    let year = d.getUTCFullYear();
-    let month = d.getUTCMonth() + 1;
-    let day = d.getUTCDate();
-    if (year < DOS_YEAR_MIN || year > DOS_YEAR_MAX) {
-      clamped = true;
-      year = Math.min(Math.max(year, DOS_YEAR_MIN), DOS_YEAR_MAX);
-      month = Math.min(Math.max(month, 1), 12);
-      day = 1;
-    }
-    const dosDate = year - DOS_YEAR_MIN << 9 | month << 5 | day;
-    const second = Math.min(58, Math.floor(d.getUTCSeconds() / 2) * 2);
-    const dosTime = d.getUTCHours() << 11 | d.getUTCMinutes() << 5 | second / 2;
-    return { dosTime, dosDate, clamped };
-  }
-  var ZIP_LIMITS = Object.freeze({
-    maxEntries: 65535,
-    // 中央目录条目数是 16 位
-    maxNameBytes: 65535,
-    // 文件名字段长度是 16 位
-    maxEntryBytes: 4294967295,
-    // 单个入口的压缩/未压缩大小是 32 位
-    maxTotalBytes: 4294967295,
-    // 中央目录偏移量是 32 位
-    maxCentralDirectoryBytes: 4294967295
-  });
-  var NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/;
-  function validateEntryName(name) {
-    if (typeof name !== "string" || name === "") return "\u5165\u53E3\u540D\u4E3A\u7A7A";
-    if (NAME_CONTROL_RE.test(name)) return "\u5165\u53E3\u540D\u542B\u63A7\u5236\u5B57\u7B26";
-    const bytes = utf8Bytes(name).length;
-    if (bytes > ZIP_LIMITS.maxNameBytes) return `\u5165\u53E3\u540D\u8FC7\u957F\uFF08${bytes} \u5B57\u8282 > ${ZIP_LIMITS.maxNameBytes}\uFF09`;
-    if (name.startsWith("/") || name.startsWith("\\")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u662F\u7EDD\u5BF9\u8DEF\u5F84: ${name}`;
-    if (/^[a-zA-Z]:/.test(name)) return `\u5165\u53E3\u540D\u4E0D\u80FD\u5E26\u76D8\u7B26: ${name}`;
-    if (name.includes("\\")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B\u53CD\u659C\u6760\uFF08\u5404\u89E3\u538B\u5668\u8BED\u4E49\u4E0D\u4E00\u81F4\uFF09: ${name}`;
-    if (name.includes(":")) return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B\u5192\u53F7: ${name}`;
-    if (name.endsWith("/")) return `\u76EE\u5F55\u5165\u53E3\u6682\u4E0D\u652F\u6301\uFF08\u672C\u6A21\u5757\u53EA\u6253\u5305\u6587\u4EF6\uFF09: ${name}`;
-    const segments = name.split("/");
-    for (const seg of segments) {
-      if (seg === "") return `\u5165\u53E3\u540D\u542B\u7A7A\u8DEF\u5F84\u6BB5: ${name}`;
-      if (seg === "." || seg === "..") return `\u5165\u53E3\u540D\u4E0D\u80FD\u542B . \u6216 ..\uFF08\u9632\u6B62\u89E3\u538B\u8D8A\u754C\uFF09: ${name}`;
-    }
-    return null;
-  }
-  function writeU16(buf, off, value) {
-    buf[off] = value & 255;
-    buf[off + 1] = value >>> 8 & 255;
-  }
-  function writeU32(buf, off, value) {
-    buf[off] = value & 255;
-    buf[off + 1] = value >>> 8 & 255;
-    buf[off + 2] = value >>> 16 & 255;
-    buf[off + 3] = value >>> 24 & 255;
-  }
-  var textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
-  function utf8Bytes(str) {
-    if (textEncoder) return textEncoder.encode(str);
-    const out = [];
-    const s = String(str);
-    for (let i = 0; i < s.length; i++) {
-      let c = s.codePointAt(i);
-      if (c > 65535) i++;
-      if (c < 128) out.push(c);
-      else if (c < 2048) out.push(192 | c >> 6, 128 | c & 63);
-      else if (c < 65536) out.push(224 | c >> 12, 128 | c >> 6 & 63, 128 | c & 63);
-      else out.push(240 | c >> 18, 128 | c >> 12 & 63, 128 | c >> 6 & 63, 128 | c & 63);
-    }
-    return Uint8Array.from(out);
-  }
-  function createZip(files, options = {}) {
-    if (!Array.isArray(files)) throw new TypeError("createZip \u9700\u8981\u4E00\u4E2A\u6587\u4EF6\u6570\u7EC4");
-    const { dosTime, dosDate } = encodeDosDateTime(options.mtime || DEFAULT_ZIP_MTIME_ISO);
-    const prepared = [];
-    const seen = /* @__PURE__ */ new Set();
-    let totalBytes = 0;
-    let centralBytes = 0;
-    for (const file of files) {
-      const rawName = file && file.name;
-      if (typeof rawName !== "string" || rawName === "") {
-        throw new Error(`ZIP \u5165\u53E3\u7F3A\u5C11\u6587\u4EF6\u540D\uFF08\u7B2C ${prepared.length + 1} \u4E2A\uFF09`);
-      }
-      const nameError = validateEntryName(rawName);
-      if (nameError) throw new Error(`ZIP \u5165\u53E3\u975E\u6CD5\uFF1A${nameError}`);
-      if (seen.has(rawName)) throw new Error(`ZIP \u5165\u53E3\u540D\u91CD\u590D\uFF1A${rawName}`);
-      seen.add(rawName);
-      const data = file.data instanceof Uint8Array ? file.data : utf8Bytes(String(file.data == null ? "" : file.data));
-      const nameBytes = utf8Bytes(rawName);
-      if (data.length > ZIP_LIMITS.maxEntryBytes) {
-        throw new Error(`ZIP \u5355\u6587\u4EF6\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650\uFF08${data.length} > ${ZIP_LIMITS.maxEntryBytes}\uFF09\uFF1A${rawName}`);
-      }
-      prepared.push({ rawName, nameBytes, data, fileCrc: crc32(data) });
-      totalBytes += 30 + nameBytes.length + data.length;
-      centralBytes += 46 + nameBytes.length;
-      if (prepared.length > ZIP_LIMITS.maxEntries) {
-        throw new Error(`ZIP \u5165\u53E3\u6570\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 ${ZIP_LIMITS.maxEntries}\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`);
-      }
-    }
-    if (files.length > ZIP_LIMITS.maxEntries) {
-      throw new Error(`ZIP \u5165\u53E3\u6570\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 ${ZIP_LIMITS.maxEntries}\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`);
-    }
-    if (totalBytes + centralBytes + 22 > ZIP_LIMITS.maxTotalBytes) {
-      throw new Error(
-        `ZIP \u5305\u603B\u5927\u5C0F\u8D85\u8FC7\u4F20\u7EDF ZIP \u4E0A\u9650 4GB\uFF08\u7EA6 ${(totalBytes / 1024 / 1024).toFixed(0)}MB\uFF09\uFF0C\u8BF7\u5206\u6279\u5BFC\u51FA\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09`
-      );
-    }
-    if (centralBytes > ZIP_LIMITS.maxCentralDirectoryBytes) {
-      throw new Error("ZIP \u4E2D\u592E\u76EE\u5F55\u8D85\u8FC7 4GB\uFF0C\u65E0\u6CD5\u5199\u5165\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09");
-    }
-    const entries = [];
-    let offset = 0;
-    for (const { rawName, nameBytes, data, fileCrc } of prepared) {
-      const localHeader = new Uint8Array(30 + nameBytes.length);
-      let lv = 0;
-      localHeader[lv++] = 80;
-      localHeader[lv++] = 75;
-      localHeader[lv++] = 3;
-      localHeader[lv++] = 4;
-      writeU16(localHeader, lv, 20);
-      lv += 2;
-      writeU16(localHeader, lv, 2048);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      writeU16(localHeader, lv, dosTime);
-      lv += 2;
-      writeU16(localHeader, lv, dosDate);
-      lv += 2;
-      writeU32(localHeader, lv, fileCrc);
-      lv += 4;
-      writeU32(localHeader, lv, data.length);
-      lv += 4;
-      writeU32(localHeader, lv, data.length);
-      lv += 4;
-      writeU16(localHeader, lv, nameBytes.length);
-      lv += 2;
-      writeU16(localHeader, lv, 0);
-      lv += 2;
-      localHeader.set(nameBytes, lv);
-      const cdEntry = new Uint8Array(46 + nameBytes.length);
-      let cv = 0;
-      cdEntry[cv++] = 80;
-      cdEntry[cv++] = 75;
-      cdEntry[cv++] = 1;
-      cdEntry[cv++] = 2;
-      writeU16(cdEntry, cv, 20);
-      cv += 2;
-      writeU16(cdEntry, cv, 20);
-      cv += 2;
-      writeU16(cdEntry, cv, 2048);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, dosTime);
-      cv += 2;
-      writeU16(cdEntry, cv, dosDate);
-      cv += 2;
-      writeU32(cdEntry, cv, fileCrc);
-      cv += 4;
-      writeU32(cdEntry, cv, data.length);
-      cv += 4;
-      writeU32(cdEntry, cv, data.length);
-      cv += 4;
-      writeU16(cdEntry, cv, nameBytes.length);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU16(cdEntry, cv, 0);
-      cv += 2;
-      writeU32(cdEntry, cv, 0);
-      cv += 4;
-      writeU32(cdEntry, cv, offset);
-      cv += 4;
-      cdEntry.set(nameBytes, cv);
-      entries.push({ localHeader, data, cdEntry });
-      offset += localHeader.length + data.length;
-    }
-    let cdTotalSize = 0;
-    for (const e of entries) cdTotalSize += e.cdEntry.length;
-    const cdStart = offset;
-    if (cdStart > ZIP_LIMITS.maxTotalBytes) {
-      throw new Error("ZIP \u4E2D\u592E\u76EE\u5F55\u504F\u79FB\u91CF\u8D85\u51FA 32 \u4F4D\u8303\u56F4\uFF0C\u62D2\u7EDD\u5199\u51FA\uFF08\u672C\u9879\u76EE\u4E0D\u5199 ZIP64\uFF09");
-    }
-    const eocd = new Uint8Array(22);
-    let ev = 0;
-    eocd[ev++] = 80;
-    eocd[ev++] = 75;
-    eocd[ev++] = 5;
-    eocd[ev++] = 6;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    writeU16(eocd, ev, entries.length);
-    ev += 2;
-    writeU16(eocd, ev, entries.length);
-    ev += 2;
-    writeU32(eocd, ev, cdTotalSize);
-    ev += 4;
-    writeU32(eocd, ev, cdStart);
-    ev += 4;
-    writeU16(eocd, ev, 0);
-    ev += 2;
-    const zipBytes = new Uint8Array(cdStart + cdTotalSize + eocd.length);
-    let pos = 0;
-    for (const e of entries) {
-      zipBytes.set(e.localHeader, pos);
-      pos += e.localHeader.length;
-      zipBytes.set(e.data, pos);
-      pos += e.data.length;
-    }
-    for (const e of entries) {
-      zipBytes.set(e.cdEntry, pos);
-      pos += e.cdEntry.length;
-    }
-    zipBytes.set(eocd, pos);
-    return zipBytes;
   }
 
   // src/entry-backup-helpers.mjs
@@ -13957,6 +14204,14 @@ ${lines.join("\n")}${plan.warnings.length ? `
           </div>
         `;
         const legacyHeadersInput = advancedDetails.querySelector("#dbx-unified-legacy-headers");
+        const migrationWrap = document.createElement("label");
+        migrationWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        migrationWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-migration-pack">
+          <span>\u9644\u5E26\u8DE8\u5E73\u53F0\u8FC1\u79FB\u5305\uFF08Letterboxd / Goodreads / NeoDB CSV\uFF0C\u6253\u5305\u5230 <code>migration/</code>\uFF09</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(migrationWrap);
+        const migrationPackInput = migrationWrap.querySelector("#dbx-unified-migration-pack");
         const baselineWrap = document.createElement("div");
         baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
         baselineWrap.setAttribute("data-dbx-incremental-wrap", "1");
@@ -14160,6 +14415,7 @@ ${lines.join("\n")}`;
             } else {
               setPendingBaselineItems(null);
             }
+            setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
             resolve({
               include,
               statuses,
@@ -14335,6 +14591,15 @@ ${lines.join("\n")}`;
       const items = pendingBaselineItems;
       pendingBaselineItems = null;
       return items;
+    }
+    let pendingMigrationPack = false;
+    function setPendingMigrationPack(enabled) {
+      pendingMigrationPack = Boolean(enabled);
+    }
+    function takePendingMigrationPack() {
+      const flag = pendingMigrationPack;
+      pendingMigrationPack = false;
+      return flag;
     }
     const PENDING_SCOPE_TTL_MS = 15 * 60 * 1e3;
     function savePendingBackupScope(scope) {
@@ -14888,6 +15153,24 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
             }
           } catch (error) {
             warnings.push(`\u591A\u5DE5\u4F5C\u8868 Excel \u6C47\u603B\u751F\u6210\u5931\u8D25\uFF1A${String(error?.message || error)}`);
+          }
+        }
+        if (takePendingMigrationPack()) {
+          try {
+            const allExportItems = [];
+            for (const list of grouped.values()) {
+              if (Array.isArray(list)) allExportItems.push(...list);
+            }
+            const migBundle = buildMigrationBundle(allExportItems, { datePart: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) });
+            for (const mf of migBundle.files) {
+              const mName = `${baseName}/migration/${mf.fileName}`;
+              if (!taken.has(mName)) {
+                taken.add(mName);
+                entries.push({ name: mName, data: mf.content, kind: "migration" });
+              }
+            }
+          } catch (error) {
+            warnings.push(`\u8DE8\u5E73\u53F0\u8FC1\u79FB\u5305\u751F\u6210\u5931\u8D25\uFF1A${String(error?.message || error)}`);
           }
         }
         if (!entries.length) {
