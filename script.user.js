@@ -497,6 +497,35 @@ var doubanExporter = (() => {
       source: "fallback"
     };
   }
+  function extractListItemTags(container) {
+    if (!container || typeof container.querySelector !== "function") return [];
+    const tagsEl = container.querySelector(".tags");
+    if (!tagsEl) return [];
+    const rawText = cleanDoubanText(tagsEl.textContent || "");
+    if (!rawText) return [];
+    const stripped = rawText.replace(/^标签\s*[:：]\s*/i, "").trim();
+    if (!stripped) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const result = [];
+    for (const part of stripped.split(/[\s,，、/]+/)) {
+      const tag = cleanDoubanText(part);
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      result.push(tag);
+    }
+    return result;
+  }
+  function extractListItemVisibility(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return "";
+    const metaNodes = container.querySelectorAll(".date, .opt, .pl, .item-status, .private, .is-private");
+    for (const el of metaNodes) {
+      if (!el) continue;
+      const text = cleanDoubanText(el.textContent || "");
+      if (!text) continue;
+      if (/仅自己可见|仅自己|私密/.test(text)) return "private";
+    }
+    return "";
+  }
 
   // src/export-pure.mjs
   var FORMULA_PREFIXES = ["=", "+", "-", "@"];
@@ -1132,6 +1161,7 @@ var doubanExporter = (() => {
       { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
       { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
       { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "tags", label: "\u6807\u7B7E", spreadsheetKey: "tags" },
       { id: "publisherOrStudio", label: "\u51FA\u7248\u793E", spreadsheetKey: "publisherOrStudio" },
       { id: "dateText", label: "\u51FA\u7248\u65E5\u671F", spreadsheetKey: "dateText" },
       { id: "year", label: "\u51FA\u7248\u5E74\u4EFD", spreadsheetKey: "year" },
@@ -1143,6 +1173,7 @@ var doubanExporter = (() => {
       { id: "series", label: "\u4E1B\u4E66", spreadsheetKey: "series" },
       { id: "edition", label: "\u7248\u6B21", spreadsheetKey: "edition" },
       { id: "summary", label: "\u5185\u5BB9\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "visibility", label: "\u53EF\u89C1\u6027", spreadsheetKey: "visibility" },
       { id: "cover", label: "\u5C01\u9762\u94FE\u63A5", spreadsheetKey: "cover" },
       { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
       ...TABLE_TECHNICAL_COLUMNS
@@ -1157,6 +1188,7 @@ var doubanExporter = (() => {
       { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
       { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
       { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "tags", label: "\u6807\u7B7E", spreadsheetKey: "tags" },
       { id: "genre", label: "\u7C7B\u578B", spreadsheetKey: "genre" },
       { id: "countryOrRegion", label: "\u5236\u7247\u56FD\u5BB6/\u5730\u533A", spreadsheetKey: "countryOrRegion" },
       { id: "language", label: "\u8BED\u8A00", spreadsheetKey: "language" },
@@ -1164,6 +1196,7 @@ var doubanExporter = (() => {
       { id: "year", label: "\u4E0A\u6620\u5E74\u4EFD", spreadsheetKey: "year" },
       { id: "imdb", label: "IMDb", spreadsheetKey: "imdb" },
       { id: "summary", label: "\u5267\u60C5\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "visibility", label: "\u53EF\u89C1\u6027", spreadsheetKey: "visibility" },
       { id: "cover", label: "\u6D77\u62A5\u94FE\u63A5", spreadsheetKey: "cover" },
       { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
       ...TABLE_TECHNICAL_COLUMNS
@@ -1176,6 +1209,7 @@ var doubanExporter = (() => {
       { id: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206", spreadsheetKey: "doubanRating" },
       { id: "markedAt", label: "\u6807\u8BB0\u65E5\u671F", spreadsheetKey: "markedAt" },
       { id: "comment", label: "\u7B80\u8BC4", spreadsheetKey: "comment" },
+      { id: "tags", label: "\u6807\u7B7E", spreadsheetKey: "tags" },
       { id: "genre", label: "\u6D41\u6D3E", spreadsheetKey: "genre" },
       { id: "publisherOrStudio", label: "\u53D1\u884C\u5382\u724C", spreadsheetKey: "publisherOrStudio" },
       { id: "dateText", label: "\u53D1\u884C\u65E5\u671F", spreadsheetKey: "dateText" },
@@ -1186,6 +1220,7 @@ var doubanExporter = (() => {
       { id: "price", label: "\u5B9A\u4EF7", spreadsheetKey: "price" },
       { id: "countryOrRegion", label: "\u5531\u7247\u5730\u533A", spreadsheetKey: "countryOrRegion" },
       { id: "summary", label: "\u4E13\u8F91\u7B80\u4ECB", spreadsheetKey: "summary" },
+      { id: "visibility", label: "\u53EF\u89C1\u6027", spreadsheetKey: "visibility" },
       { id: "cover", label: "\u5C01\u9762\u94FE\u63A5", spreadsheetKey: "cover" },
       { id: "link", label: "\u8C46\u74E3\u94FE\u63A5", spreadsheetKey: "link" },
       ...TABLE_TECHNICAL_COLUMNS
@@ -8245,8 +8280,18 @@ var doubanExporter = (() => {
     if (category) tags.push(`douban/${category.folder}`);
     const statusTag = toSingleLine(item.status || "").replace(/\s+/g, "");
     if (statusTag) tags.push(`douban/${statusTag}`);
+    if (Array.isArray(item.tags)) {
+      item.tags.forEach((rawTag) => {
+        const cleaned = toSingleLine(rawTag || "").replace(/\s+/g, "-");
+        if (cleaned && !tags.includes(cleaned)) tags.push(cleaned);
+      });
+    }
     props.push({ prop: "tags", line: `tags: ${yamlSerializeArray(tags)}` });
     usedProps.push("tags");
+    if (want("visibility") && item.visibility) {
+      push("visibility", String(item.visibility));
+      usedProps.push("visibility");
+    }
     push("export_source", "douban-books-movies-music-exporter");
     push("export_time", now);
     const lines = [];
@@ -10957,6 +11002,8 @@ ${storageNotice}` : message;
         myRating: "",
         markedAt: "",
         comment: "",
+        tags: [],
+        visibility: "",
         intro: "",
         cover: "",
         doubanRating: "",
@@ -11068,6 +11115,14 @@ ${storageNotice}` : message;
         const commentEl = qs(".comment", node) || qs(".doulist-subject-comment", node);
         if (commentEl) {
           item.comment = normalizeText(commentEl.textContent);
+        }
+        const itemTags = extractListItemTags(node);
+        if (itemTags.length > 0) {
+          item.tags = itemTags;
+        }
+        const itemVisibility = extractListItemVisibility(node);
+        if (itemVisibility) {
+          item.visibility = itemVisibility;
         }
         const introEl = qs(".intro", node) || qs(".abstract", node);
         if (introEl) {

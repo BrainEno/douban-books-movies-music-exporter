@@ -250,8 +250,19 @@ export function buildSubjectObsidianFile(item, options = {}) {
   if (category) tags.push(`douban/${category.folder}`);
   const statusTag = toSingleLine(item.status || '').replace(/\s+/g, '');
   if (statusTag) tags.push(`douban/${statusTag}`);
+  if (Array.isArray(item.tags)) {
+    item.tags.forEach((rawTag) => {
+      const cleaned = toSingleLine(rawTag || '').replace(/\s+/g, '-');
+      if (cleaned && !tags.includes(cleaned)) tags.push(cleaned);
+    });
+  }
   props.push({ prop: 'tags', line: `tags: ${yamlSerializeArray(tags)}` });
   usedProps.push('tags');
+
+  if (want('visibility') && item.visibility) {
+    push('visibility', String(item.visibility));
+    usedProps.push('visibility');
+  }
 
   push('export_source', 'douban-books-movies-music-exporter');
   push('export_time', now);

@@ -8,6 +8,8 @@ import {
   decodeHtmlBytes,
   extractListItemTitle,
   extractDetailTitle,
+  extractListItemTags,
+  extractListItemVisibility,
 } from './src/text-encoding.mjs';
 import { detectEncodingIssues, normalizeText } from './src/export-pure.mjs';
 
@@ -196,6 +198,65 @@ await test('extractDetailTitle 自动修复可恢复乱码，遇不可修复 \\u
   assert.equal(r2.title, '東京ピアノ');
   assert.equal(r2.encodingStatus, 'suspected-mojibake');
   assert.equal(r2.source, 'list-fallback');
+});
+
+await test('extractListItemTags 解析列表页个人标签并去重保序', () => {
+  const dom1 = new JSDOM(`
+    <div class="item">
+      <div class="info">
+        <ul>
+          <li><span class="tags">标签: 后摇 日本 摇滚 后摇</span></li>
+        </ul>
+      </div>
+    </div>
+  `);
+  assert.deepEqual(
+    extractListItemTags(dom1.window.document.querySelector('.item')),
+    ['后摇', '日本', '摇滚']
+  );
+
+  const dom2 = new JSDOM(`
+    <div class="item">
+      <div class="info">
+        <span class="tags">标签：<a>科幻</a>、<a>经典</a> / 文学</span>
+      </div>
+    </div>
+  `);
+  assert.deepEqual(
+    extractListItemTags(dom2.window.document.querySelector('.item')),
+    ['科幻', '经典', '文学']
+  );
+
+  const domEmpty = new JSDOM(`<div class="item"><span class="tags">标签:   </span></div>`);
+  assert.deepEqual(extractListItemTags(domEmpty.window.document.querySelector('.item')), []);
+  assert.deepEqual(extractListItemTags(null), []);
+});
+
+await test('extractListItemVisibility 识别私密条目且不被简评文字误伤', () => {
+  const domPrivate = new JSDOM(`
+    <div class="item">
+      <div class="info">
+        <ul>
+          <li><span class="date">2026-12-01</span><span class="pl"> 仅自己可见</span></li>
+          <li><span class="comment">普通短评</span></li>
+        </ul>
+      </div>
+    </div>
+  `);
+  assert.equal(extractListItemVisibility(domPrivate.window.document.querySelector('.item')), 'private');
+
+  const domPublicWithComment = new JSDOM(`
+    <div class="item">
+      <div class="info">
+        <ul>
+          <li><span class="date">2026-12-01</span></li>
+          <li><span class="comment">这本笔记我平时都是仅自己可见的</span></li>
+        </ul>
+      </div>
+    </div>
+  `);
+  assert.equal(extractListItemVisibility(domPublicWithComment.window.document.querySelector('.item')), '');
+  assert.equal(extractListItemVisibility(null), '');
 });
 
 console.log(`\n===== 文本编码与标题识别测试结果: ${passed} 通过, ${failed} 失败 =====\n`);

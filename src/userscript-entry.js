@@ -73,6 +73,8 @@ import {
   decodeHtmlBytes,
   extractListItemTitle,
   extractDetailTitle,
+  extractListItemTags,
+  extractListItemVisibility,
 } from './text-encoding.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
@@ -1582,6 +1584,8 @@ import {
         myRating: "",
         markedAt: "",
         comment: "",
+        tags: [],
+        visibility: "",
         intro: "",
         cover: "",
         doubanRating: "",
@@ -1711,6 +1715,14 @@ import {
         const commentEl = qs(".comment", node) || qs(".doulist-subject-comment", node);
         if (commentEl) {
           item.comment = normalizeText(commentEl.textContent);
+        }
+        const itemTags = extractListItemTags(node);
+        if (itemTags.length > 0) {
+          item.tags = itemTags;
+        }
+        const itemVisibility = extractListItemVisibility(node);
+        if (itemVisibility) {
+          item.visibility = itemVisibility;
         }
         const introEl = qs(".intro", node) || qs(".abstract", node);
         if (introEl) {
