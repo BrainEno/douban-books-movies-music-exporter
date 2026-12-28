@@ -62,9 +62,17 @@ const PRESERVABLE_DETAIL_FIELDS = Object.freeze([
 function normalizeFieldValue(field, value) {
   if (field === 'tags') {
     if (!Array.isArray(value)) return '';
-    return [...new Set(value.map((t) => String(t || '').trim()).filter(Boolean))].sort().join('|');
+    return [...new Set(value.map((t) => String(t ?? '').trim()).filter(Boolean))].sort().join('|');
   }
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (field === 'markedAt' && text) {
+    // 兼容旧版 JSON 备份里的斜杠日期（如 2026/1/5 → 2026-01-05），避免误判为变更而破坏早停
+    return text.replace(/(\d{4})\/(\d{1,2})(?:\/(\d{1,2}))?/g, (_m, y, mo, d) => {
+      const mm = String(mo).padStart(2, '0');
+      return d ? `${y}-${mm}-${String(d).padStart(2, '0')}` : `${y}-${mm}`;
+    });
+  }
+  return text;
 }
 
 /**
@@ -314,18 +322,23 @@ export function mergeIncrementalItem(baselineItem, incomingItem, options = {}) {
     merged.visibility = baselineItem.visibility;
   }
 
-  // 变更历史记录
+  // 变更历史记录（与上一条快照完全一致时不重复追加，保证重翻页/重试幂等）
   const existingHistory = Array.isArray(baselineItem.history) ? baselineItem.history.slice() : [];
   if (cmp.status === 'changed' && cmp.changedFields.length > 0) {
     const previous = {};
     for (const field of cmp.changedFields) {
       previous[field] = baselineItem[field] ?? '';
     }
-    existingHistory.push({
-      at: now,
-      changedFields: cmp.changedFields.slice(),
-      previous,
-    });
+    const last = existingHistory[existingHistory.length - 1];
+    const nextSig = JSON.stringify({ changedFields: cmp.changedFields, previous });
+    const lastSig = last ? JSON.stringify({ changedFields: last.changedFields, previous: last.previous }) : '';
+    if (nextSig !== lastSig) {
+      existingHistory.push({
+        at: now,
+        changedFields: cmp.changedFields.slice(),
+        previous,
+      });
+    }
     merged.history = existingHistory;
     merged.updatedAt = now;
   } else if (existingHistory.length > 0) {

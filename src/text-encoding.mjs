@@ -544,3 +544,49 @@ export function extractDetailTitle(doc, fallbackTitle = '') {
     source: 'fallback',
   };
 }
+
+/**
+ * 从豆瓣书影音列表页条目容器中提取用户个人标签（`.tags`）。
+ * 支持 `标签: 摇滚 后摇`、`标签：科幻/经典` 以及嵌套 `<a>` 标签节点，自动去重保序。
+ * @param {Element|null} container
+ * @returns {string[]}
+ */
+export function extractListItemTags(container) {
+  if (!container || typeof container.querySelector !== 'function') return [];
+  const tagsEl = container.querySelector('.tags');
+  if (!tagsEl) return [];
+
+  const rawText = cleanDoubanText(tagsEl.textContent || '');
+  if (!rawText) return [];
+
+  const stripped = rawText.replace(/^标签\s*[:：]\s*/i, '').trim();
+  if (!stripped) return [];
+
+  const seen = new Set();
+  const result = [];
+  for (const part of stripped.split(/[\s,，、/]+/)) {
+    const tag = cleanDoubanText(part);
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    result.push(tag);
+  }
+  return result;
+}
+
+/**
+ * 从豆瓣书影音列表页条目容器中识别私密状态（仅自己可见）。
+ * 为避免误伤用户在简评（`.comment`）里写的文字，只检查元数据节点（`.date` / `.opt` / `.pl` / `.item-status` / `.private`）。
+ * @param {Element|null} container
+ * @returns {'private'|''}
+ */
+export function extractListItemVisibility(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return '';
+  const metaNodes = container.querySelectorAll('.date, .opt, .pl, .item-status, .private, .is-private');
+  for (const el of metaNodes) {
+    if (!el) continue;
+    const text = cleanDoubanText(el.textContent || '');
+    if (!text) continue;
+    if (/仅自己可见|仅自己|私密/.test(text)) return 'private';
+  }
+  return '';
+}

@@ -236,5 +236,53 @@ await test('mergeBaselineItems 融合新增/变更/未变与未翻到的基线�
   assert.equal(b2.summary, 'S2');
 });
 
+await test('兼容旧版斜杠 markedAt 格式，不误判变更且不破坏早停', () => {
+  const idx = buildBaselineIndex([
+    { media: 'book', subjectId: '88', status: '读过', myRating: '5', comment: '好书', markedAt: '2026/1/5' },
+  ]);
+  const cmp = compareWithBaseline(
+    { media: 'book', subjectId: '88', status: '读过', myRating: '5', comment: '好书', markedAt: '2026-01-05' },
+    idx
+  );
+  assert.equal(cmp.status, 'unchanged');
+});
+
+await test('mergeIncrementalItem 重复合并同一变更不产生重复 history 快照', () => {
+  const baseline = {
+    media: 'music',
+    subjectId: '301',
+    status: '听过',
+    myRating: '4',
+    comment: 'old',
+    markedAt: '2026-01-01',
+    tags: [],
+    visibility: '',
+    fetchStatus: 'completed',
+    summary: 'Album info',
+  };
+  const incoming = {
+    media: 'music',
+    subjectId: '301',
+    status: '听过',
+    myRating: '4',
+    comment: 'old',
+    markedAt: '2026-01-01',
+    tags: ['后摇'],
+    visibility: 'private',
+    fetchStatus: 'pending',
+  };
+  const r1 = mergeIncrementalItem(baseline, incoming, { now: '2026-12-28T13:00:00Z' });
+  assert.equal(r1.status, 'changed');
+  assert.deepEqual(r1.changedFields, ['tags', 'visibility']);
+  assert.equal(r1.item.summary, 'Album info');
+  assert.equal(r1.item.fetchStatus, 'completed');
+  assert.equal(r1.item.history.length, 1);
+
+  // 模拟重翻页再次用相同 incoming 合并带 history 的 baseline
+  const baselineWithHistory = Object.assign({}, baseline, { history: r1.item.history });
+  const r2 = mergeIncrementalItem(baselineWithHistory, incoming, { now: '2026-12-28T13:05:00Z' });
+  assert.equal(r2.item.history.length, 1);
+});
+
 console.log(`\n===== 增量备份与早停策略测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 if (failed > 0) process.exit(1);

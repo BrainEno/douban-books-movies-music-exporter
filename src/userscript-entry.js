@@ -73,6 +73,8 @@ import {
   decodeHtmlBytes,
   extractListItemTitle,
   extractDetailTitle,
+  extractListItemTags,
+  extractListItemVisibility,
 } from './text-encoding.mjs';
 import {
   parseBaselineJson,
@@ -1588,6 +1590,8 @@ import {
         myRating: "",
         markedAt: "",
         comment: "",
+        tags: [],
+        visibility: "",
         intro: "",
         cover: "",
         doubanRating: "",
@@ -1717,6 +1721,14 @@ import {
         const commentEl = qs(".comment", node) || qs(".doulist-subject-comment", node);
         if (commentEl) {
           item.comment = normalizeText(commentEl.textContent);
+        }
+        const itemTags = extractListItemTags(node);
+        if (itemTags.length > 0) {
+          item.tags = itemTags;
+        }
+        const itemVisibility = extractListItemVisibility(node);
+        if (itemVisibility) {
+          item.visibility = itemVisibility;
         }
         const introEl = qs(".intro", node) || qs(".abstract", node);
         if (introEl) {
@@ -5328,9 +5340,10 @@ import {
               break;
             }
           }
-          if (baselineIndex && baselineIndex.size > 0 && Array.isArray(parsed.items)) {
+          if (baselineIndex && baselineIndex.size > 0) {
+            const pageForInc = Array.isArray(parsed.rawItems) ? parsed.rawItems : parsed.items;
             const incDecision = decideIncrementalStop({
-              pageItems: parsed.items,
+              pageItems: pageForInc,
               baselineIndex,
               consecutiveUnchangedPages: incrementalStreak,
               requiredUnchangedPages: 1,
@@ -5339,6 +5352,7 @@ import {
             incrementalStreak = incDecision.consecutiveUnchangedPages;
             if (incDecision.stop) {
               task.stoppedBy = `incremental:${incDecision.reason}`;
+              setOverlayStatus(`${task.label}：增量早停（整页 ${incDecision.stats.total} 条均未变化），跳过后续翻页`);
               settleBackupTask(task);
               break;
             }
@@ -5374,6 +5388,9 @@ import {
         const synced = mergeBaselineItems(state.items, baselineIndex);
         state.items = synced.items;
         state.backup.incremental = synced.stats;
+        setOverlayStatus(
+          `增量同步已合并：新增 ${synced.stats.added} / 变更 ${synced.stats.updated} / 未变 ${synced.stats.unchanged} / 沿用基线 ${synced.stats.carriedOver}`
+        );
         saveState(sourceId, BACKUP_STATE_MEDIA, BACKUP_STATE_MODE, state);
       }
 
