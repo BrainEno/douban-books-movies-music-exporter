@@ -7,9 +7,9 @@
     body {
       margin: 0;
       padding: 14px;
-      width: 296px;
+      width: 316px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      color: #222;
+      color: #1f2937;
       background: #fff;
       font-size: 13px;
       line-height: 1.5;
@@ -18,7 +18,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
     .title {
       font-weight: 700;
@@ -27,16 +27,42 @@
     }
     .badge {
       font-size: 11px;
-      padding: 2px 7px;
+      padding: 2px 8px;
       border-radius: 10px;
       background: #e8f5ee;
       color: #1b7f4b;
       font-weight: 600;
     }
-    .desc {
-      margin: 0 0 12px 0;
-      color: #555;
+    .status-card {
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 9px 11px;
+      background: #f8fafc;
+      margin-bottom: 10px;
+    }
+    .status-card.supported {
+      border-color: #a7f3d0;
+      background: #ecfdf5;
+    }
+    .status-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .status-label {
       font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+    }
+    .status-card.supported .status-label {
+      color: #15803d;
+    }
+    .status-hint {
+      margin: 0;
+      font-size: 11.5px;
+      color: #64748b;
     }
     .btn-primary {
       display: block;
@@ -44,7 +70,7 @@
       box-sizing: border-box;
       border: none;
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 9px 12px;
       background: #1b7f4b;
       color: #fff;
       font-weight: 600;
@@ -55,11 +81,34 @@
       margin-bottom: 8px;
     }
     .btn-primary:hover { background: #15663c; }
+    .btn-secondary {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #1b7f4b;
+      border-radius: 8px;
+      padding: 8px 12px;
+      background: #fff;
+      color: #1b7f4b;
+      font-weight: 600;
+      font-size: 12.5px;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+      margin-bottom: 8px;
+    }
+    .btn-secondary:hover { background: #f0fdf4; }
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748b;
+      margin: 8px 0 5px;
+    }
     .links {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 6px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
     }
     .link-btn {
       display: block;
@@ -72,12 +121,21 @@
       font-size: 12px;
       background: #f8fafc;
     }
-    .link-btn:hover { background: #eef4fb; }
+    .link-btn:hover { background: #eef4fb; border-color: #9fb3c8; }
+    .action-msg {
+      font-size: 11.5px;
+      color: #15803d;
+      margin: -2px 0 8px;
+      min-height: 16px;
+    }
+    .action-msg.err { color: #b91c1c; }
+    .hidden { display: none !important; }
     .foot {
       font-size: 11px;
       color: #777;
       border-top: 1px solid #eee;
       padding-top: 8px;
+      margin-top: 4px;
       display: flex;
       justify-content: space-between;
     }
@@ -86,19 +144,35 @@
 <body>
   <div class="header">
     <span class="title">豆瓣个人资料备份</span>
-    <span class="badge" id="ext-version">v2.9.0</span>
+    <span class="badge" id="ext-version">{{EXT_VERSION}}</span>
   </div>
-  <p class="desc">
-    无需脚本管理器，全程在本地浏览器运行。打开你的豆瓣个人主页或书影音 / 日记 / 广播列表页，页面右侧即会显示导出浮窗。
-  </p>
-  <a class="btn-primary" href="https://www.douban.com/mine/" target="_blank" rel="noopener">
+
+  <div class="status-card" id="status-card">
+    <div class="status-head">
+      <span class="status-label" id="status-badge">正在检测当前页面…</span>
+    </div>
+    <p class="status-hint" id="status-hint">本地运行，无需脚本管理器。</p>
+  </div>
+
+  <button type="button" class="btn-primary hidden" id="btn-open-panel">
+    展开 / 聚焦当前页导出浮窗
+  </button>
+  <div class="action-msg hidden" id="action-msg"></div>
+
+  <a class="btn-secondary" id="btn-open-home" href="https://www.douban.com/mine/" target="_blank" rel="noopener">
     打开我的豆瓣主页（一键全量备份）
   </a>
+
+  <div class="section-title">快捷直达</div>
   <div class="links">
     <a class="link-btn" href="https://book.douban.com/mine" target="_blank" rel="noopener">我的读书</a>
     <a class="link-btn" href="https://movie.douban.com/mine" target="_blank" rel="noopener">我的电影</a>
     <a class="link-btn" href="https://music.douban.com/mine" target="_blank" rel="noopener">我的音乐</a>
+    <a class="link-btn" href="https://www.douban.com/mine?status=notes" target="_blank" rel="noopener">我的日记</a>
+    <a class="link-btn" href="https://www.douban.com/mine?status=statuses" target="_blank" rel="noopener">我的广播</a>
+    <a class="link-btn" href="https://www.douban.com/mine/" target="_blank" rel="noopener">我的主页</a>
   </div>
+
   <div class="foot">
     <span>本地运行 · 零数据上传</span>
     <span>Chrome / Edge MV3</span>

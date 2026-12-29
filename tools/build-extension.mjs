@@ -230,10 +230,29 @@ async function buildExtension() {
       process.exit(1);
     }
 
-    // 复制扩展弹窗静态壳文件
-    for (const fileName of ['popup.html', 'popup.js']) {
-      fs.copyFileSync(path.join(EXT_SRC_DIR, fileName), path.join(OUT_DIR, fileName));
+    // 打包 Popup 脚本（共享 src/extension-popup-logic.mjs 并在构建时注入版本号）
+    const popupResult = await esbuild.build({
+      entryPoints: [path.join(EXT_SRC_DIR, 'popup.js')],
+      outfile: path.join(OUT_DIR, 'popup.js'),
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      legalComments: 'none',
+      minify: false,
+      sourcemap: false,
+      define: {
+        '__DBX_VERSION__': JSON.stringify(pkg.version),
+      },
+    });
+    if (popupResult.errors.length > 0) {
+      for (const err of popupResult.errors) console.error(err.text);
+      process.exit(1);
     }
+
+    // 注入当前版本号并输出 popup.html（彻底消除硬编码旧版本号）
+    const popupHtmlRaw = fs.readFileSync(path.join(EXT_SRC_DIR, 'popup.html'), 'utf-8');
+    const popupHtmlOut = popupHtmlRaw.replace(/\{\{EXT_VERSION\}\}/g, `v${pkg.version}`);
+    fs.writeFileSync(path.join(OUT_DIR, 'popup.html'), popupHtmlOut, 'utf-8');
 
     // 生成 PNG 图标
     for (const size of [16, 48, 128]) {

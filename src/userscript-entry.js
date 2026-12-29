@@ -83,6 +83,9 @@ import {
   mergeBaselineItems,
 } from './incremental-sync.mjs';
 import { buildMigrationBundle } from './migration-adapters.mjs';
+import { buildHtmlGallery } from './html-gallery-builder.mjs';
+import { generateCultureReportMarkdown } from './archive-analytics.mjs';
+import { EXT_OPEN_PANEL_MESSAGE_TYPE } from './extension-popup-logic.mjs';
 
 // 第 5 轮：广播（Broadcast / 动态）导出。
 // 解析与时间筛选都是纯模块，本文件只做装配 —— 与 note-parser / time-filter 同一分层理由：
@@ -4660,6 +4663,15 @@ import {
         advancedDetails.querySelector("div").appendChild(migrationWrap);
         const migrationPackInput = migrationWrap.querySelector("#dbx-unified-migration-pack");
 
+        const htmlGalleryWrap = document.createElement("label");
+        htmlGalleryWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
+        htmlGalleryWrap.innerHTML = `
+          <input type="checkbox" id="dbx-unified-html-gallery">
+          <span>附带离线静态 HTML 书影音画廊与个人统计报告（<code>douban-archive.html</code> + <code>stats/culture-report.md</code>）</span>
+        `;
+        advancedDetails.querySelector("div").appendChild(htmlGalleryWrap);
+        const htmlGalleryInput = htmlGalleryWrap.querySelector("#dbx-unified-html-gallery");
+
         // 增量同步：可选导入上次 JSON 备份作为基线，仅存内存（不占用 localStorage 配额）
         const baselineWrap = document.createElement("div");
         baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
@@ -4873,6 +4885,7 @@ import {
               setPendingBaselineItems(null);
             }
             setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
+            setPendingHtmlGallery(Boolean(htmlGalleryInput && htmlGalleryInput.checked));
             resolve({
               include,
               statuses,
@@ -5066,6 +5079,15 @@ import {
     function takePendingMigrationPack() {
       const flag = pendingMigrationPack;
       pendingMigrationPack = false;
+      return flag;
+    }
+    let pendingHtmlGallery = false;
+    function setPendingHtmlGallery(enabled) {
+      pendingHtmlGallery = Boolean(enabled);
+    }
+    function takePendingHtmlGallery() {
+      const flag = pendingHtmlGallery;
+      pendingHtmlGallery = false;
       return flag;
     }
     // 只给"刚刚在预览框里点过开始"这一轮用。超过 15 分钟就当没发生过：
@@ -5735,6 +5757,34 @@ import {
             warnings.push(`跨平台迁移包生成失败：${String(error?.message || error)}`);
           }
         }
+        // 可选离线静态 HTML 书影音画廊 + 个人文化档案统计报告（Issue #30）
+        const wantHtmlGallery = takePendingHtmlGallery();
+        if (wantHtmlGallery) {
+          try {
+            const allExportItems = [];
+            for (const list of grouped.values()) {
+              if (Array.isArray(list)) allExportItems.push(...list);
+            }
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const gallery = buildHtmlGallery(allExportItems, {
+              ownerName: people || "",
+              generatedAt: todayStr,
+            });
+            const galleryName = `${baseName}/${gallery.fileName}`;
+            if (!taken.has(galleryName)) {
+              taken.add(galleryName);
+              entries.push({ name: galleryName, data: gallery.html, kind: "html-gallery" });
+            }
+            const reportMd = generateCultureReportMarkdown(allExportItems, { generatedAt: todayStr });
+            const reportName = `${baseName}/stats/culture-report.md`;
+            if (!taken.has(reportName)) {
+              taken.add(reportName);
+              entries.push({ name: reportName, data: reportMd, kind: "report" });
+            }
+          } catch (error) {
+            warnings.push(`离线 HTML 画廊生成失败：${String(error?.message || error)}`);
+          }
+        }
         if (!entries.length) {
           throw new Error("所选格式没有生成任何文件");
         }
@@ -6215,6 +6265,47 @@ start=${currentStart}`
       } finally {
         clearRunControls();
       }
+    }
+    // Chrome / Edge MV3 扩展 Popup 唤醒当前页面导出浮窗（Issue #32）
+    if (
+      typeof chrome !== "undefined" &&
+      chrome &&
+      chrome.runtime &&
+      chrome.runtime.onMessage &&
+      typeof chrome.runtime.onMessage.addListener === "function"
+    ) {
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || message.type !== EXT_OPEN_PANEL_MESSAGE_TYPE) return false;
+        const panel =
+          document.getElementById("douban-media-export-panel") ||
+          document.getElementById("douban-media-export-overlay");
+        if (panel) {
+          panel.style.display = "";
+          const bodyId = panel.id === "douban-media-export-overlay"
+            ? "douban-media-export-overlay-body"
+            : "douban-media-export-panel-body";
+          const toggleId = panel.id === "douban-media-export-overlay"
+            ? "douban-media-export-overlay-toggle"
+            : "douban-media-export-panel-toggle";
+          const bodyEl = document.getElementById(bodyId);
+          const toggleBtn = document.getElementById(toggleId);
+          if (bodyEl && bodyEl.style.display === "none" && toggleBtn) {
+            toggleBtn.click();
+          }
+          if (typeof panel.scrollIntoView === "function") {
+            panel.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+          const prevShadow = panel.style.boxShadow;
+          panel.style.boxShadow = "0 0 0 3px #1b7f4b, 0 8px 24px rgba(27,127,75,0.28)";
+          setTimeout(() => {
+            panel.style.boxShadow = prevShadow;
+          }, 1600);
+          sendResponse({ ok: true, panelId: panel.id });
+          return false;
+        }
+        sendResponse({ ok: false, reason: "panel-not-found" });
+        return false;
+      });
     }
     if (isHomepage()) {
       injectHomepageLinks();
