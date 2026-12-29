@@ -11,9 +11,6 @@ export const POPUP_QUICK_LINKS = Object.freeze([
   Object.freeze({ id: 'music', label: '我的音乐', url: 'https://music.douban.com/mine', group: 'core' }),
   Object.freeze({ id: 'note', label: '我的日记', url: 'https://www.douban.com/mine?status=notes', group: 'core' }),
   Object.freeze({ id: 'broadcast', label: '我的广播', url: 'https://www.douban.com/mine?status=statuses', group: 'core' }),
-  Object.freeze({ id: 'review', label: '我的长评', url: 'https://www.douban.com/mine?status=reviews', group: 'extended' }),
-  Object.freeze({ id: 'game', label: '我的游戏', url: 'https://www.douban.com/mine?status=games', group: 'extended' }),
-  Object.freeze({ id: 'drama', label: '我的舞台剧', url: 'https://www.douban.com/mine?status=drama', group: 'extended' }),
 ]);
 
 /**
@@ -121,39 +118,6 @@ export function classifyDoubanTabUrl(rawUrl) {
       pageType: 'broadcast',
       badge: '豆瓣广播页',
       hint: '已就绪：支持按年份或自定义日期导出个人广播动态。',
-      canOpenPanel: true,
-    };
-  }
-
-  if (host === 'www.douban.com' && /\/people\/[^/]+\/reviews/.test(pathname)) {
-    return {
-      isDouban: true,
-      supported: true,
-      pageType: 'review',
-      badge: '豆瓣长评页',
-      hint: '已识别长评页面，可通过个人主页高级选项附带导出长评。',
-      canOpenPanel: true,
-    };
-  }
-
-  if (host === 'www.douban.com' && /\/people\/[^/]+\/games/.test(pathname)) {
-    return {
-      isDouban: true,
-      supported: true,
-      pageType: 'game',
-      badge: '豆瓣游戏列表页',
-      hint: '已识别游戏页面，可通过个人主页高级选项附带导出游戏记录。',
-      canOpenPanel: true,
-    };
-  }
-
-  if (host === 'www.douban.com' && /\/people\/[^/]+\/drama/.test(pathname)) {
-    return {
-      isDouban: true,
-      supported: true,
-      pageType: 'drama',
-      badge: '豆瓣舞台剧列表页',
-      hint: '已识别舞台剧页面，可通过个人主页高级选项附带导出舞台剧。',
       canOpenPanel: true,
     };
   }

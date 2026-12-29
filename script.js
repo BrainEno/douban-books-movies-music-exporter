@@ -3607,19 +3607,14 @@ var doubanExporter = (() => {
     "book",
     "movie",
     "music",
-    "game",
-    "drama",
-    "review",
     "note",
     "broadcast"
   ]);
+  var SCOREABLE_MEDIAS = Object.freeze(/* @__PURE__ */ new Set(["book", "movie", "music"]));
   var ANALYTICS_MEDIA_META = Object.freeze({
     book: Object.freeze({ label: "\u4E66\u7C4D", color: "#2b8a57", short: "\u4E66" }),
     movie: Object.freeze({ label: "\u7535\u5F71", color: "#2563eb", short: "\u5F71" }),
     music: Object.freeze({ label: "\u97F3\u4E50", color: "#d97706", short: "\u97F3" }),
-    game: Object.freeze({ label: "\u6E38\u620F", color: "#7c3aed", short: "\u6E38" }),
-    drama: Object.freeze({ label: "\u821E\u53F0\u5267", color: "#db2777", short: "\u5267" }),
-    review: Object.freeze({ label: "\u957F\u8BC4", color: "#0891b2", short: "\u8BC4" }),
     note: Object.freeze({ label: "\u65E5\u8BB0", color: "#4f46e5", short: "\u8BB0" }),
     broadcast: Object.freeze({ label: "\u5E7F\u64AD", color: "#64748b", short: "\u5E7F" }),
     other: Object.freeze({ label: "\u5176\u4ED6", color: "#94a3b8", short: "\u4ED6" })
@@ -3629,17 +3624,14 @@ var doubanExporter = (() => {
     \u60F3\u8BFB: "wish",
     \u60F3\u770B: "wish",
     \u60F3\u542C: "wish",
-    \u60F3\u73A9: "wish",
     do: "do",
     \u5728\u8BFB: "do",
     \u5728\u770B: "do",
     \u5728\u542C: "do",
-    \u5728\u73A9: "do",
     collect: "collect",
     \u8BFB\u8FC7: "collect",
     \u770B\u8FC7: "collect",
-    \u542C\u8FC7: "collect",
-    \u73A9\u8FC7: "collect"
+    \u542C\u8FC7: "collect"
   });
   function toStr(value) {
     if (value === null || value === void 0) return "";
@@ -3650,20 +3642,33 @@ var doubanExporter = (() => {
     const factor = 10 ** digits;
     return Math.round(num * factor) / factor;
   }
+  function safeFiniteNumber(value, fallback = 0, min = -Infinity, max = Infinity) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+  function sanitizeHexColor(rawColor, fallback = "#1b7f4b") {
+    const s = toStr(rawColor);
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s) ? s : fallback;
+  }
   function escapeXml(raw) {
     return String(raw ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
+  function escapeMdCell(raw) {
+    return toStr(raw).replace(/\|/g, "\\|").replace(/\r?\n+/g, " ");
+  }
   function resolveAnalyticsMedia(item) {
     if (!item || typeof item !== "object") return "other";
-    const raw = toStr(item.media || item.mediaType).toLowerCase();
-    if (raw === "review" || raw === "game" || raw === "drama") return raw;
     const base = resolveItemMediaType(item);
     if (base && ANALYTICS_MEDIA_META[base]) return base;
-    const url = toStr(item.url || item.doubanUrl);
-    if (/\/review\/\d+/i.test(url)) return "review";
-    if (/\/game\/\d+/i.test(url)) return "game";
-    if (/\/location\/drama\/\d+/i.test(url)) return "drama";
+    const raw = toStr(item.media || item.mediaType).toLowerCase();
+    if (raw && ANALYTICS_MEDIA_META[raw]) return raw;
     return "other";
+  }
+  function isValidYmd(y, m, d) {
+    if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
   }
   function extractItemDateParts(item) {
     if (!item || typeof item !== "object") {
@@ -3684,13 +3689,13 @@ var doubanExporter = (() => {
         const y = Number(full[1]);
         const m = Number(full[2]);
         const d = Number(full[3]);
-        if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        if (isValidYmd(y, m, d)) {
           const mm = String(m).padStart(2, "0");
           const dd = String(d).padStart(2, "0");
           return { isoDate: `${y}-${mm}-${dd}`, year: y, month: m, ym: `${y}-${mm}` };
         }
       }
-      const ymMatch = text.match(/(\d{4})[-/.年](\d{1,2})/);
+      const ymMatch = text.match(/(\d{4})[-/.年](\d{1,2})(?!\d)/);
       if (ymMatch) {
         const y = Number(ymMatch[1]);
         const m = Number(ymMatch[2]);
@@ -3713,7 +3718,6 @@ var doubanExporter = (() => {
       item.year,
       item.publishDate,
       item.releaseDate,
-      item.premiereDate,
       item.pubDate
     ];
     for (const raw of candidates) {
@@ -3730,26 +3734,25 @@ var doubanExporter = (() => {
   function parseMyRating(item) {
     if (!item || typeof item !== "object") return null;
     const raw = item.myRating ?? item.rating;
-    if (raw === null || raw === void 0 || raw === "") return null;
-    if (typeof raw === "number" && Number.isFinite(raw)) {
-      const rounded = Math.round(raw);
-      return rounded >= 1 && rounded <= 5 ? rounded : null;
+    if (raw === null || raw === void 0 || raw === "" || typeof raw === "boolean") return null;
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw) || raw < 1 || raw > 5) return null;
+      return Math.round(raw);
     }
     const text = toStr(raw);
     if (!text) return null;
     const stars = (text.match(/★/g) || []).length;
     if (stars >= 1 && stars <= 5) return stars;
-    const num = Number(text.replace(/星|分/g, "").trim());
-    if (Number.isFinite(num)) {
-      const rounded = Math.round(num);
-      if (rounded >= 1 && rounded <= 5) return rounded;
-    }
-    return null;
+    const cleaned = text.replace(/星|分/g, "").trim();
+    if (!/^\d+(?:\.\d+)?$/.test(cleaned)) return null;
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num < 1 || num > 5) return null;
+    return Math.round(num);
   }
   function parseDoubanRating(item) {
     if (!item || typeof item !== "object") return null;
     const raw = item.doubanRating ?? item.averageRating;
-    if (raw === null || raw === void 0 || raw === "") return null;
+    if (raw === null || raw === void 0 || raw === "" || typeof raw === "boolean") return null;
     const num = Number(String(raw).trim());
     if (!Number.isFinite(num) || num <= 0 || num > 10) return null;
     return roundTo(num, 1);
@@ -3761,8 +3764,10 @@ var doubanExporter = (() => {
     const seen = /* @__PURE__ */ new Set();
     const push = (val) => {
       const cleaned = toStr(val).replace(/^#+/, "").trim();
-      if (!cleaned || seen.has(cleaned)) return;
-      seen.add(cleaned);
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
       out.push(cleaned);
     };
     if (Array.isArray(raw)) {
@@ -3778,9 +3783,7 @@ var doubanExporter = (() => {
       item.author,
       item.director,
       item.performer,
-      item.creator,
-      item.developer,
-      item.troupe
+      item.creator
     ];
     const out = [];
     const seen = /* @__PURE__ */ new Set();
@@ -3790,9 +3793,11 @@ var doubanExporter = (() => {
         const text = toStr(entry);
         if (!text) continue;
         for (const part of text.split(/\s*[/、,，;；]\s*/)) {
-          const cleaned = part.replace(/^\[[^\]]+\]\s*/, "").replace(/^（[^）]+）\s*/, "").trim();
-          if (!cleaned || cleaned.length > 60 || seen.has(cleaned)) continue;
-          seen.add(cleaned);
+          const cleaned = part.replace(/^(?:\[[^\]]+\]|【[^】]+】|\([^)]+\)|（[^）]+）)\s*/g, "").replace(/\s+/g, " ").trim();
+          if (!cleaned || cleaned.length > 60) continue;
+          const key = cleaned.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
           out.push(cleaned);
         }
       }
@@ -3808,6 +3813,57 @@ var doubanExporter = (() => {
     if (!item || typeof item !== "object") return "";
     return toStr(item.bodyMarkdown || item.bodyText || item.content || item.comment || item.shortComment || item.review);
   }
+  function computeItemRichness(item) {
+    let score = 0;
+    if (parseMyRating(item) !== null) score += 4;
+    if (parseDoubanRating(item) !== null) score += 2;
+    if (extractItemDateParts(item).isoDate) score += 2;
+    if (getReviewBodyText(item)) score += 3;
+    if (extractItemTags(item).length) score += 2;
+    if (extractItemCreators(item).length) score += 2;
+    if (toStr(item.cover || item.coverUrl)) score += 1;
+    if (toStr(item.isbn || item.imdb || item.publisher || item.summary)) score += 2;
+    return score;
+  }
+  function buildDedupeKey(item, media) {
+    const sid = toStr(item.subjectId || item.id);
+    if (sid) return `${media}::id::${sid}`;
+    const rawUrl = toStr(item.url || item.doubanUrl || item.permalink);
+    if (rawUrl) {
+      const normalized = rawUrl.replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase();
+      if (normalized) return `${media}::url::${normalized}`;
+    }
+    return "";
+  }
+  function dedupeArchiveItems(rawItems) {
+    const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
+    const keyToIndex = /* @__PURE__ */ new Map();
+    const result = [];
+    let duplicateRemoved = 0;
+    for (const item of list) {
+      const media = resolveAnalyticsMedia(item);
+      const key = buildDedupeKey(item, media);
+      if (!key) {
+        result.push(item);
+        continue;
+      }
+      if (!keyToIndex.has(key)) {
+        keyToIndex.set(key, result.length);
+        result.push(item);
+        continue;
+      }
+      duplicateRemoved += 1;
+      const prevIdx = keyToIndex.get(key);
+      if (computeItemRichness(item) > computeItemRichness(result[prevIdx])) {
+        result[prevIdx] = item;
+      }
+    }
+    return {
+      items: result,
+      rawCount: list.length,
+      duplicateRemoved
+    };
+  }
   function computeMedian(sortedNums) {
     if (!sortedNums.length) return 0;
     const mid = Math.floor(sortedNums.length / 2);
@@ -3818,7 +3874,17 @@ var doubanExporter = (() => {
     if (!Array.isArray(ymList) || !ymList.length) {
       return { months: 0, startMonth: "", endMonth: "" };
     }
-    const unique = Array.from(new Set(ymList.filter((s) => /^\d{4}-\d{2}$/.test(s)))).sort();
+    const valid = [];
+    for (const raw of ymList) {
+      const m = toStr(raw).match(/^(\d{4})-(\d{2})$/);
+      if (!m) continue;
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12) {
+        valid.push(`${y}-${String(mo).padStart(2, "0")}`);
+      }
+    }
+    const unique = Array.from(new Set(valid)).sort();
     if (!unique.length) return { months: 0, startMonth: "", endMonth: "" };
     const toMonthIndex = (ym) => {
       const [y, m] = ym.split("-").map(Number);
@@ -3853,13 +3919,18 @@ var doubanExporter = (() => {
     if (avgRating >= 3.8) return "\u6E29\u548C\u504F\u9AD8\u578B";
     if (avgRating >= 3.2) return "\u5747\u8861\u5BA2\u89C2\u578B";
     if (avgRating >= 2.6) return "\u5BA1\u614E\u6311\u5254\u578B";
-    return "\u4E25\u82DB\u5F71\u8BC4\u578B";
+    return "\u4E25\u82DB\u5BA1\u614E\u578B";
   }
   function analyzeArchive(rawItems, options = {}) {
-    const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
+    const shouldDedupe = options.dedupe !== false;
+    const deduped = shouldDedupe ? dedupeArchiveItems(rawItems) : {
+      items: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [],
+      rawCount: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object").length : 0,
+      duplicateRemoved: 0
+    };
     const filterYear = options.year ? Number(options.year) : null;
     const topN = Math.max(3, Math.min(50, Number(options.topN) || 15));
-    const items = filterYear ? list.filter((item) => extractItemDateParts(item).year === filterYear) : list;
+    const items = filterYear ? deduped.items.filter((item) => extractItemDateParts(item).year === filterYear) : deduped.items;
     const byMediaMap = /* @__PURE__ */ new Map();
     const ratingHist = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
     const myRatings = [];
@@ -3872,6 +3943,7 @@ var doubanExporter = (() => {
     const decadeMap = /* @__PURE__ */ new Map();
     const contrasts = [];
     const longTexts = [];
+    let scoreableCount = 0;
     let commentedCount = 0;
     let totalCommentChars = 0;
     let privateCount = 0;
@@ -3888,6 +3960,7 @@ var doubanExporter = (() => {
           share: 0,
           status: { wish: 0, do: 0, collect: 0, other: 0 },
           ratedCount: 0,
+          unratedCount: 0,
           ratingSum: 0,
           avgRating: 0,
           doubanRatedCount: 0,
@@ -3900,26 +3973,31 @@ var doubanExporter = (() => {
     };
     for (const item of items) {
       const media = resolveAnalyticsMedia(item);
+      const isScoreable = SCOREABLE_MEDIAS.has(media);
       const bucket = ensureMediaBucket(media);
       bucket.count += 1;
+      if (isScoreable) scoreableCount += 1;
       const statusBucket = resolveStatusBucket(item);
       bucket.status[statusBucket] = (bucket.status[statusBucket] || 0) + 1;
       if (item.visibility === "private" || item.isPrivate === true) {
         privateCount += 1;
       }
-      const myRating = parseMyRating(item);
+      const myRating = isScoreable ? parseMyRating(item) : null;
       if (myRating !== null) {
         ratingHist[myRating] += 1;
         myRatings.push(myRating);
         bucket.ratedCount += 1;
         bucket.ratingSum += myRating;
+      } else if (isScoreable) {
+        bucket.unratedCount += 1;
       }
-      const dbRating = parseDoubanRating(item);
+      const dbRating = isScoreable ? parseDoubanRating(item) : null;
       if (dbRating !== null) {
         doubanRatings.push(dbRating);
         bucket.doubanRatedCount += 1;
         bucket.doubanRatingSum += dbRating;
       }
+      const dateParts = extractItemDateParts(item);
       const bodyText = getReviewBodyText(item);
       if (bodyText) {
         commentedCount += 1;
@@ -3932,13 +4010,13 @@ var doubanExporter = (() => {
             mediaLabel: bucket.label,
             chars: bodyText.length,
             myRating,
-            date: extractItemDateParts(item).isoDate,
+            date: dateParts.isoDate,
             url: toStr(item.url || item.doubanUrl),
             excerpt: bodyText.slice(0, 120).replace(/\s+/g, " ")
           });
         }
       }
-      if (myRating !== null && dbRating !== null) {
+      if (isScoreable && myRating !== null && dbRating !== null) {
         const scaledMy = myRating * 2;
         const delta = roundTo(scaledMy - dbRating, 1);
         contrasts.push({
@@ -3948,12 +4026,11 @@ var doubanExporter = (() => {
           myRating,
           doubanRating: dbRating,
           delta,
-          date: extractItemDateParts(item).isoDate,
+          date: dateParts.isoDate,
           url: toStr(item.url || item.doubanUrl),
           comment: toStr(item.comment || item.shortComment).slice(0, 100)
         });
       }
-      const dateParts = extractItemDateParts(item);
       if (dateParts.isoDate) {
         if (!firstDate || dateParts.isoDate < firstDate) firstDate = dateParts.isoDate;
         if (!lastDate || dateParts.isoDate > lastDate) lastDate = dateParts.isoDate;
@@ -3997,10 +4074,11 @@ var doubanExporter = (() => {
         calendarMonthCounts[dateParts.month - 1].count += 1;
       }
       for (const tag of extractItemTags(item)) {
-        if (!tagMap.has(tag)) {
-          tagMap.set(tag, { tag, count: 0, byMedia: {}, ratedCount: 0, ratingSum: 0, avgRating: 0, weight: 0 });
+        const key = tag.toLowerCase();
+        if (!tagMap.has(key)) {
+          tagMap.set(key, { tag, count: 0, byMedia: {}, ratedCount: 0, ratingSum: 0, avgRating: 0, weight: 0 });
         }
-        const tRow = tagMap.get(tag);
+        const tRow = tagMap.get(key);
         tRow.count += 1;
         tRow.byMedia[media] = (tRow.byMedia[media] || 0) + 1;
         if (myRating !== null) {
@@ -4009,8 +4087,9 @@ var doubanExporter = (() => {
         }
       }
       for (const creator of extractItemCreators(item)) {
-        if (!creatorMap.has(creator)) {
-          creatorMap.set(creator, {
+        const key = creator.toLowerCase();
+        if (!creatorMap.has(key)) {
+          creatorMap.set(key, {
             name: creator,
             count: 0,
             medias: /* @__PURE__ */ new Set(),
@@ -4020,7 +4099,7 @@ var doubanExporter = (() => {
             titles: []
           });
         }
-        const cRow = creatorMap.get(creator);
+        const cRow = creatorMap.get(key);
         cRow.count += 1;
         cRow.medias.add(media);
         if (myRating !== null) {
@@ -4032,18 +4111,20 @@ var doubanExporter = (() => {
           cRow.titles.push(title);
         }
       }
-      const releaseYear = extractReleaseYear(item);
-      if (releaseYear) {
-        const decadeStart = Math.floor(releaseYear / 10) * 10;
-        const key = `${decadeStart}s`;
-        if (!decadeMap.has(key)) {
-          decadeMap.set(key, { decade: key, decadeStart, count: 0, ratedCount: 0, ratingSum: 0, avgRating: 0 });
-        }
-        const dRow = decadeMap.get(key);
-        dRow.count += 1;
-        if (myRating !== null) {
-          dRow.ratedCount += 1;
-          dRow.ratingSum += myRating;
+      if (isScoreable) {
+        const releaseYear = extractReleaseYear(item);
+        if (releaseYear) {
+          const decadeStart = Math.floor(releaseYear / 10) * 10;
+          const key = `${decadeStart}s`;
+          if (!decadeMap.has(key)) {
+            decadeMap.set(key, { decade: key, decadeStart, count: 0, ratedCount: 0, ratingSum: 0, avgRating: 0 });
+          }
+          const dRow = decadeMap.get(key);
+          dRow.count += 1;
+          if (myRating !== null) {
+            dRow.ratedCount += 1;
+            dRow.ratingSum += myRating;
+          }
         }
       }
     }
@@ -4080,7 +4161,7 @@ var doubanExporter = (() => {
     const peakYear = yearlyTimeline.reduce((best, cur) => !best || cur.total > best.total ? cur : best, null);
     const peakMonth = monthlyHeatmap.reduce((best, cur) => !best || cur.count > best.count ? cur : best, null);
     const streak = computeLongestMonthStreak(monthlyHeatmap.map((m) => m.month));
-    const sortedTags = Array.from(tagMap.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+    const sortedTags = Array.from(tagMap.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, "zh-Hans-CN"));
     const maxTagCount = sortedTags.length ? sortedTags[0].count : 1;
     const topTags = sortedTags.slice(0, topN).map((t) => ({
       tag: t.tag,
@@ -4089,29 +4170,34 @@ var doubanExporter = (() => {
       avgRating: t.ratedCount > 0 ? roundTo(t.ratingSum / t.ratedCount, 2) : 0,
       weight: roundTo(t.count / maxTagCount, 2)
     }));
-    const topCreators = Array.from(creatorMap.values()).sort((a, b) => b.count - a.count || b.ratingSum - a.ratingSum || a.name.localeCompare(b.name)).slice(0, topN).map((c) => ({
+    const topCreators = Array.from(creatorMap.values()).map((c) => ({
       name: c.name,
       count: c.count,
       medias: Array.from(c.medias),
       avgRating: c.ratedCount > 0 ? roundTo(c.ratingSum / c.ratedCount, 2) : 0,
       titles: c.titles
-    }));
+    })).sort((a, b) => b.count - a.count || b.avgRating - a.avgRating || a.name.localeCompare(b.name, "zh-Hans-CN")).slice(0, topN);
     const decadesDistribution = Array.from(decadeMap.values()).sort((a, b) => a.decadeStart - b.decadeStart).map((d) => ({
       decade: d.decade,
       decadeStart: d.decadeStart,
       count: d.count,
       avgRating: d.ratedCount > 0 ? roundTo(d.ratingSum / d.ratedCount, 2) : 0
     }));
-    const underratedGems = contrasts.filter((c) => c.myRating >= 4 && c.delta >= 1).sort((a, b) => b.delta - a.delta || b.myRating - a.myRating).slice(0, 10);
-    const overratedDissent = contrasts.filter((c) => c.myRating <= 3 && c.delta <= -1.5).sort((a, b) => a.delta - b.delta || a.myRating - b.myRating).slice(0, 10);
-    const consensusFavorites = contrasts.filter((c) => c.myRating === 5 && c.doubanRating >= 8.5).sort((a, b) => b.doubanRating - a.doubanRating).slice(0, 10);
+    const underratedGems = contrasts.filter((c) => c.myRating >= 4 && c.delta >= 1).sort((a, b) => b.delta - a.delta || b.myRating - a.myRating || a.title.localeCompare(b.title, "zh-Hans-CN")).slice(0, 10);
+    const overratedDissent = contrasts.filter((c) => c.myRating <= 3 && c.delta <= -1.5).sort((a, b) => a.delta - b.delta || a.myRating - b.myRating || a.title.localeCompare(b.title, "zh-Hans-CN")).slice(0, 10);
+    const consensusFavorites = contrasts.filter((c) => c.myRating === 5 && c.doubanRating >= 8.5).sort((a, b) => b.doubanRating - a.doubanRating || a.title.localeCompare(b.title, "zh-Hans-CN")).slice(0, 10);
     const topLongestReviews = longTexts.sort((a, b) => b.chars - a.chars).slice(0, 10);
+    const ratingBase = scoreableCount > 0 ? scoreableCount : total;
     return {
       filterYear,
       overview: {
         total,
+        rawCount: deduped.rawCount,
+        duplicateRemoved: deduped.duplicateRemoved,
+        scoreableCount,
         ratedCount: myRatings.length,
-        ratedRate: total > 0 ? roundTo(myRatings.length / total * 100, 1) : 0,
+        unratedScoreableCount: Math.max(0, scoreableCount - myRatings.length),
+        ratedRate: ratingBase > 0 ? roundTo(myRatings.length / ratingBase * 100, 1) : 0,
         commentedCount,
         commentedRate: total > 0 ? roundTo(commentedCount / total * 100, 1) : 0,
         totalCommentChars,
@@ -4147,7 +4233,7 @@ var doubanExporter = (() => {
   }
   function renderRatingBarChartSvg(ratingDistribution, options = {}) {
     const rows = Array.isArray(ratingDistribution) ? ratingDistribution : [];
-    const width = Number(options.width) || 360;
+    const width = safeFiniteNumber(options.width, 360, 200, 1200);
     const barH = 22;
     const gap = 10;
     const padTop = 14;
@@ -4155,24 +4241,25 @@ var doubanExporter = (() => {
     const labelW = 64;
     const valueW = 74;
     const trackW = Math.max(80, width - labelW - valueW - 16);
-    const height = padTop + rows.length * (barH + gap) - gap + padBottom;
-    const maxCount = Math.max(1, ...rows.map((r) => Number(r.count) || 0));
+    const height = Math.max(40, padTop + rows.length * (barH + gap) - (rows.length ? gap : 0) + padBottom);
+    const maxCount = Math.max(1, ...rows.map((r) => safeFiniteNumber(r && r.count, 0, 0)));
     const colors = { 5: "#16a34a", 4: "#22c55e", 3: "#eab308", 2: "#f97316", 1: "#ef4444" };
     const parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="\u8BC4\u5206\u5206\u5E03\u56FE">`
     ];
     rows.forEach((row, idx) => {
       const y = padTop + idx * (barH + gap);
-      const count = Number(row.count) || 0;
-      const pct = Number(row.percent) || 0;
+      const count = safeFiniteNumber(row && row.count, 0, 0);
+      const pct = safeFiniteNumber(row && row.percent, 0, 0, 100);
       const w = count > 0 ? Math.max(4, Math.round(count / maxCount * trackW)) : 0;
-      const color = colors[row.star] || "#3b82f6";
-      const stars = "\u2605".repeat(Math.max(1, Math.min(5, Number(row.star) || 1)));
+      const starNum = Math.round(safeFiniteNumber(row && row.star, 1, 1, 5));
+      const color = sanitizeHexColor(colors[starNum], "#3b82f6");
+      const stars = "\u2605".repeat(starNum);
       parts.push(
         `<text x="4" y="${y + 15}" font-size="12" fill="currentColor" opacity="0.85">${escapeXml(stars)}</text>`,
         `<rect x="${labelW}" y="${y + 2}" width="${trackW}" height="${barH - 4}" rx="4" fill="currentColor" opacity="0.08"/>`,
         w > 0 ? `<rect x="${labelW}" y="${y + 2}" width="${w}" height="${barH - 4}" rx="4" fill="${color}"/>` : "",
-        `<text x="${labelW + trackW + 8}" y="${y + 15}" font-size="11" fill="currentColor" opacity="0.75">${count} (${pct}%)</text>`
+        `<text x="${labelW + trackW + 8}" y="${y + 15}" font-size="11" fill="currentColor" opacity="0.75">${escapeXml(`${count} (${pct}%)`)}</text>`
       );
     });
     parts.push("</svg>");
@@ -4180,8 +4267,8 @@ var doubanExporter = (() => {
   }
   function renderYearlyTrendSvg(yearlyTimeline, options = {}) {
     const rows = Array.isArray(yearlyTimeline) ? yearlyTimeline.slice(-14) : [];
-    const width = Number(options.width) || 480;
-    const height = Number(options.height) || 190;
+    const width = safeFiniteNumber(options.width, 480, 240, 1200);
+    const height = safeFiniteNumber(options.height, 190, 120, 600);
     if (!rows.length) {
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="\u5E74\u5EA6\u8D8B\u52BF\u56FE"><text x="${width / 2}" y="${height / 2}" text-anchor="middle" font-size="13" fill="currentColor" opacity="0.5">\u6682\u65E0\u5E26\u65E5\u671F\u7684\u5E74\u5EA6\u8BB0\u5F55</text></svg>`;
     }
@@ -4190,7 +4277,7 @@ var doubanExporter = (() => {
     const padBottom = 30;
     const plotW = width - padX * 2;
     const plotH = height - padTop - padBottom;
-    const maxVal = Math.max(1, ...rows.map((r) => Number(r.total) || 0));
+    const maxVal = Math.max(1, ...rows.map((r) => safeFiniteNumber(r && r.total, 0, 0)));
     const slotW = plotW / rows.length;
     const barW = Math.max(10, Math.min(34, Math.floor(slotW * 0.62)));
     const parts = [
@@ -4198,39 +4285,45 @@ var doubanExporter = (() => {
       `<line x1="${padX}" y1="${padTop + plotH}" x2="${width - padX}" y2="${padTop + plotH}" stroke="currentColor" stroke-opacity="0.18"/>`
     ];
     rows.forEach((row, idx) => {
-      const val = Number(row.total) || 0;
+      const val = safeFiniteNumber(row && row.total, 0, 0);
       const h = val > 0 ? Math.max(4, Math.round(val / maxVal * plotH)) : 0;
-      const cx = padX + idx * slotW + slotW / 2;
+      const cx = roundTo(padX + idx * slotW + slotW / 2, 2);
       const x = Math.round(cx - barW / 2);
       const y = padTop + plotH - h;
+      const rawYear = toStr(row && row.year);
+      const yearMatch = rawYear.match(/^(\d{4})$/) || rawYear.match(/(\d{4})/);
+      const yearStr = yearMatch ? yearMatch[1] : "----";
       parts.push(
-        `<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="#1b7f4b" opacity="0.88"><title>${escapeXml(row.year)} \u5E74\uFF1A${val} \u6761</title></rect>`,
+        `<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="#1b7f4b" opacity="0.88"><title>${escapeXml(yearStr)} \u5E74\uFF1A${val} \u6761</title></rect>`,
         `<text x="${cx}" y="${Math.max(14, y - 6)}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.8">${val}</text>`,
-        `<text x="${cx}" y="${padTop + plotH + 16}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${escapeXml(String(row.year).slice(-2))}</text>`
+        `<text x="${cx}" y="${padTop + plotH + 16}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${escapeXml(yearStr.slice(-2))}</text>`
       );
     });
     parts.push("</svg>");
     return parts.join("");
   }
   function renderMediaDonutSvg(byMedia, options = {}) {
-    const rows = Array.isArray(byMedia) ? byMedia.filter((r2) => r2.count > 0) : [];
-    const size = Number(options.size) || 176;
+    const rows = Array.isArray(byMedia) ? byMedia.filter((r2) => r2 && safeFiniteNumber(r2.count, 0, 0) > 0) : [];
+    const size = safeFiniteNumber(options.size, 176, 100, 480);
     const cx = size / 2;
     const cy = size / 2;
     const r = size * 0.36;
     const strokeW = size * 0.14;
     const circumference = 2 * Math.PI * r;
-    const total = rows.reduce((s, item) => s + item.count, 0);
+    const total = rows.reduce((s, item) => s + safeFiniteNumber(item.count, 0, 0), 0);
     const parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="\u5A92\u4F53\u5360\u6BD4\u73AF\u5F62\u56FE">`,
       `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="currentColor" stroke-opacity="0.08" stroke-width="${strokeW}"/>`
     ];
     let offset = 0;
     for (const row of rows) {
-      const frac = total > 0 ? row.count / total : 0;
+      const count = safeFiniteNumber(row.count, 0, 0);
+      const share = safeFiniteNumber(row.share, 0, 0, 100);
+      const frac = total > 0 ? count / total : 0;
       const segLen = frac * circumference;
+      const color = sanitizeHexColor(row.color, "#94a3b8");
       parts.push(
-        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${escapeXml(row.color)}" stroke-width="${strokeW}" stroke-dasharray="${roundTo(segLen, 2)} ${roundTo(circumference - segLen, 2)}" stroke-dashoffset="${roundTo(-offset, 2)}" transform="rotate(-90 ${cx} ${cy})"><title>${escapeXml(row.label)}\uFF1A${row.count} \u6761 (${row.share}%)</title></circle>`
+        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-dasharray="${roundTo(segLen, 2)} ${roundTo(circumference - segLen, 2)}" stroke-dashoffset="${roundTo(-offset, 2)}" transform="rotate(-90 ${cx} ${cy})"><title>${escapeXml(row.label)}\uFF1A${count} \u6761 (${share}%)</title></circle>`
       );
       offset += segLen;
     }
@@ -4252,12 +4345,19 @@ var doubanExporter = (() => {
   function generateCultureReportMarkdown(rawItems, options = {}) {
     const stats = analyzeArchive(rawItems, options);
     const ov = stats.overview;
-    const title = options.title || (stats.filterYear ? `${stats.filterYear} \u5E74\u8C46\u74E3\u4E66\u5F71\u97F3\u5E74\u5EA6\u6587\u5316\u6863\u6848` : "\u4E2A\u4EBA\u8C46\u74E3\u4E66\u5F71\u97F3\u6587\u5316\u6863\u6848\u7EDF\u8BA1\u62A5\u544A");
+    const title = toStr(options.title) || (stats.filterYear ? `${stats.filterYear} \u5E74\u8C46\u74E3\u4E66\u5F71\u97F3\u5E74\u5EA6\u6587\u5316\u6863\u6848` : "\u4E2A\u4EBA\u8C46\u74E3\u4E66\u5F71\u97F3\u6587\u5316\u6863\u6848\u7EDF\u8BA1\u62A5\u544A");
     const lines = [];
     lines.push(`# ${title}`);
     lines.push("");
     lines.push(`- \u751F\u6210\u65F6\u95F4\uFF1A${options.generatedAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`);
-    lines.push(`- \u6536\u5F55\u603B\u8BA1\uFF1A**${ov.total}** \u6761\uFF08\u5DF2\u8BC4\u5206 ${ov.ratedCount} \u6761 / \u5360\u6BD4 ${ov.ratedRate}%\uFF0C\u542B\u77ED\u8BC4\u6216\u6B63\u6587 ${ov.commentedCount} \u6761 / \u7D2F\u8BA1 ${ov.totalCommentChars} \u5B57\uFF09`);
+    if (ov.total === 0) {
+      lines.push("- \u6536\u5F55\u603B\u8BA1\uFF1A**0** \u6761\uFF08\u5F53\u524D\u7B5B\u9009\u8303\u56F4\u5185\u6682\u65E0\u4E66\u5F71\u97F3\u3001\u65E5\u8BB0\u6216\u5E7F\u64AD\u8BB0\u5F55\uFF09");
+      lines.push("");
+      return lines.join("\n");
+    }
+    const dedupeHint = ov.duplicateRemoved > 0 ? `\uFF08\u5DF2\u81EA\u52A8\u53BB\u91CD ${ov.duplicateRemoved} \u6761\u91CD\u590D\u8BB0\u5F55\uFF09` : "";
+    const ratingRateHint = ov.scoreableCount > 0 ? `\u4E66\u5F71\u97F3\u5DF2\u8BC4\u5206 ${ov.ratedCount} / ${ov.scoreableCount} \u6761\uFF08\u8986\u76D6\u7387 ${ov.ratedRate}%\uFF09` : `\u5DF2\u8BC4\u5206 ${ov.ratedCount} \u6761`;
+    lines.push(`- \u6536\u5F55\u603B\u8BA1\uFF1A**${ov.total}** \u6761${dedupeHint}\uFF1B${ratingRateHint}\uFF1B\u542B\u77ED\u8BC4\u6216\u6B63\u6587 ${ov.commentedCount} \u6761\uFF08\u7D2F\u8BA1 ${ov.totalCommentChars} \u5B57\uFF09`);
     if (ov.firstDate && ov.lastDate) {
       lines.push(`- \u65F6\u95F4\u8DE8\u5EA6\uFF1A${ov.firstDate} \u81F3 ${ov.lastDate}\uFF08\u8986\u76D6 ${ov.activeYears} \u4E2A\u5E74\u4EFD / ${ov.activeMonths} \u4E2A\u6D3B\u8DC3\u6708\u4EFD\uFF09`);
     }
@@ -4281,7 +4381,7 @@ var doubanExporter = (() => {
       lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
       for (const m of stats.byMedia) {
         lines.push(
-          `| ${m.label} | ${m.count} | ${m.share}% | ${m.status.collect} | ${m.status.do} | ${m.status.wish} | ${m.avgRating || "\u2014"} | ${m.avgDoubanRating || "\u2014"} |`
+          `| ${escapeMdCell(m.label)} | ${m.count} | ${m.share}% | ${m.status.collect} | ${m.status.do} | ${m.status.wish} | ${m.avgRating || "\u2014"} | ${m.avgDoubanRating || "\u2014"} |`
         );
       }
       lines.push("");
@@ -4308,16 +4408,16 @@ var doubanExporter = (() => {
     if (stats.topTags.length) {
       lines.push("## \u56DB\u3001\u9AD8\u9891\u4E2A\u4EBA\u6807\u7B7E");
       lines.push("");
-      lines.push(stats.topTags.map((t) => `\`#${t.tag}\` (${t.count})`).join(" \xB7 "));
+      lines.push(stats.topTags.map((t) => `\`#${escapeMdCell(t.tag)}\` (${t.count})`).join(" \xB7 "));
       lines.push("");
     }
     if (stats.topCreators.length) {
-      lines.push("## \u4E94\u3001\u9AD8\u9891\u521B\u4F5C\u8005\uFF08\u4F5C\u8005 / \u5BFC\u6F14 / \u97F3\u4E50\u4EBA / \u5F00\u53D1\u5546\uFF09");
+      lines.push("## \u4E94\u3001\u9AD8\u9891\u521B\u4F5C\u8005\uFF08\u4F5C\u8005 / \u5BFC\u6F14 / \u97F3\u4E50\u4EBA\uFF09");
       lines.push("");
       lines.push("| \u521B\u4F5C\u8005 | \u4F5C\u54C1\u6570 | \u6211\u7684\u5747\u5206 | \u4EE3\u8868\u4F5C\u54C1 |");
       lines.push("| --- | ---: | ---: | --- |");
       for (const c of stats.topCreators.slice(0, 12)) {
-        lines.push(`| ${c.name} | ${c.count} | ${c.avgRating || "\u2014"} | ${c.titles.slice(0, 3).join(" / ")} |`);
+        lines.push(`| ${escapeMdCell(c.name)} | ${c.count} | ${c.avgRating || "\u2014"} | ${escapeMdCell(c.titles.slice(0, 3).join(" / "))} |`);
       }
       lines.push("");
     }
@@ -4325,24 +4425,26 @@ var doubanExporter = (() => {
     if (rc.consensusFavorites.length || rc.underratedGems.length || rc.overratedDissent.length) {
       lines.push("## \u516D\u3001\u8BC4\u5206\u6D1E\u5BDF");
       lines.push("");
+      lines.push(`> \u53E3\u5F84\u8BF4\u660E\uFF1A\u57FA\u4E8E\u540C\u65F6\u5177\u5907\u4E2A\u4EBA\u661F\u7EA7\u4E0E\u8C46\u74E3\u8BC4\u5206\u7684 **${rc.comparedCount}** \u90E8\u4E66\u5F71\u97F3\u4F5C\u54C1\uFF0C\u5C06 5 \u661F\u5236\u6298\u7B97\u4E3A 10 \u5206\u5236\uFF08\u661F\u7EA7 \xD7 2\uFF09\u4E0E\u8C46\u74E3\u8BC4\u5206\u5BF9\u6BD4\u3002`);
+      lines.push("");
       if (rc.consensusFavorites.length) {
         lines.push("### \u795E\u4F5C\u5171\u8BC6\uFF08\u6211\u6253 5 \u661F & \u8C46\u74E3 \u2265 8.5\uFF09");
         for (const x of rc.consensusFavorites.slice(0, 5)) {
-          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u8C46\u74E3 ${x.doubanRating}\uFF09`);
+          lines.push(`- **${escapeMdCell(x.title)}**\uFF08${x.mediaLabel}\uFF0C\u8C46\u74E3 ${x.doubanRating}\uFF09`);
         }
         lines.push("");
       }
       if (rc.underratedGems.length) {
         lines.push("### \u79C1\u85CF\u5B9D\u85CF\uFF08\u6211\u7684\u8BC4\u5206\u663E\u8457\u9AD8\u4E8E\u8C46\u74E3\u5927\u4F17\u5747\u5206\uFF09");
         for (const x of rc.underratedGems.slice(0, 5)) {
-          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C +${x.delta}\uFF09`);
+          lines.push(`- **${escapeMdCell(x.title)}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C +${x.delta}\uFF09`);
         }
         lines.push("");
       }
       if (rc.overratedDissent.length) {
         lines.push("### \u9006\u98CE\u62D4\u8349\uFF08\u8C46\u74E3\u9AD8\u5206\u4F46\u6211\u7ED9\u5206\u514B\u5236\uFF09");
         for (const x of rc.overratedDissent.slice(0, 5)) {
-          lines.push(`- **${x.title}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C ${x.delta}\uFF09`);
+          lines.push(`- **${escapeMdCell(x.title)}**\uFF08${x.mediaLabel}\uFF0C\u6211 ${x.myRating}\u2605 / \u8C46\u74E3 ${x.doubanRating}\uFF0C\u5DEE\u503C ${x.delta}\uFF09`);
         }
         lines.push("");
       }
@@ -4360,26 +4462,21 @@ var doubanExporter = (() => {
   var STATUS_LABEL_MAP = Object.freeze({
     book: { wish: "\u60F3\u8BFB", do: "\u5728\u8BFB", collect: "\u8BFB\u8FC7" },
     movie: { wish: "\u60F3\u770B", do: "\u5728\u770B", collect: "\u770B\u8FC7" },
-    music: { wish: "\u60F3\u542C", do: "\u5728\u542C", collect: "\u542C\u8FC7" },
-    game: { wish: "\u60F3\u73A9", do: "\u5728\u73A9", collect: "\u73A9\u8FC7" },
-    drama: { wish: "\u60F3\u770B", do: "\u5728\u770B", collect: "\u770B\u8FC7" }
+    music: { wish: "\u60F3\u542C", do: "\u5728\u542C", collect: "\u542C\u8FC7" }
   });
   var STATUS_CODE_ALIASES = Object.freeze({
     wish: "wish",
     \u60F3\u8BFB: "wish",
     \u60F3\u770B: "wish",
     \u60F3\u542C: "wish",
-    \u60F3\u73A9: "wish",
     do: "do",
     \u5728\u8BFB: "do",
     \u5728\u770B: "do",
     \u5728\u542C: "do",
-    \u5728\u73A9: "do",
     collect: "collect",
     \u8BFB\u8FC7: "collect",
     \u770B\u8FC7: "collect",
-    \u542C\u8FC7: "collect",
-    \u73A9\u8FC7: "collect"
+    \u542C\u8FC7: "collect"
   });
   function toStr2(value) {
     if (value === null || value === void 0) return "";
@@ -4446,27 +4543,6 @@ var doubanExporter = (() => {
       push("\u51FA\u7248\u8005", item.publisher);
       push("\u4ECB\u8D28", item.medium);
       push("\u5531\u7247\u6570", item.discCount);
-    } else if (media === "game") {
-      push("\u5E73\u53F0", item.platforms || item.platform);
-      push("\u7C7B\u578B", item.genres || item.genre);
-      push("\u5F00\u53D1\u5546", item.developer);
-      push("\u53D1\u884C\u5546", item.publisher);
-      push("\u53D1\u884C\u65E5\u671F", item.releaseDate || item.year);
-      push("\u522B\u540D", item.aliases);
-    } else if (media === "drama") {
-      push("\u5BFC\u6F14", item.director);
-      push("\u7F16\u5267", item.writer);
-      push("\u4E3B\u6F14", item.actors || item.cast);
-      push("\u5267\u56E2", item.troupe || item.producer);
-      push("\u5267\u573A", item.venue);
-      push("\u7C7B\u578B", item.genres || item.genre);
-      push("\u9996\u6F14\u65E5\u671F", item.premiereDate || item.releaseDate || item.year);
-    } else if (media === "review") {
-      push("\u5173\u8054\u6761\u76EE", item.subjectTitle);
-      push("\u6761\u76EE\u5206\u7C7B", item.subjectMediaLabel || item.subjectMedia);
-      push("\u6709\u7528\u6570", item.usefulCount);
-      push("\u56DE\u5E94\u6570", item.replyCount);
-      if (item.hasSpoiler) push("\u5267\u900F\u63D0\u793A", "\u542B\u5267\u900F");
     } else if (media === "note") {
       push("\u53D1\u5E03\u65F6\u95F4", item.publishedAt || item.dateText);
       push("\u5206\u7C7B", item.category);
@@ -4505,7 +4581,7 @@ var doubanExporter = (() => {
       id: toStr2(safe.subjectId || safe.id || `${media}-${index + 1}`),
       media,
       mediaLabel: meta.label,
-      mediaColor: meta.color,
+      mediaColor: sanitizeHexColor(meta.color, "#1b7f4b"),
       mediaShort: meta.short,
       title,
       subtitle: toStr2(safe.subtitle || safe.originalTitle || safe.subjectTitle),
@@ -5110,8 +5186,20 @@ button, input, select { font: inherit; color: inherit; }
 @media (max-width: 640px) {
   .topbar-inner { padding: 12px 14px; }
   .container { padding: 14px; }
-  .gallery-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  .toolbar { gap: 8px; }
+  .search-input, .filter-select { width: 100%; min-width: 0; }
+  .gallery-grid { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 12px; }
   .list-row { grid-template-columns: 46px 1fr; }
+  .modal-backdrop { padding: 10px; }
+  .modal-dialog { padding: 16px; max-height: 92vh; }
+}
+.cover-media {
+  width: 100%;
+  height: 100%;
+}
+.card:focus-visible, .list-row:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 @media print {
   .topbar, .toolbar, .media-tabs, .active-tag-bar, .load-more-wrap, .modal-backdrop { display: none !important; }
@@ -5232,6 +5320,24 @@ button, input, select { font: inherit; color: inherit; }
   var MEDIA_LABELS = payload.mediaLabels || {};
   var PAGE_SIZE = 48;
 
+  // \u9884\u8BA1\u7B97\u68C0\u7D22\u7D22\u5F15\u4E0E\u5A92\u4F53\u8BA1\u6570\uFF0C\u907F\u514D\u5927\u578B\u6863\u6848\u6BCF\u6B21\u8F93\u5165\u6216\u7FFB\u9875\u65F6\u91CD\u590D\u5206\u914D\u5927\u91CF\u5B57\u7B26\u4E32
+  var MEDIA_COUNTS = { all: ALL_ITEMS.length };
+  var SEARCH_INDEX = new Array(ALL_ITEMS.length);
+  for (var initIdx = 0; initIdx < ALL_ITEMS.length; initIdx++) {
+    var it0 = ALL_ITEMS[initIdx];
+    it0._idx = initIdx;
+    MEDIA_COUNTS[it0.media] = (MEDIA_COUNTS[it0.media] || 0) + 1;
+    SEARCH_INDEX[initIdx] = [
+      it0.title,
+      it0.subtitle,
+      (it0.creators || []).join(' '),
+      it0.comment,
+      it0.body,
+      it0.summary,
+      (it0.tags || []).join(' ')
+    ].join(' ').toLowerCase();
+  }
+
   var state = {
     mode: 'gallery',
     media: 'all',
@@ -5245,7 +5351,8 @@ button, input, select { font: inherit; color: inherit; }
     view: 'grid',
     limit: PAGE_SIZE,
     filtered: [],
-    modalIndex: -1
+    modalIndex: -1,
+    lastTriggerEl: null
   };
 
   function esc(s) {
@@ -5259,7 +5366,13 @@ button, input, select { font: inherit; color: inherit; }
 
   function safeUrl(u) {
     var str = String(u || '').trim();
+    if (!str || /[\\s"'<>\\x00-\\x1f]/.test(str)) return '';
     return /^https?:\\/\\//i.test(str) ? str : '';
+  }
+
+  function safeColor(c) {
+    var str = String(c || '').trim();
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(str) ? str : '#1b7f4b';
   }
 
   function starsText(n) {
@@ -5299,21 +5412,16 @@ button, input, select { font: inherit; color: inherit; }
   function renderMediaTabs() {
     var wrap = document.getElementById('media-tabs');
     if (!wrap) return;
-    var counts = { all: ALL_ITEMS.length };
-    for (var i = 0; i < ALL_ITEMS.length; i++) {
-      var m = ALL_ITEMS[i].media;
-      counts[m] = (counts[m] || 0) + 1;
-    }
-    var tabs = [['all', '\u5168\u90E8', counts.all]];
+    var tabs = [['all', '\u5168\u90E8', MEDIA_COUNTS.all]];
     for (var k = 0; k < MEDIA_ORDER.length; k++) {
       var code = MEDIA_ORDER[k];
-      if (counts[code]) tabs.push([code, MEDIA_LABELS[code] || code, counts[code]]);
+      if (MEDIA_COUNTS[code]) tabs.push([code, MEDIA_LABELS[code] || code, MEDIA_COUNTS[code]]);
     }
-    if (counts.other) tabs.push(['other', '\u5176\u4ED6', counts.other]);
+    if (MEDIA_COUNTS.other) tabs.push(['other', '\u5176\u4ED6', MEDIA_COUNTS.other]);
 
     wrap.innerHTML = tabs.map(function (t) {
       var active = state.media === t[0] ? ' active' : '';
-      return '<button type="button" class="tab-pill' + active + '" data-media="' + esc(t[0]) + '">' +
+      return '<button type="button" class="tab-pill' + active + '" data-media="' + esc(t[0]) + '" aria-pressed="' + (state.media === t[0] ? 'true' : 'false') + '">' +
         esc(t[1]) + '<span class="tab-count">' + t[2] + '</span></button>';
     }).join('');
   }
@@ -5333,15 +5441,7 @@ button, input, select { font: inherit; color: inherit; }
         if (!item.myRating || item.myRating < minR) return false;
       }
       if (q) {
-        var hay = [
-          item.title,
-          item.subtitle,
-          (item.creators || []).join(' '),
-          item.comment,
-          item.body,
-          item.summary,
-          (item.tags || []).join(' ')
-        ].join(' ').toLowerCase();
+        var hay = SEARCH_INDEX[item._idx] || '';
         if (hay.indexOf(q) === -1) return false;
       }
       return true;
@@ -5361,16 +5461,17 @@ button, input, select { font: inherit; color: inherit; }
 
   function renderFallbackCover(item) {
     var ch = (item.title || item.mediaShort || '\u8C46').slice(0, 1);
-    return '<div class="cover-fallback" style="background:' + esc(item.mediaColor || '#1b7f4b') + '">' +
+    return '<div class="cover-fallback" style="background:' + safeColor(item.mediaColor) + '">' +
       '<div class="cover-fallback-char">' + esc(ch) + '</div>' +
       '<div class="cover-fallback-sub">' + esc(item.title) + '</div></div>';
   }
 
   function renderCard(item, idx) {
     var coverUrl = safeUrl(item.cover);
+    var color = safeColor(item.mediaColor);
     var coverHtml = coverUrl
-      ? '<img src="' + esc(coverUrl) + '" alt="' + esc(item.title) + '" loading="lazy" referrerpolicy="no-referrer" data-fallback-idx="' + idx + '">'
-      : renderFallbackCover(item);
+      ? '<div class="cover-media"><img src="' + esc(coverUrl) + '" alt="' + esc(item.title) + '" loading="lazy" referrerpolicy="no-referrer" data-fallback-idx="' + idx + '"></div>'
+      : '<div class="cover-media">' + renderFallbackCover(item) + '</div>';
     var statusBadge = item.statusLabel ? '<span class="badge">' + esc(item.statusLabel) + '</span>' : '';
     var privBadge = item.visibility === 'private' ? '<span class="badge">\u4EC5\u81EA\u5DF1\u53EF\u89C1</span>' : '';
     var creators = (item.creators || []).slice(0, 2).join(' / ');
@@ -5379,9 +5480,9 @@ button, input, select { font: inherit; color: inherit; }
       return '<span class="mini-tag">#' + esc(t) + '</span>';
     }).join('');
 
-    return '<article class="card" data-open-idx="' + idx + '" tabindex="0">' +
+    return '<article class="card" role="button" data-open-idx="' + idx + '" tabindex="0" aria-label="\u67E5\u770B\u8BE6\u60C5\uFF1A' + esc(item.title) + '">' +
       '<div class="card-cover">' + coverHtml +
-        '<div class="card-badges"><span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+        '<div class="card-badges"><span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
         '<span>' + statusBadge + ' ' + privBadge + '</span></div>' +
       '</div>' +
       '<div class="card-body">' +
@@ -5402,16 +5503,17 @@ button, input, select { font: inherit; color: inherit; }
 
   function renderListRow(item, idx) {
     var coverUrl = safeUrl(item.cover);
+    var color = safeColor(item.mediaColor);
     var thumb = coverUrl
-      ? '<div class="list-thumb"><img src="' + esc(coverUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer"></div>'
-      : '<div class="list-thumb" style="background:' + esc(item.mediaColor) + '">' + esc((item.title || '\u8C46').slice(0, 1)) + '</div>';
+      ? '<div class="list-thumb" style="background:' + color + '"><img src="' + esc(coverUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer" data-list-fallback-idx="' + idx + '"></div>'
+      : '<div class="list-thumb" style="background:' + color + '">' + esc((item.title || '\u8C46').slice(0, 1)) + '</div>';
     var creators = (item.creators || []).slice(0, 3).join(' / ');
     var snippet = (item.comment || item.body || '').slice(0, 90);
-    return '<article class="list-row" data-open-idx="' + idx + '" tabindex="0">' +
+    return '<article class="list-row" role="button" data-open-idx="' + idx + '" tabindex="0" aria-label="\u67E5\u770B\u8BE6\u60C5\uFF1A' + esc(item.title) + '">' +
       thumb +
       '<div>' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-          '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+          '<span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
           (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
           '<strong>' + esc(item.title) + '</strong>' +
         '</div>' +
@@ -5476,6 +5578,17 @@ button, input, select { font: inherit; color: inherit; }
       });
     }
 
+    var listImgs = container.querySelectorAll('img[data-list-fallback-idx]');
+    for (var li = 0; li < listImgs.length; li++) {
+      listImgs[li].addEventListener('error', function () {
+        var idx = Number(this.getAttribute('data-list-fallback-idx'));
+        var target = state.filtered[idx];
+        if (target && this.parentNode) {
+          this.parentNode.textContent = (target.title || target.mediaShort || '\u8C46').slice(0, 1);
+        }
+      });
+    }
+
     if (moreWrap) {
       if (state.filtered.length > slice.length) {
         moreWrap.classList.remove('hidden');
@@ -5487,8 +5600,9 @@ button, input, select { font: inherit; color: inherit; }
     }
   }
 
-  function openModal(idx) {
+  function openModal(idx, triggerEl) {
     if (idx < 0 || idx >= state.filtered.length) return;
+    if (triggerEl) state.lastTriggerEl = triggerEl;
     state.modalIndex = idx;
     var item = state.filtered[idx];
     var backdrop = document.getElementById('detail-modal');
@@ -5496,6 +5610,7 @@ button, input, select { font: inherit; color: inherit; }
     if (!backdrop || !content) return;
 
     var linkUrl = safeUrl(item.url);
+    var color = safeColor(item.mediaColor);
     var extraHtml = (item.extra || []).map(function (pair) {
       return '<div><span style="color:var(--text-muted);">' + esc(pair[0]) + '\uFF1A</span><b>' + esc(pair[1]) + '</b></div>';
     }).join('');
@@ -5507,14 +5622,14 @@ button, input, select { font: inherit; color: inherit; }
       '<div class="modal-head">' +
         '<div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">' +
-            '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+            '<span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
             (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
             (item.visibility === 'private' ? '<span class="mini-tag">\u4EC5\u81EA\u5DF1\u53EF\u89C1</span>' : '') +
           '</div>' +
           '<h2 style="margin:0;font-size:20px;">' + esc(item.title) + '</h2>' +
           (item.creators && item.creators.length ? '<div style="color:var(--text-muted);font-size:13px;margin-top:4px;">' + esc(item.creators.join(' / ')) + '</div>' : '') +
         '</div>' +
-        '<button type="button" class="icon-btn" id="btn-modal-close">\u5173\u95ED</button>' +
+        '<button type="button" class="icon-btn" id="btn-modal-close" aria-label="\u5173\u95ED\u8BE6\u60C5\u5F39\u7A97">\u5173\u95ED</button>' +
       '</div>' +
       '<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;">' +
         (item.myRating ? '<span class="stars" style="font-size:15px;">' + esc(starsText(item.myRating)) + ' (' + item.myRating + '/5)</span>' : '<span style="color:var(--text-muted);">\u672A\u8BC4\u5206</span>') +
@@ -5534,12 +5649,18 @@ button, input, select { font: inherit; color: inherit; }
       '</div>';
 
     backdrop.classList.add('open');
+    var closeBtn = document.getElementById('btn-modal-close');
+    if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
   }
 
   function closeModal() {
     var backdrop = document.getElementById('detail-modal');
     if (backdrop) backdrop.classList.remove('open');
     state.modalIndex = -1;
+    if (state.lastTriggerEl && typeof state.lastTriggerEl.focus === 'function') {
+      try { state.lastTriggerEl.focus(); } catch (_) {}
+    }
+    state.lastTriggerEl = null;
   }
 
   function switchMode(mode) {
@@ -5568,7 +5689,7 @@ button, input, select { font: inherit; color: inherit; }
 
     var openCard = target.closest('[data-open-idx]');
     if (openCard) {
-      openModal(Number(openCard.getAttribute('data-open-idx')));
+      openModal(Number(openCard.getAttribute('data-open-idx')), openCard);
       return;
     }
 
@@ -5653,10 +5774,26 @@ button, input, select { font: inherit; color: inherit; }
   });
 
   document.addEventListener('keydown', function (ev) {
-    if (state.modalIndex < 0) return;
-    if (ev.key === 'Escape') closeModal();
-    if (ev.key === 'ArrowLeft' && state.modalIndex > 0) openModal(state.modalIndex - 1);
-    if (ev.key === 'ArrowRight' && state.modalIndex < state.filtered.length - 1) openModal(state.modalIndex + 1);
+    if (state.modalIndex >= 0) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeModal();
+      } else if (ev.key === 'ArrowLeft' && state.modalIndex > 0) {
+        ev.preventDefault();
+        openModal(state.modalIndex - 1);
+      } else if (ev.key === 'ArrowRight' && state.modalIndex < state.filtered.length - 1) {
+        ev.preventDefault();
+        openModal(state.modalIndex + 1);
+      }
+      return;
+    }
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      var activeCard = ev.target && ev.target.closest ? ev.target.closest('[data-open-idx]') : null;
+      if (activeCard) {
+        ev.preventDefault();
+        openModal(Number(activeCard.getAttribute('data-open-idx')), activeCard);
+      }
+    }
   });
 
   function bindChange(id, prop) {
@@ -5695,9 +5832,17 @@ button, input, select { font: inherit; color: inherit; }
 `;
   }
   function buildHtmlGallery(rawItems, options = {}) {
-    const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
+    const shouldDedupe = options.dedupe !== false;
+    const deduped = shouldDedupe ? dedupeArchiveItems(rawItems) : {
+      items: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [],
+      rawCount: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object").length : 0,
+      duplicateRemoved: 0
+    };
+    const list = deduped.items;
     const normalized = list.map((item, idx) => normalizeGalleryItem(item, idx));
-    const stats = analyzeArchive(list);
+    const stats = analyzeArchive(list, { dedupe: false });
+    stats.overview.rawCount = deduped.rawCount;
+    stats.overview.duplicateRemoved = deduped.duplicateRemoved;
     const ov = stats.overview;
     const generatedAt = toStr2(options.generatedAt) || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
     const ownerName = toStr2(options.ownerName);
@@ -5773,9 +5918,9 @@ button, input, select { font: inherit; color: inherit; }
         <input type="search" id="search-input" class="search-input" placeholder="\u641C\u7D22\u6807\u9898\u3001\u4F5C\u8005/\u5BFC\u6F14\u3001\u77ED\u8BC4\u3001\u6B63\u6587\u6216\u6807\u7B7E\u2026" aria-label="\u641C\u7D22\u6761\u76EE">
         <select id="filter-status" class="filter-select" aria-label="\u6309\u72B6\u6001\u7B5B\u9009">
           <option value="all">\u5168\u90E8\u72B6\u6001</option>
-          <option value="collect">\u5DF2\u5B8C\u6210\uFF08\u8BFB/\u770B/\u542C/\u73A9\u8FC7\uFF09</option>
-          <option value="do">\u8FDB\u884C\u4E2D\uFF08\u5728\u8BFB/\u770B/\u542C/\u73A9\uFF09</option>
-          <option value="wish">\u610F\u5411\uFF08\u60F3\u8BFB/\u770B/\u542C/\u73A9\uFF09</option>
+          <option value="collect">\u5DF2\u5B8C\u6210\uFF08\u8BFB/\u770B/\u542C\u8FC7\uFF09</option>
+          <option value="do">\u8FDB\u884C\u4E2D\uFF08\u5728\u8BFB/\u770B/\u542C\uFF09</option>
+          <option value="wish">\u610F\u5411\uFF08\u60F3\u8BFB/\u770B/\u542C\uFF09</option>
         </select>
         <select id="filter-rating" class="filter-select" aria-label="\u6309\u8BC4\u5206\u7B5B\u9009">
           <option value="all">\u5168\u90E8\u8BC4\u5206</option>
@@ -5836,742 +5981,6 @@ button, input, select { font: inherit; color: inherit; }
     };
   }
 
-  // src/xlsx-builder.mjs
-  var TEXT_FIELDS = /* @__PURE__ */ new Set([
-    "identifier",
-    "subjectId",
-    "link",
-    "cover",
-    "publishedAt",
-    "markedAt",
-    "dateText",
-    "mediaType",
-    "status",
-    "fetchStatus",
-    "fetchError",
-    "year",
-    "price",
-    "genre",
-    "bodyMarkdown",
-    "bodyText",
-    "rawInfo",
-    "imdb",
-    "broadcastId"
-  ]);
-  var NUMERIC_FIELDS = /* @__PURE__ */ new Set([
-    "doubanRating",
-    "myRating"
-  ]);
-  var WIDE_FIELDS = /* @__PURE__ */ new Set(["title", "comment", "summary", "bodyMarkdown", "repost", "link", "cover"]);
-  var NARROW_FIELDS = /* @__PURE__ */ new Set(["status", "myRating", "doubanRating", "year", "pages", "discCount", "price"]);
-  function escapeXml2(text) {
-    return cleanXmlControlChars(
-      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
-    );
-  }
-  function toCellString(value) {
-    if (value === null || value === void 0) return "";
-    return String(value);
-  }
-  function colName(n) {
-    let result = "";
-    let idx = n;
-    while (idx >= 0) {
-      result = String.fromCharCode(65 + idx % 26) + result;
-      idx = Math.floor(idx / 26) - 1;
-    }
-    return result;
-  }
-  function isNumericCell(key, rawValue) {
-    if (TEXT_FIELDS.has(key)) return false;
-    if (NUMERIC_FIELDS.has(key)) {
-      const n = Number(rawValue);
-      return Number.isFinite(n) && String(rawValue).trim() !== "";
-    }
-    return false;
-  }
-  function sanitizeSheetName(rawName, usedNames = /* @__PURE__ */ new Set()) {
-    const cleaned = String(rawName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim();
-    const base = Array.from(cleaned || "Sheet").slice(0, 31).join("") || "Sheet";
-    let candidate = base;
-    let seq = 2;
-    while (usedNames.has(candidate.toLowerCase())) {
-      const suffix = ` (${seq})`;
-      candidate = Array.from(base).slice(0, Math.max(1, 31 - suffix.length)).join("") + suffix;
-      seq += 1;
-    }
-    usedNames.add(candidate.toLowerCase());
-    return candidate;
-  }
-  function buildMultiSheetXlsx(sheets) {
-    const list = Array.isArray(sheets) && sheets.length ? sheets.filter((s) => s && Array.isArray(s.headers) && s.headers.length > 0) : [];
-    if (!list.length) {
-      throw new Error("buildMultiSheetXlsx \u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u542B\u8868\u5934\u7684\u5DE5\u4F5C\u8868");
-    }
-    const sharedStrings = [];
-    const sharedStringIndex = /* @__PURE__ */ new Map();
-    let stringCellRefs = 0;
-    const getStringIndex = (text) => {
-      const cached = sharedStringIndex.get(text);
-      if (cached !== void 0) {
-        stringCellRefs += 1;
-        return cached;
-      }
-      const idx = sharedStrings.length;
-      sharedStrings.push(text);
-      sharedStringIndex.set(text, idx);
-      stringCellRefs += 1;
-      return idx;
-    };
-    const usedSheetNames = /* @__PURE__ */ new Set();
-    const sheetEntries = [];
-    list.forEach((sheet, idx) => {
-      const sheetNum = idx + 1;
-      const sheetName = sanitizeSheetName(sheet.name || `Sheet${sheetNum}`, usedSheetNames);
-      const headers = sheet.headers;
-      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
-      const colKeys = headers.map((h) => h.key);
-      const colLabels = headers.map((h) => h.label);
-      const colCount = colKeys.length;
-      const lastCol = colName(colCount - 1);
-      const lastRow = rows.length + 1;
-      let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
-      for (let ci = 0; ci < colCount; ci++) {
-        const c = ci + 1;
-        const key = colKeys[ci];
-        const width = WIDE_FIELDS.has(key) ? 32 : NARROW_FIELDS.has(key) ? 12 : 20;
-        sheetXml += `<col min="${c}" max="${c}" width="${width}" customWidth="1"/>`;
-      }
-      sheetXml += '</cols><sheetData><row r="1">';
-      for (let ci = 0; ci < colCount; ci++) {
-        const colChar = colName(ci);
-        sheetXml += `<c r="${colChar}1" t="s"><v>${getStringIndex(colLabels[ci])}</v></c>`;
-      }
-      sheetXml += "</row>";
-      rows.forEach((row, ri) => {
-        const r = ri + 2;
-        sheetXml += `<row r="${r}">`;
-        colKeys.forEach((key, ci) => {
-          const colChar = colName(ci);
-          const rawVal = row && row[key] !== void 0 && row[key] !== null ? row[key] : "";
-          if (isNumericCell(key, rawVal)) {
-            sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml2(String(rawVal))}</v></c>`;
-          } else {
-            const si = getStringIndex(toCellString(rawVal));
-            sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
-          }
-        });
-        sheetXml += "</row>";
-      });
-      sheetXml += "</sheetData></worksheet>";
-      sheetEntries.push({
-        sheetNum,
-        sheetName,
-        relId: `rId${sheetNum}`,
-        partPath: `xl/worksheets/sheet${sheetNum}.xml`,
-        target: `worksheets/sheet${sheetNum}.xml`,
-        xml: sheetXml
-      });
-    });
-    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml2(s)}</t></si>`).join("") + "</sst>";
-    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheetEntries.map((s) => `<sheet name="${escapeXml2(s.sheetName)}" sheetId="${s.sheetNum}" r:id="${s.relId}"/>`).join("") + "</sheets></workbook>";
-    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheetEntries.map(
-      (s) => `<Override PartName="/${s.partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
-    ).join("") + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
-    const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
-    const sstRelId = `rId${sheetEntries.length + 1}`;
-    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheetEntries.map(
-      (s) => `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.target}"/>`
-    ).join("") + `<Relationship Id="${sstRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
-    const files = [
-      { name: "[Content_Types].xml", content: contentTypesXml2 },
-      { name: "_rels/.rels", content: relsXml },
-      { name: "xl/workbook.xml", content: workbookXml },
-      { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
-      ...sheetEntries.map((s) => ({ name: s.partPath, content: s.xml })),
-      { name: "xl/sharedStrings.xml", content: sstXml }
-    ];
-    return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
-  }
-  function buildXlsx(rows, headers, options = {}) {
-    return buildMultiSheetXlsx([
-      {
-        name: options && options.sheetName || "Sheet1",
-        rows,
-        headers
-      }
-    ]);
-  }
-  var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-
-  // src/extended-media-parser.mjs
-  var EXTENDED_MEDIA_TYPES = Object.freeze({
-    REVIEW: "review",
-    GAME: "game",
-    DRAMA: "drama"
-  });
-  var EXTENDED_STATUS_LABELS = Object.freeze({
-    game: Object.freeze({ collect: "\u73A9\u8FC7", do: "\u5728\u73A9", wish: "\u60F3\u73A9" }),
-    drama: Object.freeze({ collect: "\u770B\u8FC7", do: "\u5728\u770B", wish: "\u60F3\u770B" })
-  });
-  var EXTENDED_TASK_DEFS = Object.freeze([
-    Object.freeze({ key: "review", media: "review", mode: "all", label: "\u957F\u8BC4\uFF08\u4E66\u8BC4/\u5F71\u8BC4/\u4E50\u8BC4\uFF09", path: "reviews", action: "" }),
-    Object.freeze({ key: "game-collect", media: "game", mode: "collect", label: "\u73A9\u8FC7\u7684\u6E38\u620F", path: "games", action: "collect" }),
-    Object.freeze({ key: "game-do", media: "game", mode: "do", label: "\u5728\u73A9\u7684\u6E38\u620F", path: "games", action: "do" }),
-    Object.freeze({ key: "game-wish", media: "game", mode: "wish", label: "\u60F3\u73A9\u7684\u6E38\u620F", path: "games", action: "wish" }),
-    Object.freeze({ key: "drama-collect", media: "drama", mode: "collect", label: "\u770B\u8FC7\u7684\u821E\u53F0\u5267", path: "drama", action: "collect" }),
-    Object.freeze({ key: "drama-do", media: "drama", mode: "do", label: "\u5728\u770B\u7684\u821E\u53F0\u5267", path: "drama", action: "do" }),
-    Object.freeze({ key: "drama-wish", media: "drama", mode: "wish", label: "\u60F3\u770B\u7684\u821E\u53F0\u5267", path: "drama", action: "wish" })
-  ]);
-  var UTF8_BOM = "\uFEFF";
-  function toStr3(value) {
-    if (value === null || value === void 0) return "";
-    return String(value).trim();
-  }
-  function cleanText(raw) {
-    return normalizeText(toStr3(raw));
-  }
-  function normalizeIsoDate(raw) {
-    const s = toStr3(raw);
-    if (!s) return "";
-    const m = s.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
-    if (m) {
-      const y = Number(m[1]);
-      const mo = Number(m[2]);
-      const d = Number(m[3]);
-      if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-        return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-      }
-    }
-    const ym = s.match(/(\d{4})[-/.年](\d{1,2})/);
-    if (ym) {
-      const y = Number(ym[1]);
-      const mo = Number(ym[2]);
-      if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12) {
-        return `${y}-${String(mo).padStart(2, "0")}`;
-      }
-    }
-    return s;
-  }
-  function parseRatingFromNode(node) {
-    if (!node || typeof node.querySelectorAll !== "function") return "";
-    const candidates = node.querySelectorAll('[class*="allstar"], [class*="rating"]');
-    for (const starEl of candidates) {
-      const cls = String(starEl.className || "");
-      const mAll = cls.match(/allstar([1-5])0\b/);
-      if (mAll) return Number(mAll[1]);
-      const mRat = cls.match(/rating([1-5])-t\b/);
-      if (mRat) return Number(mRat[1]);
-    }
-    return "";
-  }
-  function parseTagsFromNode(node) {
-    if (!node || typeof node.querySelector !== "function") return [];
-    const tags = [];
-    const seen = /* @__PURE__ */ new Set();
-    const addTag = (raw) => {
-      const t = cleanText(raw).replace(/^标签[:：]\s*/, "").replace(/^#+/, "").trim();
-      if (!t || seen.has(t)) return;
-      seen.add(t);
-      tags.push(t);
-    };
-    const tagEl = node.querySelector(".tags, .tag-list");
-    if (tagEl) {
-      const text = cleanText(tagEl.textContent || "").replace(/^标签[:：]\s*/, "");
-      for (const part of text.split(/[\s,，、/]+/)) {
-        addTag(part);
-      }
-    }
-    return tags;
-  }
-  function parseVisibilityFromNode(node) {
-    if (!node || typeof node.querySelector !== "function") return "public";
-    const privBadge = node.querySelector('.private, .only-self, .lock-icon, [data-visibility="private"]');
-    if (privBadge) return "private";
-    const metaEls = node.querySelectorAll(".date, .status, .meta, .info-meta, header");
-    for (const el of metaEls) {
-      const txt = cleanText(el.textContent || "");
-      if (/仅自己可见/.test(txt)) return "private";
-    }
-    return "public";
-  }
-  function parseCountNumber(raw) {
-    const m = toStr3(raw).match(/(\d+)/);
-    return m ? Number(m[1]) : 0;
-  }
-  function inferSubjectMediaFromUrl(url) {
-    const s = toStr3(url).toLowerCase();
-    if (s.includes("book.douban.com")) return { code: "book", label: "\u4E66\u8BC4" };
-    if (s.includes("movie.douban.com")) return { code: "movie", label: "\u5F71\u8BC4" };
-    if (s.includes("music.douban.com")) return { code: "music", label: "\u4E50\u8BC4" };
-    if (s.includes("/game/")) return { code: "game", label: "\u6E38\u620F\u8BC4\u8BBA" };
-    if (s.includes("/drama/")) return { code: "drama", label: "\u5267\u8BC4" };
-    return { code: "other", label: "\u8BC4\u8BBA" };
-  }
-  function buildExtendedMediaTasks(peopleId, options = {}) {
-    const pid = toStr3(peopleId);
-    if (!pid) {
-      throw new Error("\u7F3A\u5C11\u8C46\u74E3\u7528\u6237\u6807\u8BC6 peopleId\uFF0C\u65E0\u6CD5\u6784\u5EFA\u6269\u5C55\u54C1\u7C7B\u4EFB\u52A1");
-    }
-    const incReviews = options.includeReviews !== false;
-    const incGames = options.includeGames !== false;
-    const incDramas = options.includeDramas !== false;
-    const encodedId = encodeURIComponent(pid);
-    const tasks = [];
-    for (const def of EXTENDED_TASK_DEFS) {
-      if (def.media === "review" && !incReviews) continue;
-      if (def.media === "game" && !incGames) continue;
-      if (def.media === "drama" && !incDramas) continue;
-      const query = def.action ? `?action=${encodeURIComponent(def.action)}` : "";
-      const url = `https://www.douban.com/people/${encodedId}/${def.path}${query}`;
-      tasks.push({
-        key: def.key,
-        media: def.media,
-        mode: def.mode,
-        label: def.label,
-        url,
-        status: "pending",
-        pages: 0,
-        items: 0
-      });
-    }
-    return tasks;
-  }
-  function extractExtendedNextPageUrl(doc, currentUrl, peopleId) {
-    if (!doc || typeof doc.querySelector !== "function" || !currentUrl) return "";
-    const nextLink = doc.querySelector('.paginator .next a[href], a[rel="next"][href]');
-    if (!nextLink) return "";
-    const rawHref = toStr3(nextLink.getAttribute("href"));
-    if (!rawHref) return "";
-    try {
-      const base = new URL(currentUrl);
-      const resolved = new URL(rawHref, base);
-      if (resolved.origin !== base.origin) return "";
-      if (resolved.href === base.href) return "";
-      if (peopleId && !resolved.pathname.includes(`/people/${encodeURIComponent(peopleId)}/`)) {
-        if (!resolved.pathname.includes(`/people/${peopleId}/`)) return "";
-      }
-      return resolved.href;
-    } catch (_) {
-      return "";
-    }
-  }
-  function parseReviewListPage(doc, options = {}) {
-    if (!doc || typeof doc.querySelector !== "function") {
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
-    }
-    if (isBlockedResponse(doc)) {
-      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
-    }
-    const container = doc.querySelector(".review-list, #content .article .main-review-list, #reviews, .tlst");
-    const cards = Array.from(doc.querySelectorAll(".review-list .review-item, .main.review-item, .tlst"));
-    if (!cards.length) {
-      if (container) {
-        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u957F\u8BC4\u5217\u8868\u4E3A\u7A7A" };
-      }
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u957F\u8BC4\u5217\u8868\u5BB9\u5668" };
-    }
-    const items = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const card of cards) {
-      const reviewLink = card.querySelector('h2 a[href*="/review/"], .title a[href*="/review/"], a[href*="/review/"]');
-      const reviewHref = toStr3(reviewLink && reviewLink.getAttribute("href"));
-      const idMatch = reviewHref.match(/\/review\/(\d+)/);
-      const subjectId = idMatch ? idMatch[1] : toStr3(card.getAttribute("data-cid") || card.getAttribute("id")).replace(/\D+/g, "");
-      if (!subjectId || seen.has(subjectId)) continue;
-      seen.add(subjectId);
-      const url = reviewHref ? reviewHref.startsWith("http") ? reviewHref : `https://www.douban.com${reviewHref.startsWith("/") ? "" : "/"}${reviewHref}` : `https://www.douban.com/review/${subjectId}/`;
-      const title = cleanText(reviewLink ? reviewLink.textContent : "") || `\u957F\u8BC4 ${subjectId}`;
-      const subjectLink = card.querySelector('.subject-img, a[href*="/subject/"], a[href*="/game/"], a[href*="/drama/"]');
-      const subjectUrl = toStr3(subjectLink && subjectLink.getAttribute("href"));
-      const subjectImg = card.querySelector(".subject-img img, img.subject-cover");
-      const subjectTitle = cleanText(
-        subjectLink && (subjectLink.getAttribute("title") || subjectLink.textContent) || subjectImg && subjectImg.getAttribute("alt") || ""
-      );
-      const subjectMediaInfo = inferSubjectMediaFromUrl(subjectUrl || url);
-      const dateEl = card.querySelector(".main-meta, .date, .pubtime");
-      const publishedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
-      const myRating = parseRatingFromNode(card);
-      const shortEl = card.querySelector(".short-content, .review-short, .clst");
-      const summary = shortEl ? cleanText(visibleText(shortEl)).replace(/\s*\(展开\)\s*$/, "").replace(/\s*这篇[书影乐]评可能有剧透\s*/g, "") : "";
-      const hasSpoiler = Boolean(card.querySelector(".spoiler-tip")) || /可能有剧透/.test(cleanText(card.textContent || ""));
-      const usefulEl = card.querySelector(".action-btn.up span, .useful_count");
-      const replyEl = card.querySelector('.reply, a[href*="#comments"]');
-      const cover = toStr3(subjectImg && subjectImg.getAttribute("src"));
-      const visibility = parseVisibilityFromNode(card);
-      items.push({
-        media: EXTENDED_MEDIA_TYPES.REVIEW,
-        mediaType: EXTENDED_MEDIA_TYPES.REVIEW,
-        subjectId,
-        title,
-        url,
-        subjectTitle,
-        subjectUrl,
-        subjectMedia: subjectMediaInfo.code,
-        subjectMediaLabel: subjectMediaInfo.label,
-        myRating,
-        publishedAt,
-        markedAt: publishedAt,
-        summary,
-        bodyMarkdown: "",
-        bodyText: "",
-        usefulCount: parseCountNumber(usefulEl ? usefulEl.textContent : ""),
-        replyCount: parseCountNumber(replyEl ? replyEl.textContent : ""),
-        hasSpoiler,
-        cover,
-        visibility,
-        images: [],
-        fetchStatus: "pending"
-      });
-    }
-    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
-    return {
-      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
-      items,
-      nextUrl,
-      reason: ""
-    };
-  }
-  function parseGameListPage(doc, options = {}) {
-    if (!doc || typeof doc.querySelector !== "function") {
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
-    }
-    if (isBlockedResponse(doc)) {
-      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
-    }
-    const container = doc.querySelector(".game-list, .common-list, #content .article");
-    const cards = Array.from(doc.querySelectorAll(".game-list .common-item, .game-item, .common-list .common-item"));
-    if (!cards.length) {
-      if (container && doc.querySelector(".game-list, .common-list")) {
-        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u6E38\u620F\u5217\u8868\u4E3A\u7A7A" };
-      }
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u6E38\u620F\u5217\u8868\u5BB9\u5668" };
-    }
-    const mode = toStr3(options.mode || "collect").toLowerCase();
-    const statusLabel = EXTENDED_STATUS_LABELS.game[mode] || "\u73A9\u8FC7";
-    const items = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const card of cards) {
-      const link = card.querySelector('.title a[href*="/game/"], a[href*="/game/"]');
-      const href = toStr3(link && link.getAttribute("href"));
-      const idMatch = href.match(/\/game\/(\d+)/);
-      const subjectId = idMatch ? idMatch[1] : "";
-      if (!subjectId || seen.has(subjectId)) continue;
-      seen.add(subjectId);
-      const url = href.startsWith("http") ? href : `https://www.douban.com${href.startsWith("/") ? "" : "/"}${href}`;
-      const title = cleanText(link ? link.textContent : "") || `\u6E38\u620F ${subjectId}`;
-      const img = card.querySelector("img[src]");
-      const cover = toStr3(img && img.getAttribute("src"));
-      const descEl = card.querySelector(".desc, .meta-desc");
-      const descText = cleanText(descEl ? descEl.textContent : "");
-      const descParts = descText ? descText.split(/\s*\/\s*/).filter(Boolean) : [];
-      const releaseDate = descParts.find((p) => /\d{4}-\d{2}-\d{2}|\d{4}年|\b(19|20)\d{2}\b/.test(p)) || "";
-      const platforms = descParts.filter((p) => p !== releaseDate && /PC|PS\d|Switch|Xbox|iOS|Android|Steam|Mac|Linux|3DS|Vita|Wii|GBA/i.test(p));
-      const genres = descParts.filter((p) => p !== releaseDate && !platforms.includes(p));
-      const dateEl = card.querySelector(".rating-info .date, .date");
-      const markedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
-      const myRating = parseRatingFromNode(card);
-      const commentEl = card.querySelector(".comment, .user-comment, p.quote");
-      const comment = commentEl ? cleanText(visibleText(commentEl)) : "";
-      const tags = parseTagsFromNode(card);
-      const visibility = parseVisibilityFromNode(card);
-      items.push({
-        media: EXTENDED_MEDIA_TYPES.GAME,
-        mediaType: EXTENDED_MEDIA_TYPES.GAME,
-        subjectId,
-        title,
-        url,
-        cover,
-        collectionStatus: statusLabel,
-        status: statusLabel,
-        mode,
-        myRating,
-        doubanRating: "",
-        markedAt,
-        releaseDate,
-        platforms: platforms.join(" / "),
-        genres: genres.join(" / "),
-        developer: "",
-        publisher: "",
-        aliases: "",
-        summary: "",
-        comment,
-        tags,
-        visibility,
-        fetchStatus: "pending"
-      });
-    }
-    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
-    return {
-      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
-      items,
-      nextUrl,
-      reason: ""
-    };
-  }
-  function parseDramaListPage(doc, options = {}) {
-    if (!doc || typeof doc.querySelector !== "function") {
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "invalid document" };
-    }
-    if (isBlockedResponse(doc)) {
-      return { status: PARSE_STATUS.BLOCKED, items: [], nextUrl: "", reason: "\u9700\u8981\u767B\u5F55\u6216\u89E6\u53D1\u8C46\u74E3\u9A8C\u8BC1" };
-    }
-    const container = doc.querySelector(".drama-list, .grid-view, .common-list");
-    const cards = Array.from(doc.querySelectorAll(".drama-list .item, .grid-view .item, .drama-item, .common-list .common-item"));
-    if (!cards.length) {
-      if (container) {
-        return { status: PARSE_STATUS.EMPTY, items: [], nextUrl: "", reason: "\u821E\u53F0\u5267\u5217\u8868\u4E3A\u7A7A" };
-      }
-      return { status: PARSE_STATUS.STRUCTURE_MISMATCH, items: [], nextUrl: "", reason: "\u672A\u8BC6\u522B\u5230\u821E\u53F0\u5267\u5217\u8868\u5BB9\u5668" };
-    }
-    const mode = toStr3(options.mode || "collect").toLowerCase();
-    const statusLabel = EXTENDED_STATUS_LABELS.drama[mode] || "\u770B\u8FC7";
-    const items = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const card of cards) {
-      const link = card.querySelector('.title a[href*="/drama/"], a[href*="/location/drama/"], a[href*="/drama/"]');
-      const href = toStr3(link && link.getAttribute("href"));
-      const idMatch = href.match(/\/drama\/(\d+)/);
-      const subjectId = idMatch ? idMatch[1] : "";
-      if (!subjectId || seen.has(subjectId)) continue;
-      seen.add(subjectId);
-      const url = href.startsWith("http") ? href : `https://www.douban.com${href.startsWith("/") ? "" : "/"}${href}`;
-      const title = cleanText(link ? link.textContent : "") || `\u821E\u53F0\u5267 ${subjectId}`;
-      const img = card.querySelector("img[src]");
-      const cover = toStr3(img && img.getAttribute("src"));
-      const introEl = card.querySelector(".intro, .desc");
-      const introText = cleanText(introEl ? introEl.textContent : "");
-      const dateEl = card.querySelector(".date");
-      const markedAt = normalizeIsoDate(cleanText(dateEl ? dateEl.textContent : ""));
-      const myRating = parseRatingFromNode(card);
-      const commentEl = card.querySelector(".comment, .user-comment");
-      const comment = commentEl ? cleanText(visibleText(commentEl)) : "";
-      const tags = parseTagsFromNode(card);
-      const visibility = parseVisibilityFromNode(card);
-      items.push({
-        media: EXTENDED_MEDIA_TYPES.DRAMA,
-        mediaType: EXTENDED_MEDIA_TYPES.DRAMA,
-        subjectId,
-        title,
-        url,
-        cover,
-        collectionStatus: statusLabel,
-        status: statusLabel,
-        mode,
-        myRating,
-        doubanRating: "",
-        markedAt,
-        director: "",
-        writer: "",
-        actors: "",
-        troupe: "",
-        venue: "",
-        genres: introText,
-        premiereDate: "",
-        duration: "",
-        summary: "",
-        comment,
-        tags,
-        visibility,
-        fetchStatus: "pending"
-      });
-    }
-    const nextUrl = extractExtendedNextPageUrl(doc, options.currentUrl || "", options.peopleId || "");
-    return {
-      status: items.length ? PARSE_STATUS.OK : PARSE_STATUS.EMPTY,
-      items,
-      nextUrl,
-      reason: ""
-    };
-  }
-  var EXTENDED_CSV_SCHEMAS = Object.freeze({
-    review: Object.freeze([
-      { key: "title", label: "\u957F\u8BC4\u6807\u9898" },
-      { key: "subjectTitle", label: "\u5173\u8054\u6761\u76EE" },
-      { key: "subjectMediaLabel", label: "\u5206\u7C7B" },
-      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
-      { key: "publishedAt", label: "\u53D1\u5E03\u65F6\u95F4" },
-      { key: "usefulCount", label: "\u6709\u7528\u6570" },
-      { key: "replyCount", label: "\u56DE\u5E94\u6570" },
-      { key: "hasSpoiler", label: "\u542B\u5267\u900F" },
-      { key: "visibility", label: "\u53EF\u89C1\u6027" },
-      { key: "summary", label: "\u6458\u8981" },
-      { key: "bodyMarkdown", label: "\u957F\u8BC4\u6B63\u6587" },
-      { key: "url", label: "\u957F\u8BC4\u94FE\u63A5" },
-      { key: "subjectUrl", label: "\u6761\u76EE\u94FE\u63A5" }
-    ]),
-    game: Object.freeze([
-      { key: "title", label: "\u6E38\u620F\u540D" },
-      { key: "collectionStatus", label: "\u72B6\u6001" },
-      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
-      { key: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206" },
-      { key: "markedAt", label: "\u6807\u8BB0\u65E5\u671F" },
-      { key: "platforms", label: "\u5E73\u53F0" },
-      { key: "genres", label: "\u7C7B\u578B" },
-      { key: "developer", label: "\u5F00\u53D1\u5546" },
-      { key: "publisher", label: "\u53D1\u884C\u5546" },
-      { key: "releaseDate", label: "\u53D1\u884C\u65E5\u671F" },
-      { key: "tags", label: "\u6211\u7684\u6807\u7B7E" },
-      { key: "comment", label: "\u6211\u7684\u77ED\u8BC4" },
-      { key: "visibility", label: "\u53EF\u89C1\u6027" },
-      { key: "url", label: "\u8C46\u74E3\u94FE\u63A5" }
-    ]),
-    drama: Object.freeze([
-      { key: "title", label: "\u821E\u53F0\u5267\u540D" },
-      { key: "collectionStatus", label: "\u72B6\u6001" },
-      { key: "myRating", label: "\u6211\u7684\u8BC4\u5206" },
-      { key: "doubanRating", label: "\u8C46\u74E3\u8BC4\u5206" },
-      { key: "markedAt", label: "\u6807\u8BB0\u65E5\u671F" },
-      { key: "director", label: "\u5BFC\u6F14" },
-      { key: "writer", label: "\u7F16\u5267" },
-      { key: "actors", label: "\u4E3B\u6F14" },
-      { key: "troupe", label: "\u5267\u56E2/\u51FA\u54C1\u65B9" },
-      { key: "venue", label: "\u5267\u573A" },
-      { key: "genres", label: "\u7C7B\u578B" },
-      { key: "premiereDate", label: "\u9996\u6F14\u65E5\u671F" },
-      { key: "tags", label: "\u6211\u7684\u6807\u7B7E" },
-      { key: "comment", label: "\u6211\u7684\u77ED\u8BC4" },
-      { key: "visibility", label: "\u53EF\u89C1\u6027" },
-      { key: "url", label: "\u8C46\u74E3\u94FE\u63A5" }
-    ])
-  });
-  function formatCellValue(item, key) {
-    const val = item && item[key];
-    if (val === null || val === void 0) return "";
-    if (key === "tags") return Array.isArray(val) ? val.join(" / ") : toStr3(val);
-    if (key === "hasSpoiler") return val ? "\u662F" : "\u5426";
-    if (key === "visibility") return val === "private" ? "\u4EC5\u81EA\u5DF1\u53EF\u89C1" : "\u516C\u5F00";
-    return toStr3(val);
-  }
-  function buildExtendedMediaCsv(items, media) {
-    const schema = EXTENDED_CSV_SCHEMAS[media];
-    if (!schema) throw new Error(`\u672A\u77E5\u6269\u5C55\u54C1\u7C7B: ${media}`);
-    const rows = (Array.isArray(items) ? items : []).filter((x) => x && (x.media === media || x.mediaType === media));
-    const headerLine = schema.map((col) => escapeCsvValue(col.label)).join(",");
-    const dataLines = rows.map(
-      (item) => schema.map((col) => escapeCsvValue(formatCellValue(item, col.key))).join(",")
-    );
-    return UTF8_BOM + [headerLine, ...dataLines].join("\r\n") + "\r\n";
-  }
-  function buildExtendedMediaXlsx(items) {
-    const list = Array.isArray(items) ? items : [];
-    const sheetDefs = [
-      { media: "review", name: "\u957F\u8BC4" },
-      { media: "game", name: "\u6E38\u620F" },
-      { media: "drama", name: "\u821E\u53F0\u5267" }
-    ];
-    const sheets = [];
-    for (const def of sheetDefs) {
-      const sub = list.filter((x) => x && (x.media === def.media || x.mediaType === def.media));
-      if (!sub.length) continue;
-      const schema = EXTENDED_CSV_SCHEMAS[def.media];
-      const headers = schema.map((c) => ({ key: c.key, label: c.label }));
-      const rows = sub.map((item) => {
-        const obj = {};
-        for (const col of schema) {
-          obj[col.key] = formatCellValue(item, col.key);
-        }
-        return obj;
-      });
-      sheets.push({ name: def.name, headers, rows });
-    }
-    if (!sheets.length) return null;
-    return buildMultiSheetXlsx(sheets);
-  }
-  function buildExtendedObsidianMarkdown(item) {
-    const media = toStr3(item.media || item.mediaType);
-    const fm = ["---"];
-    fm.push(`title: ${yamlSerializeString(toStr3(item.title))}`);
-    fm.push(`media: ${yamlSerializeString(media)}`);
-    if (item.collectionStatus) fm.push(`status: ${yamlSerializeString(item.collectionStatus)}`);
-    if (item.myRating) fm.push(`my_rating: ${Number(item.myRating)}`);
-    if (item.doubanRating) fm.push(`douban_rating: ${Number(item.doubanRating) || yamlSerializeString(item.doubanRating)}`);
-    if (item.markedAt || item.publishedAt) fm.push(`date: ${yamlSerializeString(item.markedAt || item.publishedAt)}`);
-    if (media === "review" && item.subjectTitle) fm.push(`subject: ${yamlSerializeString(item.subjectTitle)}`);
-    if (media === "game" && item.platforms) fm.push(`platforms: ${yamlSerializeString(item.platforms)}`);
-    if (media === "drama" && item.director) fm.push(`director: ${yamlSerializeString(item.director)}`);
-    if (Array.isArray(item.tags) && item.tags.length) fm.push(`tags: ${yamlSerializeArray(item.tags)}`);
-    if (item.visibility === "private") fm.push('visibility: "private"');
-    if (item.url) fm.push(`douban_url: ${yamlSerializeString(item.url)}`);
-    fm.push("---", "");
-    const body = [];
-    body.push(`# ${toStr3(item.title) || "\u672A\u547D\u540D\u6761\u76EE"}`);
-    body.push("");
-    if (media === "review") {
-      if (item.subjectTitle) body.push(`> \u5173\u8054\u6761\u76EE\uFF1A${item.subjectTitle}${item.subjectUrl ? `\uFF08${item.subjectUrl}\uFF09` : ""}`);
-      if (item.hasSpoiler) body.push("> \u5267\u900F\u63D0\u793A\uFF1A\u672C\u7BC7\u957F\u8BC4\u5305\u542B\u5267\u900F");
-      body.push("");
-      body.push(toStr3(item.bodyMarkdown || item.bodyText || item.summary || "\uFF08\u6B63\u6587\u672A\u6293\u53D6\uFF09"));
-    } else {
-      if (item.comment) {
-        body.push("## \u6211\u7684\u77ED\u8BC4", "", toStr3(item.comment), "");
-      }
-      if (item.summary) {
-        body.push("## \u7B80\u4ECB", "", toStr3(item.summary), "");
-      }
-    }
-    return fm.join("\n") + body.join("\n") + "\n";
-  }
-  function buildExtendedMediaBundle(items, options = {}) {
-    const list = Array.isArray(items) ? items.filter((x) => x && typeof x === "object") : [];
-    const reviews = list.filter((x) => x.media === "review" || x.mediaType === "review");
-    const games = list.filter((x) => x.media === "game" || x.mediaType === "game");
-    const dramas = list.filter((x) => x.media === "drama" || x.mediaType === "drama");
-    const files = [];
-    if (reviews.length) {
-      files.push({ fileName: "reviews.csv", content: buildExtendedMediaCsv(reviews, "review") });
-    }
-    if (games.length) {
-      files.push({ fileName: "games.csv", content: buildExtendedMediaCsv(games, "game") });
-    }
-    if (dramas.length) {
-      files.push({ fileName: "dramas.csv", content: buildExtendedMediaCsv(dramas, "drama") });
-    }
-    const xlsxBytes = buildExtendedMediaXlsx(list);
-    if (xlsxBytes) {
-      files.push({ fileName: "douban-extended-media.xlsx", content: xlsxBytes });
-    }
-    const usedMdPaths = /* @__PURE__ */ new Set();
-    const addObsidianMd = (folder, arr) => {
-      arr.forEach((item, idx) => {
-        const base = normalizeFileBaseName(item.title || `${folder}-${item.subjectId || idx + 1}`, { maxLen: 64 });
-        let rel = `obsidian/${folder}/${base}.md`;
-        if (usedMdPaths.has(rel)) {
-          rel = `obsidian/${folder}/${base}-${item.subjectId || idx + 1}.md`;
-        }
-        usedMdPaths.add(rel);
-        files.push({ fileName: rel, content: buildExtendedObsidianMarkdown(item) });
-      });
-    };
-    addObsidianMd("reviews", reviews);
-    addObsidianMd("games", games);
-    addObsidianMd("dramas", dramas);
-    if (files.length) {
-      const readme = [
-        "\u8C46\u74E3\u6269\u5C55\u54C1\u7C7B\u5907\u4EFD\u8BF4\u660E\uFF08\u957F\u8BC4 / \u6E38\u620F / \u821E\u53F0\u5267\uFF09",
-        `\u751F\u6210\u65E5\u671F\uFF1A${options.datePart || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`,
-        "",
-        `\u7EDF\u8BA1\uFF1A\u957F\u8BC4 ${reviews.length} \u7BC7 | \u6E38\u620F ${games.length} \u6761 | \u821E\u53F0\u5267 ${dramas.length} \u6761`,
-        "",
-        "\u76EE\u5F55\u5305\u542B\uFF1A",
-        "- reviews.csv / games.csv / dramas.csv\uFF1A\u5206\u54C1\u7C7B UTF-8 CSV\uFF08\u53EF\u76F4\u63A5\u5BFC\u5165 Excel / Notion\uFF09",
-        "- douban-extended-media.xlsx\uFF1A\u591A\u5DE5\u4F5C\u8868\u6C47\u603B Excel",
-        "- obsidian/<\u54C1\u7C7B>/*.md\uFF1A\u5E26 YAML Frontmatter \u7684 Obsidian \u72EC\u7ACB\u7B14\u8BB0",
-        ""
-      ].join("\n");
-      files.push({ fileName: "README-extended.txt", content: readme });
-    }
-    return {
-      files,
-      counts: {
-        review: reviews.length,
-        game: games.length,
-        drama: dramas.length,
-        total: reviews.length + games.length + dramas.length
-      }
-    };
-  }
-
   // src/extension-popup-logic.mjs
   var EXT_OPEN_PANEL_MESSAGE_TYPE = "DBX_OPEN_PANEL";
   var POPUP_QUICK_LINKS = Object.freeze([
@@ -6580,10 +5989,7 @@ button, input, select { font: inherit; color: inherit; }
     Object.freeze({ id: "movie", label: "\u6211\u7684\u7535\u5F71", url: "https://movie.douban.com/mine", group: "core" }),
     Object.freeze({ id: "music", label: "\u6211\u7684\u97F3\u4E50", url: "https://music.douban.com/mine", group: "core" }),
     Object.freeze({ id: "note", label: "\u6211\u7684\u65E5\u8BB0", url: "https://www.douban.com/mine?status=notes", group: "core" }),
-    Object.freeze({ id: "broadcast", label: "\u6211\u7684\u5E7F\u64AD", url: "https://www.douban.com/mine?status=statuses", group: "core" }),
-    Object.freeze({ id: "review", label: "\u6211\u7684\u957F\u8BC4", url: "https://www.douban.com/mine?status=reviews", group: "extended" }),
-    Object.freeze({ id: "game", label: "\u6211\u7684\u6E38\u620F", url: "https://www.douban.com/mine?status=games", group: "extended" }),
-    Object.freeze({ id: "drama", label: "\u6211\u7684\u821E\u53F0\u5267", url: "https://www.douban.com/mine?status=drama", group: "extended" })
+    Object.freeze({ id: "broadcast", label: "\u6211\u7684\u5E7F\u64AD", url: "https://www.douban.com/mine?status=statuses", group: "core" })
   ]);
 
   // src/broadcast-parser.mjs
@@ -10965,6 +10371,174 @@ button, input, select { font: inherit; color: inherit; }
 - ${problems.join("\n- ")}`);
     return true;
   }
+
+  // src/xlsx-builder.mjs
+  var TEXT_FIELDS = /* @__PURE__ */ new Set([
+    "identifier",
+    "subjectId",
+    "link",
+    "cover",
+    "publishedAt",
+    "markedAt",
+    "dateText",
+    "mediaType",
+    "status",
+    "fetchStatus",
+    "fetchError",
+    "year",
+    "price",
+    "genre",
+    "bodyMarkdown",
+    "bodyText",
+    "rawInfo",
+    "imdb",
+    "broadcastId"
+  ]);
+  var NUMERIC_FIELDS = /* @__PURE__ */ new Set([
+    "doubanRating",
+    "myRating"
+  ]);
+  var WIDE_FIELDS = /* @__PURE__ */ new Set(["title", "comment", "summary", "bodyMarkdown", "repost", "link", "cover"]);
+  var NARROW_FIELDS = /* @__PURE__ */ new Set(["status", "myRating", "doubanRating", "year", "pages", "discCount", "price"]);
+  function escapeXml2(text) {
+    return cleanXmlControlChars(
+      String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
+    );
+  }
+  function toCellString(value) {
+    if (value === null || value === void 0) return "";
+    return String(value);
+  }
+  function colName(n) {
+    let result = "";
+    let idx = n;
+    while (idx >= 0) {
+      result = String.fromCharCode(65 + idx % 26) + result;
+      idx = Math.floor(idx / 26) - 1;
+    }
+    return result;
+  }
+  function isNumericCell(key, rawValue) {
+    if (TEXT_FIELDS.has(key)) return false;
+    if (NUMERIC_FIELDS.has(key)) {
+      const n = Number(rawValue);
+      return Number.isFinite(n) && String(rawValue).trim() !== "";
+    }
+    return false;
+  }
+  function sanitizeSheetName(rawName, usedNames = /* @__PURE__ */ new Set()) {
+    const cleaned = String(rawName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim();
+    const base = Array.from(cleaned || "Sheet").slice(0, 31).join("") || "Sheet";
+    let candidate = base;
+    let seq = 2;
+    while (usedNames.has(candidate.toLowerCase())) {
+      const suffix = ` (${seq})`;
+      candidate = Array.from(base).slice(0, Math.max(1, 31 - suffix.length)).join("") + suffix;
+      seq += 1;
+    }
+    usedNames.add(candidate.toLowerCase());
+    return candidate;
+  }
+  function buildMultiSheetXlsx(sheets) {
+    const list = Array.isArray(sheets) && sheets.length ? sheets.filter((s) => s && Array.isArray(s.headers) && s.headers.length > 0) : [];
+    if (!list.length) {
+      throw new Error("buildMultiSheetXlsx \u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u542B\u8868\u5934\u7684\u5DE5\u4F5C\u8868");
+    }
+    const sharedStrings = [];
+    const sharedStringIndex = /* @__PURE__ */ new Map();
+    let stringCellRefs = 0;
+    const getStringIndex = (text) => {
+      const cached = sharedStringIndex.get(text);
+      if (cached !== void 0) {
+        stringCellRefs += 1;
+        return cached;
+      }
+      const idx = sharedStrings.length;
+      sharedStrings.push(text);
+      sharedStringIndex.set(text, idx);
+      stringCellRefs += 1;
+      return idx;
+    };
+    const usedSheetNames = /* @__PURE__ */ new Set();
+    const sheetEntries = [];
+    list.forEach((sheet, idx) => {
+      const sheetNum = idx + 1;
+      const sheetName = sanitizeSheetName(sheet.name || `Sheet${sheetNum}`, usedSheetNames);
+      const headers = sheet.headers;
+      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+      const colKeys = headers.map((h) => h.key);
+      const colLabels = headers.map((h) => h.label);
+      const colCount = colKeys.length;
+      const lastCol = colName(colCount - 1);
+      const lastRow = rows.length + 1;
+      let sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + lastCol + lastRow + '"/><sheetViews><sheetView workbookViewId="0"><selection pane="0" activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>';
+      for (let ci = 0; ci < colCount; ci++) {
+        const c = ci + 1;
+        const key = colKeys[ci];
+        const width = WIDE_FIELDS.has(key) ? 32 : NARROW_FIELDS.has(key) ? 12 : 20;
+        sheetXml += `<col min="${c}" max="${c}" width="${width}" customWidth="1"/>`;
+      }
+      sheetXml += '</cols><sheetData><row r="1">';
+      for (let ci = 0; ci < colCount; ci++) {
+        const colChar = colName(ci);
+        sheetXml += `<c r="${colChar}1" t="s"><v>${getStringIndex(colLabels[ci])}</v></c>`;
+      }
+      sheetXml += "</row>";
+      rows.forEach((row, ri) => {
+        const r = ri + 2;
+        sheetXml += `<row r="${r}">`;
+        colKeys.forEach((key, ci) => {
+          const colChar = colName(ci);
+          const rawVal = row && row[key] !== void 0 && row[key] !== null ? row[key] : "";
+          if (isNumericCell(key, rawVal)) {
+            sheetXml += `<c r="${colChar}${r}" t="n"><v>${escapeXml2(String(rawVal))}</v></c>`;
+          } else {
+            const si = getStringIndex(toCellString(rawVal));
+            sheetXml += `<c r="${colChar}${r}" t="s"><v>${si}</v></c>`;
+          }
+        });
+        sheetXml += "</row>";
+      });
+      sheetXml += "</sheetData></worksheet>";
+      sheetEntries.push({
+        sheetNum,
+        sheetName,
+        relId: `rId${sheetNum}`,
+        partPath: `xl/worksheets/sheet${sheetNum}.xml`,
+        target: `worksheets/sheet${sheetNum}.xml`,
+        xml: sheetXml
+      });
+    });
+    const sstXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + stringCellRefs + '" uniqueCount="' + sharedStrings.length + '">' + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml2(s)}</t></si>`).join("") + "</sst>";
+    const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheetEntries.map((s) => `<sheet name="${escapeXml2(s.sheetName)}" sheetId="${s.sheetNum}" r:id="${s.relId}"/>`).join("") + "</sheets></workbook>";
+    const contentTypesXml2 = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheetEntries.map(
+      (s) => `<Override PartName="/${s.partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    ).join("") + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
+    const relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
+    const sstRelId = `rId${sheetEntries.length + 1}`;
+    const workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheetEntries.map(
+      (s) => `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.target}"/>`
+    ).join("") + `<Relationship Id="${sstRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
+    const files = [
+      { name: "[Content_Types].xml", content: contentTypesXml2 },
+      { name: "_rels/.rels", content: relsXml },
+      { name: "xl/workbook.xml", content: workbookXml },
+      { name: "xl/_rels/workbook.xml.rels", content: workbookRelsXml },
+      ...sheetEntries.map((s) => ({ name: s.partPath, content: s.xml })),
+      { name: "xl/sharedStrings.xml", content: sstXml }
+    ];
+    return createZip(files.map((f) => ({ name: f.name, data: utf8Bytes(f.content) })));
+  }
+  function buildXlsx(rows, headers, options = {}) {
+    return buildMultiSheetXlsx([
+      {
+        name: options && options.sheetName || "Sheet1",
+        rows,
+        headers
+      }
+    ]);
+  }
+  var XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
   // src/docx-builder.mjs
   var DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -17032,18 +16606,10 @@ ${lines.join("\n")}${plan.warnings.length ? `
         htmlGalleryWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
         htmlGalleryWrap.innerHTML = `
           <input type="checkbox" id="dbx-unified-html-gallery">
-          <span>\u9644\u5E26\u79BB\u7EBF\u9759\u6001 HTML \u4E66\u5F71\u97F3\u753B\u5ECA\u4E0E\u5E74\u5EA6\u7EDF\u8BA1\u770B\u677F\uFF08<code>douban-archive.html</code> + <code>stats/culture-report.md</code>\uFF09</span>
+          <span>\u9644\u5E26\u79BB\u7EBF\u9759\u6001 HTML \u4E66\u5F71\u97F3\u753B\u5ECA\u4E0E\u4E2A\u4EBA\u7EDF\u8BA1\u62A5\u544A\uFF08<code>douban-archive.html</code> + <code>stats/culture-report.md</code>\uFF09</span>
         `;
         advancedDetails.querySelector("div").appendChild(htmlGalleryWrap);
         const htmlGalleryInput = htmlGalleryWrap.querySelector("#dbx-unified-html-gallery");
-        const extendedMediaWrap = document.createElement("label");
-        extendedMediaWrap.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer;color:#444;";
-        extendedMediaWrap.innerHTML = `
-          <input type="checkbox" id="dbx-unified-extended-media">
-          <span>\u9644\u5E26\u6269\u5C55\u54C1\u7C7B\u6293\u53D6\uFF08\u957F\u8BC4 / \u6E38\u620F / \u821E\u53F0\u5267\uFF0C\u8F93\u51FA\u5230 <code>extended/</code>\uFF09</span>
-        `;
-        advancedDetails.querySelector("div").appendChild(extendedMediaWrap);
-        const extendedMediaInput = extendedMediaWrap.querySelector("#dbx-unified-extended-media");
         const baselineWrap = document.createElement("div");
         baselineWrap.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px dashed #e2e8f0;";
         baselineWrap.setAttribute("data-dbx-incremental-wrap", "1");
@@ -17249,7 +16815,6 @@ ${lines.join("\n")}`;
             }
             setPendingMigrationPack(Boolean(migrationPackInput && migrationPackInput.checked));
             setPendingHtmlGallery(Boolean(htmlGalleryInput && htmlGalleryInput.checked));
-            setPendingExtendedMedia(Boolean(extendedMediaInput && extendedMediaInput.checked));
             resolve({
               include,
               statuses,
@@ -17442,15 +17007,6 @@ ${lines.join("\n")}`;
     function takePendingHtmlGallery() {
       const flag = pendingHtmlGallery;
       pendingHtmlGallery = false;
-      return flag;
-    }
-    let pendingExtendedMedia = false;
-    function setPendingExtendedMedia(enabled) {
-      pendingExtendedMedia = Boolean(enabled);
-    }
-    function takePendingExtendedMedia() {
-      const flag = pendingExtendedMedia;
-      pendingExtendedMedia = false;
       return flag;
     }
     const PENDING_SCOPE_TTL_MS = 15 * 60 * 1e3;
@@ -18026,49 +17582,11 @@ ${task.label}\uFF1A\u6B63\u5728\u6293 ${url.replace(/^https:\/\//, "")}`);
           }
         }
         const wantHtmlGallery = takePendingHtmlGallery();
-        const wantExtendedMedia = takePendingExtendedMedia();
-        const extItemsCollected = [];
-        if (wantExtendedMedia && people) {
-          try {
-            const extTasks = buildExtendedMediaTasks(people, {
-              includeReviews: true,
-              includeGames: true,
-              includeDramas: true
-            });
-            for (const extTask of extTasks) {
-              try {
-                const htmlText = await fetchWithRetry(extTask.url);
-                const doc = new DOMParser().parseFromString(htmlText, "text/html");
-                const parsed = extTask.media === "review" ? parseReviewListPage(doc, { currentUrl: extTask.url, peopleId: people }) : extTask.media === "game" ? parseGameListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode }) : parseDramaListPage(doc, { currentUrl: extTask.url, peopleId: people, mode: extTask.mode });
-                if (parsed && Array.isArray(parsed.items) && parsed.items.length) {
-                  extItemsCollected.push(...parsed.items);
-                }
-              } catch (extErr) {
-                warnings.push(`\u6269\u5C55\u54C1\u7C7B ${extTask.label} \u6293\u53D6\u8DF3\u8FC7\uFF1A${String(extErr?.message || extErr)}`);
-              }
-            }
-            if (extItemsCollected.length) {
-              const extBundle = buildExtendedMediaBundle(extItemsCollected, { datePart: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) });
-              for (const ef of extBundle.files) {
-                const eName = `${baseName}/extended/${ef.fileName}`;
-                if (!taken.has(eName)) {
-                  taken.add(eName);
-                  entries.push({ name: eName, data: ef.content, kind: "extended" });
-                }
-              }
-            }
-          } catch (error) {
-            warnings.push(`\u6269\u5C55\u54C1\u7C7B\u6253\u5305\u5931\u8D25\uFF1A${String(error?.message || error)}`);
-          }
-        }
         if (wantHtmlGallery) {
           try {
             const allExportItems = [];
             for (const list of grouped.values()) {
               if (Array.isArray(list)) allExportItems.push(...list);
-            }
-            if (extItemsCollected.length) {
-              allExportItems.push(...extItemsCollected);
             }
             const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
             const gallery = buildHtmlGallery(allExportItems, {
@@ -18552,9 +18070,16 @@ start=${currentStart}`
     if (typeof chrome !== "undefined" && chrome && chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
       chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (!message || message.type !== EXT_OPEN_PANEL_MESSAGE_TYPE) return false;
-        const panel = document.querySelector("[data-dbx-panel]") || document.getElementById("dbx-export-panel") || document.getElementById("douban-exporter-panel") || document.querySelector(".dbx-panel, .douban-export-panel");
+        const panel = document.getElementById("douban-media-export-panel") || document.getElementById("douban-media-export-overlay");
         if (panel) {
           panel.style.display = "";
+          const bodyId = panel.id === "douban-media-export-overlay" ? "douban-media-export-overlay-body" : "douban-media-export-panel-body";
+          const toggleId = panel.id === "douban-media-export-overlay" ? "douban-media-export-overlay-toggle" : "douban-media-export-panel-toggle";
+          const bodyEl = document.getElementById(bodyId);
+          const toggleBtn = document.getElementById(toggleId);
+          if (bodyEl && bodyEl.style.display === "none" && toggleBtn) {
+            toggleBtn.click();
+          }
           if (typeof panel.scrollIntoView === "function") {
             panel.scrollIntoView({ behavior: "smooth", block: "center" });
           }
@@ -18563,7 +18088,7 @@ start=${currentStart}`
           setTimeout(() => {
             panel.style.boxShadow = prevShadow;
           }, 1600);
-          sendResponse({ ok: true });
+          sendResponse({ ok: true, panelId: panel.id });
           return false;
         }
         sendResponse({ ok: false, reason: "panel-not-found" });

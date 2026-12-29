@@ -6,6 +6,7 @@ import {
   ANALYTICS_MEDIA_META,
   ANALYTICS_MEDIA_ORDER,
   analyzeArchive,
+  dedupeArchiveItems,
   extractItemCreators,
   extractItemDateParts,
   extractItemTags,
@@ -14,14 +15,13 @@ import {
   parseMyRating,
   renderAnalyticsSvgCharts,
   resolveAnalyticsMedia,
+  sanitizeHexColor,
 } from './archive-analytics.mjs';
 
 const STATUS_LABEL_MAP = Object.freeze({
   book: { wish: '想读', do: '在读', collect: '读过' },
   movie: { wish: '想看', do: '在看', collect: '看过' },
   music: { wish: '想听', do: '在听', collect: '听过' },
-  game: { wish: '想玩', do: '在玩', collect: '玩过' },
-  drama: { wish: '想看', do: '在看', collect: '看过' },
 });
 
 const STATUS_CODE_ALIASES = Object.freeze({
@@ -29,17 +29,14 @@ const STATUS_CODE_ALIASES = Object.freeze({
   想读: 'wish',
   想看: 'wish',
   想听: 'wish',
-  想玩: 'wish',
   do: 'do',
   在读: 'do',
   在看: 'do',
   在听: 'do',
-  在玩: 'do',
   collect: 'collect',
   读过: 'collect',
   看过: 'collect',
   听过: 'collect',
-  玩过: 'collect',
 });
 
 function toStr(value) {
@@ -132,27 +129,6 @@ function collectExtraMeta(item, media) {
     push('出版者', item.publisher);
     push('介质', item.medium);
     push('唱片数', item.discCount);
-  } else if (media === 'game') {
-    push('平台', item.platforms || item.platform);
-    push('类型', item.genres || item.genre);
-    push('开发商', item.developer);
-    push('发行商', item.publisher);
-    push('发行日期', item.releaseDate || item.year);
-    push('别名', item.aliases);
-  } else if (media === 'drama') {
-    push('导演', item.director);
-    push('编剧', item.writer);
-    push('主演', item.actors || item.cast);
-    push('剧团', item.troupe || item.producer);
-    push('剧场', item.venue);
-    push('类型', item.genres || item.genre);
-    push('首演日期', item.premiereDate || item.releaseDate || item.year);
-  } else if (media === 'review') {
-    push('关联条目', item.subjectTitle);
-    push('条目分类', item.subjectMediaLabel || item.subjectMedia);
-    push('有用数', item.usefulCount);
-    push('回应数', item.replyCount);
-    if (item.hasSpoiler) push('剧透提示', '含剧透');
   } else if (media === 'note') {
     push('发布时间', item.publishedAt || item.dateText);
     push('分类', item.category);
@@ -166,7 +142,7 @@ function collectExtraMeta(item, media) {
 }
 
 /**
- * 将任意豆瓣条目归一化为画廊前端消费的精简安全记录。
+ * 将任意豆瓣核心条目归一化为画廊前端消费的精简安全记录。
  */
 export function normalizeGalleryItem(item, index = 0) {
   const safe = item && typeof item === 'object' ? item : {};
@@ -198,7 +174,7 @@ export function normalizeGalleryItem(item, index = 0) {
     id: toStr(safe.subjectId || safe.id || `${media}-${index + 1}`),
     media,
     mediaLabel: meta.label,
-    mediaColor: meta.color,
+    mediaColor: sanitizeHexColor(meta.color, '#1b7f4b'),
     mediaShort: meta.short,
     title,
     subtitle: toStr(safe.subtitle || safe.originalTitle || safe.subjectTitle),
@@ -804,8 +780,20 @@ button, input, select { font: inherit; color: inherit; }
 @media (max-width: 640px) {
   .topbar-inner { padding: 12px 14px; }
   .container { padding: 14px; }
-  .gallery-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  .toolbar { gap: 8px; }
+  .search-input, .filter-select { width: 100%; min-width: 0; }
+  .gallery-grid { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 12px; }
   .list-row { grid-template-columns: 46px 1fr; }
+  .modal-backdrop { padding: 10px; }
+  .modal-dialog { padding: 16px; max-height: 92vh; }
+}
+.cover-media {
+  width: 100%;
+  height: 100%;
+}
+.card:focus-visible, .list-row:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 @media print {
   .topbar, .toolbar, .media-tabs, .active-tag-bar, .load-more-wrap, .modal-backdrop { display: none !important; }
@@ -934,6 +922,24 @@ function buildClientScript() {
   var MEDIA_LABELS = payload.mediaLabels || {};
   var PAGE_SIZE = 48;
 
+  // 预计算检索索引与媒体计数，避免大型档案每次输入或翻页时重复分配大量字符串
+  var MEDIA_COUNTS = { all: ALL_ITEMS.length };
+  var SEARCH_INDEX = new Array(ALL_ITEMS.length);
+  for (var initIdx = 0; initIdx < ALL_ITEMS.length; initIdx++) {
+    var it0 = ALL_ITEMS[initIdx];
+    it0._idx = initIdx;
+    MEDIA_COUNTS[it0.media] = (MEDIA_COUNTS[it0.media] || 0) + 1;
+    SEARCH_INDEX[initIdx] = [
+      it0.title,
+      it0.subtitle,
+      (it0.creators || []).join(' '),
+      it0.comment,
+      it0.body,
+      it0.summary,
+      (it0.tags || []).join(' ')
+    ].join(' ').toLowerCase();
+  }
+
   var state = {
     mode: 'gallery',
     media: 'all',
@@ -947,7 +953,8 @@ function buildClientScript() {
     view: 'grid',
     limit: PAGE_SIZE,
     filtered: [],
-    modalIndex: -1
+    modalIndex: -1,
+    lastTriggerEl: null
   };
 
   function esc(s) {
@@ -961,7 +968,13 @@ function buildClientScript() {
 
   function safeUrl(u) {
     var str = String(u || '').trim();
+    if (!str || /[\\s"'<>\\x00-\\x1f]/.test(str)) return '';
     return /^https?:\\/\\//i.test(str) ? str : '';
+  }
+
+  function safeColor(c) {
+    var str = String(c || '').trim();
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(str) ? str : '#1b7f4b';
   }
 
   function starsText(n) {
@@ -1001,21 +1014,16 @@ function buildClientScript() {
   function renderMediaTabs() {
     var wrap = document.getElementById('media-tabs');
     if (!wrap) return;
-    var counts = { all: ALL_ITEMS.length };
-    for (var i = 0; i < ALL_ITEMS.length; i++) {
-      var m = ALL_ITEMS[i].media;
-      counts[m] = (counts[m] || 0) + 1;
-    }
-    var tabs = [['all', '全部', counts.all]];
+    var tabs = [['all', '全部', MEDIA_COUNTS.all]];
     for (var k = 0; k < MEDIA_ORDER.length; k++) {
       var code = MEDIA_ORDER[k];
-      if (counts[code]) tabs.push([code, MEDIA_LABELS[code] || code, counts[code]]);
+      if (MEDIA_COUNTS[code]) tabs.push([code, MEDIA_LABELS[code] || code, MEDIA_COUNTS[code]]);
     }
-    if (counts.other) tabs.push(['other', '其他', counts.other]);
+    if (MEDIA_COUNTS.other) tabs.push(['other', '其他', MEDIA_COUNTS.other]);
 
     wrap.innerHTML = tabs.map(function (t) {
       var active = state.media === t[0] ? ' active' : '';
-      return '<button type="button" class="tab-pill' + active + '" data-media="' + esc(t[0]) + '">' +
+      return '<button type="button" class="tab-pill' + active + '" data-media="' + esc(t[0]) + '" aria-pressed="' + (state.media === t[0] ? 'true' : 'false') + '">' +
         esc(t[1]) + '<span class="tab-count">' + t[2] + '</span></button>';
     }).join('');
   }
@@ -1035,15 +1043,7 @@ function buildClientScript() {
         if (!item.myRating || item.myRating < minR) return false;
       }
       if (q) {
-        var hay = [
-          item.title,
-          item.subtitle,
-          (item.creators || []).join(' '),
-          item.comment,
-          item.body,
-          item.summary,
-          (item.tags || []).join(' ')
-        ].join(' ').toLowerCase();
+        var hay = SEARCH_INDEX[item._idx] || '';
         if (hay.indexOf(q) === -1) return false;
       }
       return true;
@@ -1063,16 +1063,17 @@ function buildClientScript() {
 
   function renderFallbackCover(item) {
     var ch = (item.title || item.mediaShort || '豆').slice(0, 1);
-    return '<div class="cover-fallback" style="background:' + esc(item.mediaColor || '#1b7f4b') + '">' +
+    return '<div class="cover-fallback" style="background:' + safeColor(item.mediaColor) + '">' +
       '<div class="cover-fallback-char">' + esc(ch) + '</div>' +
       '<div class="cover-fallback-sub">' + esc(item.title) + '</div></div>';
   }
 
   function renderCard(item, idx) {
     var coverUrl = safeUrl(item.cover);
+    var color = safeColor(item.mediaColor);
     var coverHtml = coverUrl
-      ? '<img src="' + esc(coverUrl) + '" alt="' + esc(item.title) + '" loading="lazy" referrerpolicy="no-referrer" data-fallback-idx="' + idx + '">'
-      : renderFallbackCover(item);
+      ? '<div class="cover-media"><img src="' + esc(coverUrl) + '" alt="' + esc(item.title) + '" loading="lazy" referrerpolicy="no-referrer" data-fallback-idx="' + idx + '"></div>'
+      : '<div class="cover-media">' + renderFallbackCover(item) + '</div>';
     var statusBadge = item.statusLabel ? '<span class="badge">' + esc(item.statusLabel) + '</span>' : '';
     var privBadge = item.visibility === 'private' ? '<span class="badge">仅自己可见</span>' : '';
     var creators = (item.creators || []).slice(0, 2).join(' / ');
@@ -1081,9 +1082,9 @@ function buildClientScript() {
       return '<span class="mini-tag">#' + esc(t) + '</span>';
     }).join('');
 
-    return '<article class="card" data-open-idx="' + idx + '" tabindex="0">' +
+    return '<article class="card" role="button" data-open-idx="' + idx + '" tabindex="0" aria-label="查看详情：' + esc(item.title) + '">' +
       '<div class="card-cover">' + coverHtml +
-        '<div class="card-badges"><span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+        '<div class="card-badges"><span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
         '<span>' + statusBadge + ' ' + privBadge + '</span></div>' +
       '</div>' +
       '<div class="card-body">' +
@@ -1104,16 +1105,17 @@ function buildClientScript() {
 
   function renderListRow(item, idx) {
     var coverUrl = safeUrl(item.cover);
+    var color = safeColor(item.mediaColor);
     var thumb = coverUrl
-      ? '<div class="list-thumb"><img src="' + esc(coverUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer"></div>'
-      : '<div class="list-thumb" style="background:' + esc(item.mediaColor) + '">' + esc((item.title || '豆').slice(0, 1)) + '</div>';
+      ? '<div class="list-thumb" style="background:' + color + '"><img src="' + esc(coverUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer" data-list-fallback-idx="' + idx + '"></div>'
+      : '<div class="list-thumb" style="background:' + color + '">' + esc((item.title || '豆').slice(0, 1)) + '</div>';
     var creators = (item.creators || []).slice(0, 3).join(' / ');
     var snippet = (item.comment || item.body || '').slice(0, 90);
-    return '<article class="list-row" data-open-idx="' + idx + '" tabindex="0">' +
+    return '<article class="list-row" role="button" data-open-idx="' + idx + '" tabindex="0" aria-label="查看详情：' + esc(item.title) + '">' +
       thumb +
       '<div>' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-          '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+          '<span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
           (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
           '<strong>' + esc(item.title) + '</strong>' +
         '</div>' +
@@ -1178,6 +1180,17 @@ function buildClientScript() {
       });
     }
 
+    var listImgs = container.querySelectorAll('img[data-list-fallback-idx]');
+    for (var li = 0; li < listImgs.length; li++) {
+      listImgs[li].addEventListener('error', function () {
+        var idx = Number(this.getAttribute('data-list-fallback-idx'));
+        var target = state.filtered[idx];
+        if (target && this.parentNode) {
+          this.parentNode.textContent = (target.title || target.mediaShort || '豆').slice(0, 1);
+        }
+      });
+    }
+
     if (moreWrap) {
       if (state.filtered.length > slice.length) {
         moreWrap.classList.remove('hidden');
@@ -1189,8 +1202,9 @@ function buildClientScript() {
     }
   }
 
-  function openModal(idx) {
+  function openModal(idx, triggerEl) {
     if (idx < 0 || idx >= state.filtered.length) return;
+    if (triggerEl) state.lastTriggerEl = triggerEl;
     state.modalIndex = idx;
     var item = state.filtered[idx];
     var backdrop = document.getElementById('detail-modal');
@@ -1198,6 +1212,7 @@ function buildClientScript() {
     if (!backdrop || !content) return;
 
     var linkUrl = safeUrl(item.url);
+    var color = safeColor(item.mediaColor);
     var extraHtml = (item.extra || []).map(function (pair) {
       return '<div><span style="color:var(--text-muted);">' + esc(pair[0]) + '：</span><b>' + esc(pair[1]) + '</b></div>';
     }).join('');
@@ -1209,14 +1224,14 @@ function buildClientScript() {
       '<div class="modal-head">' +
         '<div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">' +
-            '<span class="badge" style="background:' + esc(item.mediaColor) + '">' + esc(item.mediaLabel) + '</span>' +
+            '<span class="badge" style="background:' + color + '">' + esc(item.mediaLabel) + '</span>' +
             (item.statusLabel ? '<span class="mini-tag">' + esc(item.statusLabel) + '</span>' : '') +
             (item.visibility === 'private' ? '<span class="mini-tag">仅自己可见</span>' : '') +
           '</div>' +
           '<h2 style="margin:0;font-size:20px;">' + esc(item.title) + '</h2>' +
           (item.creators && item.creators.length ? '<div style="color:var(--text-muted);font-size:13px;margin-top:4px;">' + esc(item.creators.join(' / ')) + '</div>' : '') +
         '</div>' +
-        '<button type="button" class="icon-btn" id="btn-modal-close">关闭</button>' +
+        '<button type="button" class="icon-btn" id="btn-modal-close" aria-label="关闭详情弹窗">关闭</button>' +
       '</div>' +
       '<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;">' +
         (item.myRating ? '<span class="stars" style="font-size:15px;">' + esc(starsText(item.myRating)) + ' (' + item.myRating + '/5)</span>' : '<span style="color:var(--text-muted);">未评分</span>') +
@@ -1236,12 +1251,18 @@ function buildClientScript() {
       '</div>';
 
     backdrop.classList.add('open');
+    var closeBtn = document.getElementById('btn-modal-close');
+    if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
   }
 
   function closeModal() {
     var backdrop = document.getElementById('detail-modal');
     if (backdrop) backdrop.classList.remove('open');
     state.modalIndex = -1;
+    if (state.lastTriggerEl && typeof state.lastTriggerEl.focus === 'function') {
+      try { state.lastTriggerEl.focus(); } catch (_) {}
+    }
+    state.lastTriggerEl = null;
   }
 
   function switchMode(mode) {
@@ -1270,7 +1291,7 @@ function buildClientScript() {
 
     var openCard = target.closest('[data-open-idx]');
     if (openCard) {
-      openModal(Number(openCard.getAttribute('data-open-idx')));
+      openModal(Number(openCard.getAttribute('data-open-idx')), openCard);
       return;
     }
 
@@ -1355,10 +1376,26 @@ function buildClientScript() {
   });
 
   document.addEventListener('keydown', function (ev) {
-    if (state.modalIndex < 0) return;
-    if (ev.key === 'Escape') closeModal();
-    if (ev.key === 'ArrowLeft' && state.modalIndex > 0) openModal(state.modalIndex - 1);
-    if (ev.key === 'ArrowRight' && state.modalIndex < state.filtered.length - 1) openModal(state.modalIndex + 1);
+    if (state.modalIndex >= 0) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeModal();
+      } else if (ev.key === 'ArrowLeft' && state.modalIndex > 0) {
+        ev.preventDefault();
+        openModal(state.modalIndex - 1);
+      } else if (ev.key === 'ArrowRight' && state.modalIndex < state.filtered.length - 1) {
+        ev.preventDefault();
+        openModal(state.modalIndex + 1);
+      }
+      return;
+    }
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      var activeCard = ev.target && ev.target.closest ? ev.target.closest('[data-open-idx]') : null;
+      if (activeCard) {
+        ev.preventDefault();
+        openModal(Number(activeCard.getAttribute('data-open-idx')), activeCard);
+      }
+    }
   });
 
   function bindChange(id, prop) {
@@ -1403,9 +1440,19 @@ function buildClientScript() {
  * @param {{ title?: string, ownerName?: string, generatedAt?: string, fileName?: string }} [options]
  */
 export function buildHtmlGallery(rawItems, options = {}) {
-  const list = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === 'object') : [];
+  const shouldDedupe = options.dedupe !== false;
+  const deduped = shouldDedupe
+    ? dedupeArchiveItems(rawItems)
+    : {
+        items: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === 'object') : [],
+        rawCount: Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === 'object').length : 0,
+        duplicateRemoved: 0,
+      };
+  const list = deduped.items;
   const normalized = list.map((item, idx) => normalizeGalleryItem(item, idx));
-  const stats = analyzeArchive(list);
+  const stats = analyzeArchive(list, { dedupe: false });
+  stats.overview.rawCount = deduped.rawCount;
+  stats.overview.duplicateRemoved = deduped.duplicateRemoved;
   const ov = stats.overview;
 
   const generatedAt = toStr(options.generatedAt) || new Date().toISOString().slice(0, 10);
@@ -1485,9 +1532,9 @@ export function buildHtmlGallery(rawItems, options = {}) {
         <input type="search" id="search-input" class="search-input" placeholder="搜索标题、作者/导演、短评、正文或标签…" aria-label="搜索条目">
         <select id="filter-status" class="filter-select" aria-label="按状态筛选">
           <option value="all">全部状态</option>
-          <option value="collect">已完成（读/看/听/玩过）</option>
-          <option value="do">进行中（在读/看/听/玩）</option>
-          <option value="wish">意向（想读/看/听/玩）</option>
+          <option value="collect">已完成（读/看/听过）</option>
+          <option value="do">进行中（在读/看/听）</option>
+          <option value="wish">意向（想读/看/听）</option>
         </select>
         <select id="filter-rating" class="filter-select" aria-label="按评分筛选">
           <option value="all">全部评分</option>
