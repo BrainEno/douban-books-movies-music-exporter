@@ -496,6 +496,7 @@ import {
       if (match) return match[1];
       if (/^\/mine(\/|$)/.test(location.pathname) && typeof document !== "undefined") {
         const candidates = [
+          '#db-global-nav a[href*="/people/"]',
           '#db-usr-profile .info a[href*="/people/"]',
           '.nav-user-account a[href*="/people/"]',
           '#profile a[href*="/people/"]',
@@ -504,7 +505,7 @@ import {
         for (const selector of candidates) {
           const el = qs(selector);
           const href = el && el.getAttribute("href");
-          const dm = href && href.match(/\/people\/([^/?#]+)\//);
+          const dm = href && href.match(/\/people\/([^/?#]+)(?:\/|$|\?|#)/);
           if (dm && dm[1]) return dm[1];
         }
       }

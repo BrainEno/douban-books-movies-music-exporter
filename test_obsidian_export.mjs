@@ -28,6 +28,7 @@ import {
   toNumberOrNull,
   toListOrNull,
   obsidianSafeFileBase,
+  buildSubjectObsidianFile,
   OBSIDIAN_ROOT_FOLDER,
 } from './src/obsidian-builder.mjs';
 import { parseZip, zipEntryText } from './src/zip-builder.mjs';
@@ -473,6 +474,70 @@ await test('E.5 Issue #38/#39 回归：日文假名/符号歌名无乱码、多�
   const parsed = YAML.parse(base.content);
   const cardsView = parsed.views.find((v) => v.type === 'cards');
   assert.equal(cardsView.image, 'note.cover', 'cards 视图应绑定 image: note.cover');
+});
+
+await test('E.6 Issue #39 第二轮：.base properties 使用 note.<prop> + file.name 中文显示名与评分/年份/流派分组视图', () => {
+  const files = filesOf([BOOK, MOVIE, MUSIC], ALL_FIELDS);
+  const musicBase = files.find((f) => f.fileName.endsWith('豆瓣音乐.base'));
+  assert.ok(musicBase, '应产出豆瓣音乐.base');
+  const parsed = YAML.parse(musicBase.content);
+  assert.equal(parsed.properties['file.name']?.displayName, '标题');
+  assert.equal(parsed.properties['note.status']?.displayName, '标记状态');
+  assert.equal(parsed.properties['note.my_rating']?.displayName, '我的评分');
+  assert.equal(parsed.properties['note.creators']?.displayName, '创作者');
+  assert.equal(parsed.properties.status, undefined, '不应再输出不带 note. 前缀的裸属性键');
+
+  const viewNames = (parsed.views || []).map((v) => v.name);
+  assert.ok(viewNames.includes('按评分分组'), `缺少按评分分组视图: ${JSON.stringify(viewNames)}`);
+  assert.ok(viewNames.includes('按流派分组'), `缺少按流派分组视图: ${JSON.stringify(viewNames)}`);
+  const ratingView = parsed.views.find((v) => v.name === '按评分分组');
+  assert.deepEqual(ratingView.groupBy, { property: 'my_rating', direction: 'DESC' });
+  const genreView = parsed.views.find((v) => v.name === '按流派分组');
+  assert.deepEqual(genreView.groupBy, { property: 'genre', direction: 'ASC' });
+
+  const bookBase = files.find((f) => f.fileName.endsWith('豆瓣书籍.base'));
+  const bookParsed = YAML.parse(bookBase.content);
+  const yearView = bookParsed.views.find((v) => v.name === '按年份分组');
+  assert.ok(yearView, '包含 year 属性时应生成按年份分组视图');
+  assert.deepEqual(yearView.groupBy, { property: 'year', direction: 'DESC' });
+});
+
+await test('E.7 Issue #39 第二轮：obsidianSafeFileBase 剥离前导点号防隐藏文件（457 vs 456 防护）', () => {
+  assert.equal(obsidianSafeFileBase('...And Justice for All', '音条目'), 'And Justice for All');
+  assert.equal(obsidianSafeFileBase('.hack//SIGN', '音条目'), 'hack--SIGN');
+  assert.equal(obsidianSafeFileBase('...', '音条目'), '音条目');
+  assert.equal(obsidianSafeFileBase('. . .', '音条目'), '音条目');
+  assert.equal(obsidianSafeFileBase('\u0001.hidden', '音条目'), 'hidden');
+  const file = buildSubjectObsidianFile({
+    media: 'music',
+    subjectId: '123456',
+    title: '...And Justice for All',
+    status: '听过',
+  });
+  const baseName = file.fileName.split('/').pop();
+  assert.ok(!baseName.startsWith('.'), `生成的文件名不得以点号开头: ${file.fileName}`);
+});
+
+await test('E.8 Issue #39 第二轮：可选 yamlBlockList、linkCreators ([[艺术家]]) 与 coverQuality 升级', () => {
+  const file = buildSubjectObsidianFile(
+    {
+      media: 'music',
+      subjectId: '26973671',
+      title: 'Darkness - Darkness 浅川マキ作品集',
+      status: '听过',
+      creators: '越美晴 Miharu Koshi,細野晴臣 Haruomi Hosono',
+      genre: '摇滚/爵士',
+      cover: 'https://img3.doubanio.com/view/subject/s/public/s123.jpg',
+      link: 'https://music.douban.com/subject/26973671/',
+    },
+    { yamlBlockList: true, linkCreators: true, coverQuality: 'l' }
+  );
+  assert.ok(file.content.includes('creators:\n  - "[[越美晴 Miharu Koshi]]"\n  - "[[細野晴臣 Haruomi Hosono]]"'), file.content);
+  assert.ok(file.content.includes('- 创作者：[[越美晴 Miharu Koshi]]、[[細野晴臣 Haruomi Hosono]]'), file.content);
+  assert.ok(file.content.includes('![封面](https://img3.doubanio.com/view/subject/l/public/s123.jpg)'), file.content);
+  const fm = frontmatterOf(file.content);
+  assert.deepEqual(fm.creators, ['[[越美晴 Miharu Koshi]]', '[[細野晴臣 Haruomi Hosono]]']);
+  assert.equal(fm.cover, 'https://img3.doubanio.com/view/subject/l/public/s123.jpg');
 });
 
 // ============================================================

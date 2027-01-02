@@ -1325,3 +1325,21 @@ export function parseListIntroFallback(media, introText) {
 
   return out;
 }
+
+const DOUBAN_COVER_SIZE_RE = /^(https?:\/\/img\d+\.doubanio\.com\/view\/subject\/)[sml](\/public\/.+)$/i;
+
+/**
+ * 可选升级豆瓣封面图分辨率（s 小图 → m 中图 / l 大图）。
+ * 仅重写符合 `img*.doubanio.com/view/subject/{s,m,l}/public/...` 模式的 URL；
+ * 非豆瓣链接、空值或 size 为 'original'/空时原样返回。
+ * @param {string} url
+ * @param {'s'|'m'|'l'|'original'|''} [size='l']
+ * @returns {string}
+ */
+export function upgradeDoubanCoverUrl(url, size = 'l') {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  const target = String(size || '').trim().toLowerCase();
+  if (!target || target === 'original' || !['s', 'm', 'l'].includes(target)) return raw;
+  return raw.replace(DOUBAN_COVER_SIZE_RE, `$1${target}$2`);
+}

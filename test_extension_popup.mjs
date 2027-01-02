@@ -159,6 +159,8 @@ await test('Issue #37 回归：/mine 入口同时被 @match、manifest content_s
   }
   assert.ok(entry.includes('/^\\/mine(\\/|$)/.test(location.pathname)'), 'isMediaListPage / getPeopleIdFromUrl / getListModeFromUrl 应覆盖 /mine');
   assert.ok(entry.includes('new URLSearchParams(location.search).get("status")'), 'getListModeFromUrl 应读取 /mine?status= 参数');
+  assert.ok(entry.includes("'#db-global-nav a[href*=\"/people/\"]'"), 'getPeopleIdFromUrl 应优先从全局顶栏提取当前登录用户 peopleId');
+  assert.ok(entry.includes('href.match(/\\/people\\/([^/?#]+)(?:\\/|$|\\?|#)/)'), 'getPeopleIdFromUrl 应兼容不带尾斜杠的 /people/ 链接');
   const manifestPath = 'dist/extension/manifest.json';
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));

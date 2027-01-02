@@ -27,6 +27,7 @@ import {
   NOTION_TEXT_PROPERTY_LIMIT,
 } from './src/notion-builder.mjs';
 import { NOTION_SCHEMAS, notionSchemaOf, DIARY_BANNED_FIELD_IDS } from './src/notion-schema.mjs';
+import { upgradeDoubanCoverUrl } from './src/export-pure.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -665,6 +666,40 @@ await test('F.11 Issue #39 回归：Notion CSV 将数组/JSON 数组转为纯文
   assert.equal(row2[genreIdx], '');
   assert.ok(!csv.content.includes('["'), 'Notion CSV 不得输出 JSON 数组方括号');
   assert.ok(!csv.content.includes('\ufffd'));
+});
+
+await test('F.12 Issue #39 第二轮：upgradeDoubanCoverUrl 与 Notion CSV 可选 coverQuality 封面分辨率升级', () => {
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img3.doubanio.com/view/subject/s/public/s123.jpg', 'l'),
+    'https://img3.doubanio.com/view/subject/l/public/s123.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img9.doubanio.com/view/subject/s/public/s999.jpg', 'm'),
+    'https://img9.doubanio.com/view/subject/m/public/s999.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img3.doubanio.com/view/subject/s/public/s123.jpg', 'original'),
+    'https://img3.doubanio.com/view/subject/s/public/s123.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://example.com/view/subject/s/public/a.jpg', 'l'),
+    'https://example.com/view/subject/s/public/a.jpg',
+    '非豆瓣域名不应被改写'
+  );
+
+  const item = {
+    media: 'music',
+    mediaType: 'music',
+    subjectId: '26973671',
+    title: '浅川マキ',
+    status: '听过',
+    cover: 'https://img3.doubanio.com/view/subject/s/public/s123.jpg',
+    link: 'https://music.douban.com/subject/26973671/',
+  };
+  const csvDefault = buildNotionCsv('music', [item]);
+  assert.ok(csvDefault.content.includes('/view/subject/s/public/s123.jpg'), '默认保持原始封面 URL');
+  const csvLarge = buildNotionCsv('music', [item], { coverQuality: 'l' });
+  assert.ok(csvLarge.content.includes('/view/subject/l/public/s123.jpg'), '指定 coverQuality=l 应升级封面为大图');
 });
 
 console.log(`\n===== Notion 交付层测试结果: ${passed} 通过, ${failed} 失败 =====`);

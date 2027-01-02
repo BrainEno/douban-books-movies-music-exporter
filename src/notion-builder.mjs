@@ -15,7 +15,7 @@
 // 本模块是纯函数（不碰 DOM、不发请求），因此能被单元测试完整覆盖。
 
 import { NOTION_SCHEMAS, notionSchemaOf, TECHNICAL_NAMES, LEGACY_HEADER_MAP, DIARY_BANNED_FIELD_IDS, buildNotionMigrationPlan } from './notion-schema.mjs';
-import { getFieldValue, resolveItemMediaType } from './export-pure.mjs';
+import { getFieldValue, resolveItemMediaType, upgradeDoubanCoverUrl } from './export-pure.mjs';
 import { fetchStatusLabel, summarizeFetchStatuses, fetchStatusNote, normalizeFetchStatus } from './fetch-status.mjs';
 
 /** Notion 富文本属性的长度上限（留 200 余量给转义与换行折叠） */
@@ -95,7 +95,7 @@ export function formatNotionMultiValue(value, { filterYears = false } = {}) {
   return out.join(', ');
 }
 
-export function normalizeNotionValue(field, item) {
+export function normalizeNotionValue(field, item, options = {}) {
   let raw = getFieldValue(item, field.id);
   // 年份列：详情页抓到的是「2020-01」这种串而 year 可能空着。
   // 从**同一条记录已抓到的日期串**里取年份属于规范化，不是造值（任务书 §一-10 禁的是按标题猜）；
@@ -105,7 +105,14 @@ export function normalizeNotionValue(field, item) {
   if (field.id === 'fetchStatus') return fetchStatusLabel(raw);
   if (field.type === 'number') return toNumberOrEmpty(raw);
   if (field.type === 'date') return toIsoDateOrEmpty(raw || item.dateText);
-  if (field.type === 'url') return /^https?:\/\//i.test(String(raw || '').trim()) ? String(raw).trim() : '';
+  if (field.type === 'url') {
+    const trimmed = String(raw || '').trim();
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    if (field.id === 'cover' && options && options.coverQuality) {
+      return upgradeDoubanCoverUrl(trimmed, options.coverQuality);
+    }
+    return trimmed;
+  }
   if (MULTI_VALUE_FIELD_IDS.has(field.id)) {
     const sourceVal = item[field.id] !== undefined ? item[field.id] : raw;
     return formatNotionMultiValue(sourceVal, { filterYears: field.id === 'genre' });
@@ -354,7 +361,7 @@ export function buildNotionCsv(media, items, options = {}) {
         out.push(csvCell(v));
         continue;
       }
-      out.push(csvCell(normalizeNotionValue(col, item)));
+      out.push(csvCell(normalizeNotionValue(col, item, options)));
     }
     return out;
   });

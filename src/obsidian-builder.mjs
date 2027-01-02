@@ -25,7 +25,7 @@ import {
   yamlSerializeArray,
   normalizeFileBaseName,
 } from './note-parser.mjs';
-import { resolveItemMediaType } from './export-pure.mjs';
+import { resolveItemMediaType, upgradeDoubanCoverUrl } from './export-pure.mjs';
 
 // ============================================================
 // 常量
@@ -161,24 +161,36 @@ export const OBSIDIAN_PROP_LABELS = (() => {
 // 单个条目 → 一个 .md
 // ============================================================
 
-// Obsidian 不允许文件名里出现 # ^ [ ] |（normalizeFileBaseName 只清了 Windows/路径非法字符）
+// Obsidian 不允许文件名里出现 # ^ [ ] |，且以点号 `.` 开头的文件会被 Obsidian / Bases 视为隐藏文件而忽略
 export function obsidianSafeFileBase(title, fallback) {
+  const fb = fallback || '未命名条目';
   const cleaned = String(title || '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
     .replace(/[#^[\]|]/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim();
-  return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fallback || '未命名条目' });
+    .trim()
+    .replace(/^[.\s]+/, '');
+  return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fb });
+}
+
+function serializeYamlList(prop, list, { blockList = false } = {}) {
+  if (!blockList) return `${prop}: ${yamlSerializeArray(list)}`;
+  if (!Array.isArray(list) || list.length === 0) return `${prop}: []`;
+  return `${prop}:\n${list.map((item) => `  - ${yamlSerializeString(String(item))}`).join('\n')}`;
 }
 
 /**
  * 一个书影音条目 → 一个 Obsidian 笔记文件。
  * @param {object} item 归一化后的条目
- * @param {{index?:number, now?:string, fields?:Set<string>|null, usedNames?:Map<string,number>}} options
+ * @param {{index?:number, now?:string, fields?:Set<string>|null, usedNames?:Map<string,number>, yamlBlockList?:boolean, linkCreators?:boolean, coverQuality?:'s'|'m'|'l'|'original'}} options
  * @returns {{fileName:string, content:string, mediaType:string, props:Object}}
  */
 export function buildSubjectObsidianFile(item, options = {}) {
   const now = options.now || new Date().toISOString();
   const fields = options.fields instanceof Set ? options.fields : null;
+  const yamlBlockList = Boolean(options.yamlBlockList);
+  const linkCreators = Boolean(options.linkCreators);
+  const coverQuality = options.coverQuality || '';
   const mediaType = resolveItemMediaType(item) || 'other';
   const category = OBSIDIAN_CATEGORY[mediaType];
   const title = toSingleLine(item.title) || `未命名条目${options.index !== undefined ? ` ${options.index + 1}` : ''}`;
@@ -202,11 +214,6 @@ export function buildSubjectObsidianFile(item, options = {}) {
     if (value === null || value === undefined || value === '') return;
     props.push({ prop, line: raw || `${prop}: ${yamlSerializeString(String(value))}` });
   };
-  const pushList = (prop, value) => {
-    const list = toListOrNull(value);
-    if (!list) return;
-    props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
-  };
 
   push('title', title);
   push('media_type', mediaType);
@@ -225,7 +232,8 @@ export function buildSubjectObsidianFile(item, options = {}) {
   const addList = (prop, value, opts) => {
     const list = toListOrNull(value, opts);
     if (!list) return;
-    props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+    const formatted = opts && opts.wikilink ? list.map((entry) => `[[${entry}]]`) : list;
+    props.push({ prop, line: serializeYamlList(prop, formatted, { blockList: yamlBlockList }) });
     usedProps.push(prop);
   };
   const addText = (prop, value) => {
@@ -245,9 +253,11 @@ export function buildSubjectObsidianFile(item, options = {}) {
     const value = item[f.id];
     if (value === undefined || value === null || value === '') return;
     if (f.kind === 'list') {
+      const isCreatorField = f.id === 'creators' || f.id === 'author';
       addList(f.prop, value, {
         filterYears: f.id === 'genre',
-        splitComma: f.id === 'creators' || f.id === 'author' || f.id === 'genre',
+        splitComma: isCreatorField || f.id === 'genre',
+        wikilink: linkCreators && isCreatorField,
       });
     } else if (f.kind === 'rating5' || f.kind === 'rating10') addNumber(f.prop, value);
     else if (f.kind === 'year') {
@@ -259,8 +269,9 @@ export function buildSubjectObsidianFile(item, options = {}) {
   });
 
   // cover 同时进 YAML（Cards 视图的封面图属性要选它）和正文（阅读页直接显示）
-  if (want('cover') && item.cover) {
-    push('cover', String(item.cover));
+  const resolvedCover = item.cover ? (coverQuality ? upgradeDoubanCoverUrl(item.cover, coverQuality) : String(item.cover)) : '';
+  if (want('cover') && resolvedCover) {
+    push('cover', resolvedCover);
     usedProps.push('cover');
   }
 
@@ -276,7 +287,7 @@ export function buildSubjectObsidianFile(item, options = {}) {
       if (cleaned && !tags.includes(cleaned)) tags.push(cleaned);
     });
   }
-  props.push({ prop: 'tags', line: `tags: ${yamlSerializeArray(tags)}` });
+  props.push({ prop: 'tags', line: serializeYamlList('tags', tags, { blockList: yamlBlockList }) });
   usedProps.push('tags');
 
   if (want('visibility') && item.visibility) {
@@ -296,8 +307,8 @@ export function buildSubjectObsidianFile(item, options = {}) {
   lines.push(`# ${escapeObsidianInline(title)}`);
   lines.push('');
 
-  if (want('cover') && item.cover) {
-    lines.push(`![封面](${item.cover})`);
+  if (want('cover') && resolvedCover) {
+    lines.push(`![封面](${resolvedCover})`);
     lines.push('');
   }
 
@@ -323,7 +334,15 @@ export function buildSubjectObsidianFile(item, options = {}) {
     } else if (f.kind === 'rating10') {
       const num = toNumberOrNull(value);
       display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num, { scale: 10 })} ${num}/10`;
-    } else if (f.kind === 'list' || f.kind === 'year' || f.kind === 'dateish') {
+    } else if (f.kind === 'list') {
+      const isCreatorField = f.id === 'creators' || f.id === 'author';
+      if (linkCreators && isCreatorField) {
+        const list = toListOrNull(value, { splitComma: true });
+        display = list ? list.map((entry) => `[[${entry}]]`).join('、') : '';
+      } else {
+        display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join('、') : value));
+      }
+    } else if (f.kind === 'year' || f.kind === 'dateish') {
       display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join('、') : value));
     } else {
       display = escapeObsidianInline(toSingleLine(value));
@@ -402,9 +421,13 @@ export function buildObsidianBaseFile(mediaType, info = {}) {
   const columns = BASE_COLUMN_ORDER.filter((c) => c === 'file.name' || seen.has(c));
   const displayNames = {};
   columns.forEach((c) => {
-    if (c === 'file.name') return;
+    if (c === 'file.name') {
+      displayNames['file.name'] = OBSIDIAN_PROP_LABELS.file_name || '标题';
+      return;
+    }
     const label = OBSIDIAN_PROP_LABELS[c];
-    if (label) displayNames[c] = label;
+    // Obsidian Bases (1.9–1.15+) 对 frontmatter 属性必须用 note.<prop> 键，否则表头仍显示英文原键名
+    if (label) displayNames[`note.${c}`] = label;
   });
 
   const coverOk = (info.props || []).includes('cover');
@@ -437,6 +460,33 @@ export function buildObsidianBaseFile(mediaType, info = {}) {
     lines.push('    name: 按状态分组');
     lines.push('    groupBy:');
     lines.push('      property: status');
+    lines.push('      direction: ASC');
+    lines.push('    order:');
+    columns.forEach((c) => lines.push(`      - ${c}`));
+  }
+  if (seen.has('my_rating')) {
+    lines.push('  - type: table');
+    lines.push('    name: 按评分分组');
+    lines.push('    groupBy:');
+    lines.push('      property: my_rating');
+    lines.push('      direction: DESC');
+    lines.push('    order:');
+    columns.forEach((c) => lines.push(`      - ${c}`));
+  }
+  if (seen.has('year')) {
+    lines.push('  - type: table');
+    lines.push('    name: 按年份分组');
+    lines.push('    groupBy:');
+    lines.push('      property: year');
+    lines.push('      direction: DESC');
+    lines.push('    order:');
+    columns.forEach((c) => lines.push(`      - ${c}`));
+  }
+  if (seen.has('genre')) {
+    lines.push('  - type: table');
+    lines.push('    name: 按流派分组');
+    lines.push('    groupBy:');
+    lines.push('      property: genre');
     lines.push('      direction: ASC');
     lines.push('    order:');
     columns.forEach((c) => lines.push(`      - ${c}`));
