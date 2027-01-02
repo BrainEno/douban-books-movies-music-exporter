@@ -27,6 +27,7 @@ import {
   NOTION_TEXT_PROPERTY_LIMIT,
 } from './src/notion-builder.mjs';
 import { NOTION_SCHEMAS, notionSchemaOf, DIARY_BANNED_FIELD_IDS } from './src/notion-schema.mjs';
+import { upgradeDoubanCoverUrl } from './src/export-pure.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -627,6 +628,78 @@ await test('F.10 走真实列：markedAt 非法时该列为空，其余列不受
   // 同一行的其它列照常（标题、链接、状态）
   assert.ok(row.includes('活着'), '不该因为一个日期非法就丢掉整行：' + row.slice(0, 120));
   assert.ok(header.includes('标记日期'));
+});
+
+await test('F.11 Issue #39 回归：Notion CSV 将数组/JSON 数组转为纯文本逗号分隔、拆分多艺术家并过滤流派年份', () => {
+  const musicItems = [
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '26973671',
+      title: 'Darkness - Darkness 浅川マキ作品集',
+      status: '听过',
+      creators: ['越美晴 Miharu Koshi,細野晴臣 Haruomi Hosono'],
+      genre: ['2001', '摇滚', '1977'],
+      link: 'https://music.douban.com/subject/26973671/',
+    },
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '6871598',
+      title: 'INU - メシ喰うな',
+      status: '听过',
+      creators: '["坂本慎太郎"]',
+      genre: '["1987"]',
+      link: 'https://music.douban.com/subject/6871598/',
+    },
+  ];
+  const csv = buildNotionCsv('music', musicItems);
+  const lines = csv.content.replace(/^\uFEFF/, '').trim().split('\r\n');
+  const parseRow = (line) => line.match(/"(?:[^"]|"")*"/g).map((c) => c.slice(1, -1).replace(/""/g, '"'));
+  const artistIdx = csv.columns.indexOf('艺术家/表演者');
+  const genreIdx = csv.columns.indexOf('流派');
+  const row1 = parseRow(lines[1]);
+  const row2 = parseRow(lines[2]);
+  assert.equal(row1[artistIdx], '越美晴 Miharu Koshi, 細野晴臣 Haruomi Hosono');
+  assert.equal(row1[genreIdx], '摇滚');
+  assert.equal(row2[artistIdx], '坂本慎太郎');
+  assert.equal(row2[genreIdx], '');
+  assert.ok(!csv.content.includes('["'), 'Notion CSV 不得输出 JSON 数组方括号');
+  assert.ok(!csv.content.includes('\ufffd'));
+});
+
+await test('F.12 Issue #39 第二轮：upgradeDoubanCoverUrl 与 Notion CSV 可选 coverQuality 封面分辨率升级', () => {
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img3.doubanio.com/view/subject/s/public/s123.jpg', 'l'),
+    'https://img3.doubanio.com/view/subject/l/public/s123.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img9.doubanio.com/view/subject/s/public/s999.jpg', 'm'),
+    'https://img9.doubanio.com/view/subject/m/public/s999.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://img3.doubanio.com/view/subject/s/public/s123.jpg', 'original'),
+    'https://img3.doubanio.com/view/subject/s/public/s123.jpg'
+  );
+  assert.equal(
+    upgradeDoubanCoverUrl('https://example.com/view/subject/s/public/a.jpg', 'l'),
+    'https://example.com/view/subject/s/public/a.jpg',
+    '非豆瓣域名不应被改写'
+  );
+
+  const item = {
+    media: 'music',
+    mediaType: 'music',
+    subjectId: '26973671',
+    title: '浅川マキ',
+    status: '听过',
+    cover: 'https://img3.doubanio.com/view/subject/s/public/s123.jpg',
+    link: 'https://music.douban.com/subject/26973671/',
+  };
+  const csvDefault = buildNotionCsv('music', [item]);
+  assert.ok(csvDefault.content.includes('/view/subject/s/public/s123.jpg'), '默认保持原始封面 URL');
+  const csvLarge = buildNotionCsv('music', [item], { coverQuality: 'l' });
+  assert.ok(csvLarge.content.includes('/view/subject/l/public/s123.jpg'), '指定 coverQuality=l 应升级封面为大图');
 });
 
 console.log(`\n===== Notion 交付层测试结果: ${passed} 通过, ${failed} 失败 =====`);

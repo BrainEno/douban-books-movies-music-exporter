@@ -45,6 +45,9 @@
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
 // @match        https://music.douban.com/people/*/do*
+// @match        https://book.douban.com/mine*
+// @match        https://movie.douban.com/mine*
+// @match        https://music.douban.com/mine*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -1371,6 +1374,14 @@ var doubanExporter = (() => {
       }
     }
     return out;
+  }
+  var DOUBAN_COVER_SIZE_RE = /^(https?:\/\/img\d+\.doubanio\.com\/view\/subject\/)[sml](\/public\/.+)$/i;
+  function upgradeDoubanCoverUrl(url, size = "l") {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    const target = String(size || "").trim().toLowerCase();
+    if (!target || target === "original" || !["s", "m", "l"].includes(target)) return raw;
+    return raw.replace(DOUBAN_COVER_SIZE_RE, `$1${target}$2`);
   }
 
   // src/note-parser.mjs
@@ -10002,14 +10013,61 @@ button, input, select { font: inherit; color: inherit; }
     note: "note",
     broadcast: "broadcast"
   };
-  function normalizeNotionValue(field, item) {
+  var MULTI_VALUE_FIELD_IDS = /* @__PURE__ */ new Set(["creators", "author", "genre", "tags", "director", "writers", "casts"]);
+  var PURE_YEAR_RE = /^(19|20)\d{2}$/;
+  function formatNotionMultiValue(value, { filterYears = false } = {}) {
+    if (value === void 0 || value === null || value === "") return "";
+    let items;
+    if (Array.isArray(value)) {
+      items = value;
+    } else {
+      const str = String(value).trim();
+      if (!str) return "";
+      if (str.startsWith("[") && str.endsWith("]")) {
+        try {
+          const parsed = JSON.parse(str);
+          items = Array.isArray(parsed) ? parsed : [str];
+        } catch (_) {
+          items = [str];
+        }
+      } else {
+        items = [str];
+      }
+    }
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const entry of items) {
+      const raw = entry && typeof entry === "object" ? entry.name || entry.title || "" : String(entry ?? "");
+      for (const part of raw.split(/[/;；、|,，]/)) {
+        const cleaned = collapseCellText(part);
+        if (!cleaned) continue;
+        if (filterYears && PURE_YEAR_RE.test(cleaned)) continue;
+        if (seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    }
+    return out.join(", ");
+  }
+  function normalizeNotionValue(field, item, options = {}) {
     let raw = getFieldValue(item, field.id);
     if (field.id === "year" && isEmptyValue(raw)) raw = item.dateText || "";
     if (field.id === "publishedAt" && isEmptyValue(raw)) raw = item.dateText || "";
     if (field.id === "fetchStatus") return fetchStatusLabel(raw);
     if (field.type === "number") return toNumberOrEmpty(raw);
     if (field.type === "date") return toIsoDateOrEmpty(raw || item.dateText);
-    if (field.type === "url") return /^https?:\/\//i.test(String(raw || "").trim()) ? String(raw).trim() : "";
+    if (field.type === "url") {
+      const trimmed = String(raw || "").trim();
+      if (!/^https?:\/\//i.test(trimmed)) return "";
+      if (field.id === "cover" && options && options.coverQuality) {
+        return upgradeDoubanCoverUrl(trimmed, options.coverQuality);
+      }
+      return trimmed;
+    }
+    if (MULTI_VALUE_FIELD_IDS.has(field.id)) {
+      const sourceVal = item[field.id] !== void 0 ? item[field.id] : raw;
+      return formatNotionMultiValue(sourceVal, { filterYears: field.id === "genre" });
+    }
     const text = typeof raw === "string" ? raw : String(raw ?? "");
     if (field.asPageContent) return text;
     return collapseCellText(text);
@@ -10133,7 +10191,7 @@ button, input, select { font: inherit; color: inherit; }
           out.push(csvCell(v));
           continue;
         }
-        out.push(csvCell(normalizeNotionValue(col, item)));
+        out.push(csvCell(normalizeNotionValue(col, item, options)));
       }
       return out;
     });
@@ -11081,13 +11139,26 @@ button, input, select { font: inherit; color: inherit; }
     const match = String(value || "").match(/\d{4}/);
     return match ? Number(match[0]) : null;
   }
-  function toListOrNull(value) {
+  var PURE_YEAR_RE2 = /^(19|20)\d{2}$/;
+  function toListOrNull(value, { filterYears = false, splitComma = false } = {}) {
     if (value === void 0 || value === null || value === "") return null;
-    if (Array.isArray(value)) {
-      const arr2 = value.map((v) => toSingleLine(v && v.name ? v.name : v)).filter(Boolean);
-      return arr2.length ? arr2 : null;
+    const splitter = splitComma ? /[;/；、|,，]/ : /[;/；、|]/;
+    const rawList = Array.isArray(value) ? value : [value];
+    const arr = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const entry of rawList) {
+      const raw = entry && typeof entry === "object" && entry.name ? entry.name : entry;
+      const str = toSingleLine(raw);
+      if (!str) continue;
+      for (const part of str.split(splitter)) {
+        const cleaned = toSingleLine(part);
+        if (!cleaned) continue;
+        if (filterYears && PURE_YEAR_RE2.test(cleaned)) continue;
+        if (seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        arr.push(cleaned);
+      }
     }
-    const arr = String(value).split(/[;/；、|]/).map((s) => toSingleLine(s)).filter(Boolean);
     return arr.length ? arr : null;
   }
   var OBSIDIAN_FIELD_MAP = [
@@ -11121,12 +11192,22 @@ button, input, select { font: inherit; color: inherit; }
     return map;
   })();
   function obsidianSafeFileBase(title, fallback) {
-    const cleaned = String(title || "").replace(/[#^[\]|]/g, " ").replace(/\s+/g, " ").trim();
-    return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fallback || "\u672A\u547D\u540D\u6761\u76EE" });
+    const fb = fallback || "\u672A\u547D\u540D\u6761\u76EE";
+    const cleaned = String(title || "").replace(/[\u0000-\u001F\u007F-\u009F]/g, "").replace(/[#^[\]|]/g, " ").replace(/\s+/g, " ").trim().replace(/^[.\s]+/, "");
+    return normalizeFileBaseName(cleaned, { maxLen: 60, fallback: fb });
+  }
+  function serializeYamlList(prop, list, { blockList = false } = {}) {
+    if (!blockList) return `${prop}: ${yamlSerializeArray(list)}`;
+    if (!Array.isArray(list) || list.length === 0) return `${prop}: []`;
+    return `${prop}:
+${list.map((item) => `  - ${yamlSerializeString(String(item))}`).join("\n")}`;
   }
   function buildSubjectObsidianFile(item, options = {}) {
     const now = options.now || (/* @__PURE__ */ new Date()).toISOString();
     const fields = options.fields instanceof Set ? options.fields : null;
+    const yamlBlockList = Boolean(options.yamlBlockList);
+    const linkCreators = Boolean(options.linkCreators);
+    const coverQuality = options.coverQuality || "";
     const mediaType = resolveItemMediaType(item) || "other";
     const category = OBSIDIAN_CATEGORY[mediaType];
     const title = toSingleLine(item.title) || `\u672A\u547D\u540D\u6761\u76EE${options.index !== void 0 ? ` ${options.index + 1}` : ""}`;
@@ -11146,11 +11227,6 @@ button, input, select { font: inherit; color: inherit; }
       if (value === null || value === void 0 || value === "") return;
       props.push({ prop, line: raw || `${prop}: ${yamlSerializeString(String(value))}` });
     };
-    const pushList = (prop, value) => {
-      const list = toListOrNull(value);
-      if (!list) return;
-      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
-    };
     push("title", title);
     push("media_type", mediaType);
     push("douban_id", String(item.subjectId || ""));
@@ -11163,10 +11239,11 @@ button, input, select { font: inherit; color: inherit; }
       props.push({ prop, line: `${prop}: ${num}` });
       usedProps.push(prop);
     };
-    const addList = (prop, value) => {
-      const list = toListOrNull(value);
+    const addList = (prop, value, opts) => {
+      const list = toListOrNull(value, opts);
       if (!list) return;
-      props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
+      const formatted = opts && opts.wikilink ? list.map((entry) => `[[${entry}]]`) : list;
+      props.push({ prop, line: serializeYamlList(prop, formatted, { blockList: yamlBlockList }) });
       usedProps.push(prop);
     };
     const addText = (prop, value) => {
@@ -11175,12 +11252,22 @@ button, input, select { font: inherit; color: inherit; }
       props.push({ prop, line: `${prop}: ${yamlSerializeString(text)}` });
       usedProps.push(prop);
     };
+    const creatorsNorm = toSingleLine(Array.isArray(item.creators) ? item.creators.join(",") : item.creators);
+    const authorNorm = toSingleLine(Array.isArray(item.author) ? item.author.join(",") : item.author);
+    const skipDuplicateMusicAuthor = mediaType === "music" && Boolean(creatorsNorm) && authorNorm === creatorsNorm;
     OBSIDIAN_FIELD_MAP.forEach((f) => {
       if (!want(f.id) || f.kind === "section") return;
+      if (f.id === "author" && skipDuplicateMusicAuthor) return;
       const value = item[f.id];
       if (value === void 0 || value === null || value === "") return;
-      if (f.kind === "list") addList(f.prop, value);
-      else if (f.kind === "rating5" || f.kind === "rating10") addNumber(f.prop, value);
+      if (f.kind === "list") {
+        const isCreatorField = f.id === "creators" || f.id === "author";
+        addList(f.prop, value, {
+          filterYears: f.id === "genre",
+          splitComma: isCreatorField || f.id === "genre",
+          wikilink: linkCreators && isCreatorField
+        });
+      } else if (f.kind === "rating5" || f.kind === "rating10") addNumber(f.prop, value);
       else if (f.kind === "year") {
         const y = toYearOrNull(value);
         if (y === null) return;
@@ -11188,8 +11275,9 @@ button, input, select { font: inherit; color: inherit; }
         usedProps.push(f.prop);
       } else addText(f.prop, value);
     });
-    if (want("cover") && item.cover) {
-      push("cover", String(item.cover));
+    const resolvedCover = item.cover ? coverQuality ? upgradeDoubanCoverUrl(item.cover, coverQuality) : String(item.cover) : "";
+    if (want("cover") && resolvedCover) {
+      push("cover", resolvedCover);
       usedProps.push("cover");
     }
     const tags = ["douban"];
@@ -11202,7 +11290,7 @@ button, input, select { font: inherit; color: inherit; }
         if (cleaned && !tags.includes(cleaned)) tags.push(cleaned);
       });
     }
-    props.push({ prop: "tags", line: `tags: ${yamlSerializeArray(tags)}` });
+    props.push({ prop: "tags", line: serializeYamlList("tags", tags, { blockList: yamlBlockList }) });
     usedProps.push("tags");
     if (want("visibility") && item.visibility) {
       push("visibility", String(item.visibility));
@@ -11217,8 +11305,8 @@ button, input, select { font: inherit; color: inherit; }
     lines.push("");
     lines.push(`# ${escapeObsidianInline(title)}`);
     lines.push("");
-    if (want("cover") && item.cover) {
-      lines.push(`![\u5C01\u9762](${item.cover})`);
+    if (want("cover") && resolvedCover) {
+      lines.push(`![\u5C01\u9762](${resolvedCover})`);
       lines.push("");
     }
     if (item.fetchStatus === "failed") {
@@ -11230,6 +11318,7 @@ button, input, select { font: inherit; color: inherit; }
     const meta = [];
     OBSIDIAN_FIELD_MAP.forEach((f) => {
       if (!want(f.id) || f.kind === "section") return;
+      if (f.id === "author" && skipDuplicateMusicAuthor) return;
       const value = item[f.id];
       if (value === void 0 || value === null || value === "") return;
       let display = "";
@@ -11239,7 +11328,15 @@ button, input, select { font: inherit; color: inherit; }
       } else if (f.kind === "rating10") {
         const num = toNumberOrNull(value);
         display = num === null ? escapeObsidianInline(toSingleLine(value)) : `${renderStarRating(num, { scale: 10 })} ${num}/10`;
-      } else if (f.kind === "list" || f.kind === "year" || f.kind === "dateish") {
+      } else if (f.kind === "list") {
+        const isCreatorField = f.id === "creators" || f.id === "author";
+        if (linkCreators && isCreatorField) {
+          const list = toListOrNull(value, { splitComma: true });
+          display = list ? list.map((entry) => `[[${entry}]]`).join("\u3001") : "";
+        } else {
+          display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join("\u3001") : value));
+        }
+      } else if (f.kind === "year" || f.kind === "dateish") {
         display = escapeObsidianInline(toSingleLine(Array.isArray(value) ? value.join("\u3001") : value));
       } else {
         display = escapeObsidianInline(toSingleLine(value));
@@ -11299,9 +11396,12 @@ button, input, select { font: inherit; color: inherit; }
     const columns = BASE_COLUMN_ORDER.filter((c) => c === "file.name" || seen.has(c));
     const displayNames = {};
     columns.forEach((c) => {
-      if (c === "file.name") return;
+      if (c === "file.name") {
+        displayNames["file.name"] = OBSIDIAN_PROP_LABELS.file_name || "\u6807\u9898";
+        return;
+      }
       const label = OBSIDIAN_PROP_LABELS[c];
-      if (label) displayNames[c] = label;
+      if (label) displayNames[`note.${c}`] = label;
     });
     const coverOk = (info.props || []).includes("cover");
     const lines = [];
@@ -11337,8 +11437,36 @@ button, input, select { font: inherit; color: inherit; }
       lines.push("    order:");
       columns.forEach((c) => lines.push(`      - ${c}`));
     }
+    if (seen.has("my_rating")) {
+      lines.push("  - type: table");
+      lines.push("    name: \u6309\u8BC4\u5206\u5206\u7EC4");
+      lines.push("    groupBy:");
+      lines.push("      property: my_rating");
+      lines.push("      direction: DESC");
+      lines.push("    order:");
+      columns.forEach((c) => lines.push(`      - ${c}`));
+    }
+    if (seen.has("year")) {
+      lines.push("  - type: table");
+      lines.push("    name: \u6309\u5E74\u4EFD\u5206\u7EC4");
+      lines.push("    groupBy:");
+      lines.push("      property: year");
+      lines.push("      direction: DESC");
+      lines.push("    order:");
+      columns.forEach((c) => lines.push(`      - ${c}`));
+    }
+    if (seen.has("genre")) {
+      lines.push("  - type: table");
+      lines.push("    name: \u6309\u6D41\u6D3E\u5206\u7EC4");
+      lines.push("    groupBy:");
+      lines.push("      property: genre");
+      lines.push("      direction: ASC");
+      lines.push("    order:");
+      columns.forEach((c) => lines.push(`      - ${c}`));
+    }
     lines.push("  - type: cards");
     lines.push("    name: \u5C01\u9762\u5899");
+    if (coverOk) lines.push("    image: note.cover");
     lines.push("    order:");
     lines.push("      - file.name");
     if (coverOk) lines.push("      - cover");
@@ -12855,7 +12983,7 @@ button, input, select { font: inherit; color: inherit; }
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/?$/.test(location.pathname);
     }
     function isMediaListPage() {
-      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname);
+      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && (/^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname) || /^\/mine(\/|$)/.test(location.pathname));
     }
     function isDoulistPage() {
       return location.hostname === "www.douban.com" && /^\/doulist\/\d+\/?/.test(location.pathname);
@@ -12882,7 +13010,23 @@ button, input, select { font: inherit; color: inherit; }
     }
     function getPeopleIdFromUrl() {
       const match = location.pathname.match(/\/people\/([^/]+)\//);
-      return match ? match[1] : "";
+      if (match) return match[1];
+      if (/^\/mine(\/|$)/.test(location.pathname) && typeof document !== "undefined") {
+        const candidates = [
+          '#db-global-nav a[href*="/people/"]',
+          '#db-usr-profile .info a[href*="/people/"]',
+          '.nav-user-account a[href*="/people/"]',
+          '#profile a[href*="/people/"]',
+          'a[href*="/people/"]'
+        ];
+        for (const selector of candidates) {
+          const el = qs(selector);
+          const href = el && el.getAttribute("href");
+          const dm = href && href.match(/\/people\/([^/?#]+)(?:\/|$|\?|#)/);
+          if (dm && dm[1]) return dm[1];
+        }
+      }
+      return "";
     }
     function getDoulistIdFromUrl() {
       const match = location.pathname.match(/\/doulist\/(\d+)\/?/);
@@ -12917,6 +13061,11 @@ button, input, select { font: inherit; color: inherit; }
       if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
+      if (/^\/mine(\/|$)/.test(location.pathname)) {
+        const status = (new URLSearchParams(location.search).get("status") || "").toLowerCase();
+        if (status === "wish" || status === "do" || status === "collect") return status;
+        return "collect";
+      }
       if (location.pathname.includes("/wish")) return "wish";
       if (location.pathname.includes("/do")) return "do";
       return "collect";
@@ -13666,7 +13815,8 @@ ${storageNotice}` : message;
       if (!panelBody) return;
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
-        \u5BFC\u51FA\u5F53\u524D\u300C<b>${statusLabel}</b>\u300D\u5217\u8868\uFF0C\u4F7F\u7528${meta.label}\u4E13\u5C5E\u5E72\u51C0\u8868\u683C\uFF0C\u5E76\u81EA\u52A8\u8865\u6293\u8BE6\u60C5\u9875\u5B57\u6BB5\u3002
+        \u5BFC\u51FA\u5F53\u524D\u300C<b>${statusLabel}</b>\u300D\u5217\u8868\uFF0C\u4F7F\u7528${meta.label}\u4E13\u5C5E\u5E72\u51C0\u8868\u683C\uFF0C\u5E76\u81EA\u52A8\u8865\u6293\u8BE6\u60C5\u9875\u5B57\u6BB5\u3002<br>
+        <span style="color:#888;">\u63D0\u793A\uFF1A\u4EC5\u5BFC\u51FA\u5217\u8868\u9875\uFF08\u4E0D\u8865\u6293\u8BE6\u60C5\uFF09\u65F6\uFF0C\u8C46\u74E3\u8BC4\u5206\u3001\u5382\u724C/\u51FA\u7248\u793E\u3001\u4ECB\u8D28\u3001\u7B80\u8BC4\u7B49\u5B57\u6BB5\u5C06\u7559\u7A7A\u3002</span>
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u65F6\u95F4\u8303\u56F4</label>

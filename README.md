@@ -145,6 +145,8 @@
 <summary><b>4. 导出到 Excel / Notion 后日文或西文重音会乱码吗？</b></summary>
 
 不会。CSV 文件均带 UTF-8 BOM，Excel 打开即正常显示中文、日文与重音符号；v2.10.0 起抓取层进一步加固了字节级编码检测（UTF-8 / 误标 ISO-8859-1 / GB18030 / Shift_JIS）、定向乱码修复、HTML 实体解码与 Unicode NFC 归一化。
+
+> **Windows 排错提示**：导出包内置的 ZIP 生成器已正确写入 UTF-8 文件名标志位（`0x0800`）。如需二次打包解压后的目录，请使用 7-Zip、PowerShell `Compress-Archive` 或 Python `zipfile`，**不要**使用 Windows 自带 `tar -a -c -f` 重新打包含中日文文件名的目录，否则 `tar` 会尝试转为 CP437 并报错 `Can't translate pathname to CP437`。
 </details>
 
 <details>

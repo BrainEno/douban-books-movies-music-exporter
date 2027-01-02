@@ -28,6 +28,7 @@ import {
   toNumberOrNull,
   toListOrNull,
   obsidianSafeFileBase,
+  buildSubjectObsidianFile,
   OBSIDIAN_ROOT_FOLDER,
 } from './src/obsidian-builder.mjs';
 import { parseZip, zipEntryText } from './src/zip-builder.mjs';
@@ -168,7 +169,7 @@ await test('A.3 每种类型产出一个 .base，且是合法 YAML', () => {
 await test('A.4 .base 只用官方文档列出的键（文档没写的键一律不写）', () => {
   const files = filesOf([BOOK, MOVIE, MUSIC]);
   const TOP = new Set(['filters', 'formulas', 'properties', 'summaries', 'views']);
-  const VIEW = new Set(['type', 'name', 'limit', 'groupBy', 'groupOrder', 'filters', 'order', 'summaries']);
+  const VIEW = new Set(['type', 'name', 'limit', 'groupBy', 'groupOrder', 'filters', 'order', 'summaries', 'image']);
   const LAYOUTS = new Set(['table', 'cards', 'list', 'kanban', 'map']);
   files.filter((f) => f.fileName.endsWith('.base')).forEach((f) => {
     const parsed = YAML.parse(f.content);
@@ -409,6 +410,134 @@ await test('E.4 日记文件的 YAML 仍然合法且保留原字段', () => {
   assert.ok(md.content.includes('第一段'), '正文必须原样保留');
   assert.ok(!md.content.includes('## 标签'), '标签已在 frontmatter，正文不再重复一遍');
   assert.ok(!md.content.includes('## 作者\n'), '作者已在 frontmatter，正文不再重复一遍');
+});
+
+await test('E.5 Issue #38/#39 回归：日文假名/符号歌名无乱码、多艺术家拆分、过滤流派年份、music 去重 author 与 cards image', () => {
+  const items = [
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '26973671',
+      title: 'Darkness - Darkness 浅川マキ作品集',
+      status: '听过',
+      creators: '越美晴 Miharu Koshi,細野晴臣 Haruomi Hosono',
+      author: '越美晴 Miharu Koshi,細野晴臣 Haruomi Hosono',
+      genre: '2001/摇滚/1977',
+      cover: 'https://img3.doubanio.com/view/subject/s/public/s123.jpg',
+      link: 'https://music.douban.com/subject/26973671/',
+    },
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '6871598',
+      title: 'INU - メシ喰うな',
+      status: '听过',
+      creators: 'Peter Brötzmann,Shoji Hano,Haruhiko Gotsu,Tetsu Yamauchi',
+      genre: '1987',
+      link: 'https://music.douban.com/subject/6871598/',
+    },
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '20375919',
+      title: 'Ginparis Session = 銀巴里セッション',
+      status: '听过',
+      creators: 'Gatsby In A Daze,晕盖',
+      link: 'https://music.douban.com/subject/20375919/',
+    },
+    {
+      media: 'music',
+      mediaType: 'music',
+      subjectId: '10000001',
+      title: '(((',
+      status: '听过',
+      creators: 'Sunn O)))',
+      link: 'https://music.douban.com/subject/10000001/',
+    },
+  ];
+  const files = filesOf(items, ALL_FIELDS);
+  const mds = files.filter((f) => f.fileName.endsWith('.md'));
+  assert.equal(mds.length, 4);
+  for (const md of mds) {
+    assert.ok(!md.content.includes('\ufffd'), `${md.fileName} 不应含替换字符`);
+    assert.ok(!/Ã|ã€/.test(md.content), `${md.fileName} 不应含 mojibake`);
+  }
+  const fm1 = frontmatterOf(mds[0].content);
+  assert.equal(fm1.title, 'Darkness - Darkness 浅川マキ作品集');
+  assert.deepEqual(fm1.creators, ['越美晴 Miharu Koshi', '細野晴臣 Haruomi Hosono']);
+  assert.equal(fm1.author, undefined, '音乐条目 author 与 creators 相同时应去重');
+  assert.deepEqual(fm1.genre, ['摇滚'], '流派应过滤纯 4 位年份');
+  const fm2 = frontmatterOf(mds[1].content);
+  assert.deepEqual(fm2.creators, ['Peter Brötzmann', 'Shoji Hano', 'Haruhiko Gotsu', 'Tetsu Yamauchi']);
+  assert.equal(fm2.genre, undefined, '仅有年份的流派过滤后不应输出空数组');
+  const base = files.find((f) => f.fileName.endsWith('.base'));
+  const parsed = YAML.parse(base.content);
+  const cardsView = parsed.views.find((v) => v.type === 'cards');
+  assert.equal(cardsView.image, 'note.cover', 'cards 视图应绑定 image: note.cover');
+});
+
+await test('E.6 Issue #39 第二轮：.base properties 使用 note.<prop> + file.name 中文显示名与评分/年份/流派分组视图', () => {
+  const files = filesOf([BOOK, MOVIE, MUSIC], ALL_FIELDS);
+  const musicBase = files.find((f) => f.fileName.endsWith('豆瓣音乐.base'));
+  assert.ok(musicBase, '应产出豆瓣音乐.base');
+  const parsed = YAML.parse(musicBase.content);
+  assert.equal(parsed.properties['file.name']?.displayName, '标题');
+  assert.equal(parsed.properties['note.status']?.displayName, '标记状态');
+  assert.equal(parsed.properties['note.my_rating']?.displayName, '我的评分');
+  assert.equal(parsed.properties['note.creators']?.displayName, '创作者');
+  assert.equal(parsed.properties.status, undefined, '不应再输出不带 note. 前缀的裸属性键');
+
+  const viewNames = (parsed.views || []).map((v) => v.name);
+  assert.ok(viewNames.includes('按评分分组'), `缺少按评分分组视图: ${JSON.stringify(viewNames)}`);
+  assert.ok(viewNames.includes('按流派分组'), `缺少按流派分组视图: ${JSON.stringify(viewNames)}`);
+  const ratingView = parsed.views.find((v) => v.name === '按评分分组');
+  assert.deepEqual(ratingView.groupBy, { property: 'my_rating', direction: 'DESC' });
+  const genreView = parsed.views.find((v) => v.name === '按流派分组');
+  assert.deepEqual(genreView.groupBy, { property: 'genre', direction: 'ASC' });
+
+  const bookBase = files.find((f) => f.fileName.endsWith('豆瓣书籍.base'));
+  const bookParsed = YAML.parse(bookBase.content);
+  const yearView = bookParsed.views.find((v) => v.name === '按年份分组');
+  assert.ok(yearView, '包含 year 属性时应生成按年份分组视图');
+  assert.deepEqual(yearView.groupBy, { property: 'year', direction: 'DESC' });
+});
+
+await test('E.7 Issue #39 第二轮：obsidianSafeFileBase 剥离前导点号防隐藏文件（457 vs 456 防护）', () => {
+  assert.equal(obsidianSafeFileBase('...And Justice for All', '音条目'), 'And Justice for All');
+  assert.equal(obsidianSafeFileBase('.hack//SIGN', '音条目'), 'hack--SIGN');
+  assert.equal(obsidianSafeFileBase('...', '音条目'), '音条目');
+  assert.equal(obsidianSafeFileBase('. . .', '音条目'), '音条目');
+  assert.equal(obsidianSafeFileBase('\u0001.hidden', '音条目'), 'hidden');
+  const file = buildSubjectObsidianFile({
+    media: 'music',
+    subjectId: '123456',
+    title: '...And Justice for All',
+    status: '听过',
+  });
+  const baseName = file.fileName.split('/').pop();
+  assert.ok(!baseName.startsWith('.'), `生成的文件名不得以点号开头: ${file.fileName}`);
+});
+
+await test('E.8 Issue #39 第二轮：可选 yamlBlockList、linkCreators ([[艺术家]]) 与 coverQuality 升级', () => {
+  const file = buildSubjectObsidianFile(
+    {
+      media: 'music',
+      subjectId: '26973671',
+      title: 'Darkness - Darkness 浅川マキ作品集',
+      status: '听过',
+      creators: '越美晴 Miharu Koshi,細野晴臣 Haruomi Hosono',
+      genre: '摇滚/爵士',
+      cover: 'https://img3.doubanio.com/view/subject/s/public/s123.jpg',
+      link: 'https://music.douban.com/subject/26973671/',
+    },
+    { yamlBlockList: true, linkCreators: true, coverQuality: 'l' }
+  );
+  assert.ok(file.content.includes('creators:\n  - "[[越美晴 Miharu Koshi]]"\n  - "[[細野晴臣 Haruomi Hosono]]"'), file.content);
+  assert.ok(file.content.includes('- 创作者：[[越美晴 Miharu Koshi]]、[[細野晴臣 Haruomi Hosono]]'), file.content);
+  assert.ok(file.content.includes('![封面](https://img3.doubanio.com/view/subject/l/public/s123.jpg)'), file.content);
+  const fm = frontmatterOf(file.content);
+  assert.deepEqual(fm.creators, ['[[越美晴 Miharu Koshi]]', '[[細野晴臣 Haruomi Hosono]]']);
+  assert.equal(fm.cover, 'https://img3.doubanio.com/view/subject/l/public/s123.jpg');
 });
 
 // ============================================================

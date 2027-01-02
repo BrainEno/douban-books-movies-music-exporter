@@ -149,5 +149,30 @@ await test('内容脚本 DBX_OPEN_PANEL 监听目标与真实面板 ID 一致（
   );
 });
 
+await test('Issue #37 回归：/mine 入口同时被 @match、manifest content_scripts 与页面识别逻辑覆盖', () => {
+  const entry = fs.readFileSync('src/userscript-entry.js', 'utf-8');
+  for (const host of ['book', 'movie', 'music']) {
+    assert.ok(
+      entry.includes(`// @match        https://${host}.douban.com/mine*`),
+      `缺少 @match: https://${host}.douban.com/mine*`
+    );
+  }
+  assert.ok(entry.includes('/^\\/mine(\\/|$)/.test(location.pathname)'), 'isMediaListPage / getPeopleIdFromUrl / getListModeFromUrl 应覆盖 /mine');
+  assert.ok(entry.includes('new URLSearchParams(location.search).get("status")'), 'getListModeFromUrl 应读取 /mine?status= 参数');
+  assert.ok(entry.includes("'#db-global-nav a[href*=\"/people/\"]'"), 'getPeopleIdFromUrl 应优先从全局顶栏提取当前登录用户 peopleId');
+  assert.ok(entry.includes('href.match(/\\/people\\/([^/?#]+)(?:\\/|$|\\?|#)/)'), 'getPeopleIdFromUrl 应兼容不带尾斜杠的 /people/ 链接');
+  const manifestPath = 'dist/extension/manifest.json';
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    const matches = manifest.content_scripts?.[0]?.matches || [];
+    for (const host of ['book', 'movie', 'music']) {
+      assert.ok(
+        matches.includes(`https://${host}.douban.com/mine*`),
+        `manifest.json content_scripts.matches 缺少 https://${host}.douban.com/mine*`
+      );
+    }
+  }
+});
+
 console.log(`\n===== 扩展 Popup 审计测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 if (failed > 0) process.exit(1);

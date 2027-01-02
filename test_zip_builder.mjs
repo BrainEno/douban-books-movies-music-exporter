@@ -528,6 +528,31 @@ await test('H.11 三类真实产物（XLSX / DOCX / Markdown 包）在收紧后�
   assert.deepEqual(parseZip(bundle).errors, [], 'Markdown 包应无错');
 });
 
+await test('H.12 Issue #38 回归：日语假名/汉字/符号混排文件名写入 UTF-8 标志位(0x0800)且逐字符往返无乱码', () => {
+  const names = [
+    'Douban/音/Darkness - Darkness 浅川マキ作品集.md',
+    'Douban/音/INU - メシ喰うな.md',
+    'Douban/音/Ginparis Session = 銀巴里セッション.md',
+    'Douban/音/(((.md',
+  ];
+  const entries = names.map((name) => ({ name, data: `# ${name}\n\n日本語と中文の混排テスト` }));
+  const zip = createZip(entries);
+  const parsed = parseZip(zip);
+  assert.deepEqual(parsed.errors, [], '含日文假名与符号的 ZIP 应无结构错误');
+  assert.equal(parsed.entries.length, names.length);
+  const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  for (let i = 0; i < names.length; i++) {
+    const entry = parsed.entries[i];
+    assert.equal(entry.name, names[i], `文件名应逐字符一致: ${entry.name}`);
+    const localFlags = view.getUint16(entry.localOffset + 6, true);
+    assert.ok((localFlags & 0x0800) !== 0, `${entry.name} 必须设置 UTF-8 文件名标志位 0x0800`);
+    const decoded = new TextDecoder('utf-8').decode(entry.data);
+    assert.ok(decoded.includes(names[i]), '文件内容应逐字符无乱码');
+    assert.ok(!decoded.includes('\ufffd'));
+    assert.ok(!/Ã|ã€/.test(decoded));
+  }
+});
+
 console.log(`\n===== ZIP 层测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 if (failed > 0) {
   console.log('失败的测试:');

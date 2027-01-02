@@ -15,7 +15,7 @@
 // 本模块是纯函数（不碰 DOM、不发请求），因此能被单元测试完整覆盖。
 
 import { NOTION_SCHEMAS, notionSchemaOf, TECHNICAL_NAMES, LEGACY_HEADER_MAP, DIARY_BANNED_FIELD_IDS, buildNotionMigrationPlan } from './notion-schema.mjs';
-import { getFieldValue, resolveItemMediaType } from './export-pure.mjs';
+import { getFieldValue, resolveItemMediaType, upgradeDoubanCoverUrl } from './export-pure.mjs';
 import { fetchStatusLabel, summarizeFetchStatuses, fetchStatusNote, normalizeFetchStatus } from './fetch-status.mjs';
 
 /** Notion 富文本属性的长度上限（留 200 余量给转义与换行折叠） */
@@ -51,7 +51,51 @@ const MEDIA_OF_GROUP = {
  * - date 列：ISO 日期（Notion 认），拿不到日期交空
  * - url 列：必须是 http(s)，其它一律交空（Notion 会把非 URL 文本存成坏链接）
  */
-export function normalizeNotionValue(field, item) {
+const MULTI_VALUE_FIELD_IDS = new Set(['creators', 'author', 'genre', 'tags', 'director', 'writers', 'casts']);
+const PURE_YEAR_RE = /^(19|20)\d{2}$/;
+
+/**
+ * 把多值字段（数组、JSON 数组字符串、或分隔符串联字符串）整理成 Notion CSV 友好的纯文本逗号分隔串。
+ * - `["坂本慎太郎"]` → `坂本慎太郎`
+ * - `Peter Brötzmann,Shoji Hano,Haruhiko Gotsu` → `Peter Brötzmann, Shoji Hano, Haruhiko Gotsu`
+ * - 流派（`filterYears: true`）自动过滤纯 4 位年份，避免 `2001`/`1977`/`1987` 污染流派列。
+ */
+export function formatNotionMultiValue(value, { filterYears = false } = {}) {
+  if (value === undefined || value === null || value === '') return '';
+  let items;
+  if (Array.isArray(value)) {
+    items = value;
+  } else {
+    const str = String(value).trim();
+    if (!str) return '';
+    if (str.startsWith('[') && str.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(str);
+        items = Array.isArray(parsed) ? parsed : [str];
+      } catch (_) {
+        items = [str];
+      }
+    } else {
+      items = [str];
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const entry of items) {
+    const raw = entry && typeof entry === 'object' ? (entry.name || entry.title || '') : String(entry ?? '');
+    for (const part of raw.split(/[/;；、|,，]/)) {
+      const cleaned = collapseCellText(part);
+      if (!cleaned) continue;
+      if (filterYears && PURE_YEAR_RE.test(cleaned)) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out.join(', ');
+}
+
+export function normalizeNotionValue(field, item, options = {}) {
   let raw = getFieldValue(item, field.id);
   // 年份列：详情页抓到的是「2020-01」这种串而 year 可能空着。
   // 从**同一条记录已抓到的日期串**里取年份属于规范化，不是造值（任务书 §一-10 禁的是按标题猜）；
@@ -61,7 +105,18 @@ export function normalizeNotionValue(field, item) {
   if (field.id === 'fetchStatus') return fetchStatusLabel(raw);
   if (field.type === 'number') return toNumberOrEmpty(raw);
   if (field.type === 'date') return toIsoDateOrEmpty(raw || item.dateText);
-  if (field.type === 'url') return /^https?:\/\//i.test(String(raw || '').trim()) ? String(raw).trim() : '';
+  if (field.type === 'url') {
+    const trimmed = String(raw || '').trim();
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    if (field.id === 'cover' && options && options.coverQuality) {
+      return upgradeDoubanCoverUrl(trimmed, options.coverQuality);
+    }
+    return trimmed;
+  }
+  if (MULTI_VALUE_FIELD_IDS.has(field.id)) {
+    const sourceVal = item[field.id] !== undefined ? item[field.id] : raw;
+    return formatNotionMultiValue(sourceVal, { filterYears: field.id === 'genre' });
+  }
   const text = typeof raw === 'string' ? raw : String(raw ?? '');
   if (field.asPageContent) return text;
   return collapseCellText(text);
@@ -306,7 +361,7 @@ export function buildNotionCsv(media, items, options = {}) {
         out.push(csvCell(v));
         continue;
       }
-      out.push(csvCell(normalizeNotionValue(col, item)));
+      out.push(csvCell(normalizeNotionValue(col, item, options)));
     }
     return out;
   });
