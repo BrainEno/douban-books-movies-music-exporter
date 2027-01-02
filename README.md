@@ -26,7 +26,8 @@
   - `📦 完整全量归档` · `📅 只导今年记录` · `🧩 Notion 分库迁移` · `⚡ 极速清单预览`
 - 📊 **告别跨媒介空列**：书籍、电影、音乐、日记、广播各自使用**独立纯中文表头**，默认隐藏内部技术列，打开 Excel / Notion 直接清爽浏览。
 - 🔤 **多语言编码与歌名加固**：针对日文、繁体中文及欧洲重音字符，内置字节级智能解码（UTF-8 / GB18030 / Shift_JIS）、定向乱码修复、HTML 实体解码与 Unicode NFC 归一化；加固列表页与详情页标题提取，杜绝误把年份/角标当歌名、无简介时误抓短评。
-- 🛡️ **稳妥不中断**：支持断点续传（刷新/关页不白抓）、可视化进度条与 5 类阶段胶囊、请求限速与风控自动熔断，保护你的账号安全。
+- 🛡️ **稳妥不中断**：支持断点续传（刷新/关页不白抓）、增量备份早停（比对历史基线只抓新增/变更条目）、可视化进度条与 5 类阶段胶囊、请求限速与风控自动熔断，保护你的账号安全。
+- 🖼️ **离线画廊与档案分析**：内置零外部依赖单文件离线 HTML 个人书影音画廊（搜索、多维筛选、排序、明暗主题与详情弹窗）及个人书影音文化统计报告（含 SVG 图表），同时支持一键迁移至 **NeoDB / Letterboxd / Goodreads**。
 
 ---
 
@@ -37,11 +38,13 @@
 | 格式 | 适合谁 / 用在哪 | 亮点 |
 | --- | --- | --- |
 | **Excel (`.xlsx`)** | 绝大多数用户 / 存档查看 | 全量备份根目录生成 `douban-backup-YYYY-MM-DD.xlsx`，含 **书籍 / 电影 / 音乐 / 日记 / 广播** 5 个独立工作表 |
-| **Notion (`.csv` / `.zip`)** | Notion 个人数据库用户 | 分库纯中文表头、数值/日期/URL 类型规范化；长日记自动拆成独立 Markdown 页面，避免单元格截断 |
-| **Obsidian (`.obsidian.zip`)** | Obsidian 知识库用户 | 一条记录一个 `.md`（带 YAML Properties）+ 原生 `.base` 表格视图，解压进库即用 |
+| **Notion (`.csv` / `.zip`)** | Notion 个人数据库用户 | 分库纯中文表头、多艺术家/流派纯文本规范化、数值/日期/URL 类型校验；长日记自动拆成独立 Markdown 页面，避免单元格截断 |
+| **Obsidian (`.obsidian.zip`)** | Obsidian 知识库用户 | 一条记录一个 `.md`（带 YAML Properties）+ 原生 `.base` 表格/封面墙视图（中文列头 + 按状态/评分/年份/流派分组），解压进库即用 |
+| **离线 HTML 画廊 (`.html`)** | 本地浏览 / 视觉归档 | 单文件离线运行、零外部依赖，支持搜索、筛选、排序、明暗主题与详情弹窗 |
+| **跨平台迁移 CSV (`.zip`)** | 迁移到其他书影音平台 | 内置 **NeoDB / Letterboxd / Goodreads** 专用导入格式适配器 |
 | **Word (`.docx`)** | 打印留档 / 阅读整理 | 日记按月份分节、广播按时间线分节，保留段落与超链接 |
 | **通用 CSV (`.csv`)** | Numbers / Google Sheets / 数据分析 | 带 UTF-8 BOM 打开中文不乱码，内置 CSV 公式注入防护 |
-| **JSON (`.json`)** | 开发者 / 长期无损存档 | 保留完整原始结构，便于后续脚本二次处理 |
+| **JSON (`.json`)** | 开发者 / 长期无损存档 | 保留完整原始结构，支持作为增量备份基线与二次处理 |
 
 ---
 
@@ -102,7 +105,7 @@
 ## 支持的页面
 
 - **个人主页（全量备份入口）**：`https://www.douban.com/people/<你的ID>/`
-- **书籍 / 电影 / 音乐列表**：`https://book|movie|music.douban.com/people/<你的ID>/collect` · `/wish` · `/do`
+- **书籍 / 电影 / 音乐列表**：`https://book|movie|music.douban.com/people/<你的ID>/collect` · `/wish` · `/do` 及快捷入口 `https://book|movie|music.douban.com/mine`（含 `?status=collect|wish|do`）
 - **日记**：`https://www.douban.com/people/<你的ID>/notes` 及单篇 `/note/<ID>/`
 - **广播（动态）**：`https://www.douban.com/people/<你的ID>/statuses`
 - **豆列 / 书单**：`https://www.douban.com/doulist/<豆列ID>/`
@@ -163,7 +166,7 @@
 npm ci
 npm run build:all   # 同时构建 Userscript (script.js / script.user.js / script.meta.js) 与 Chrome/Edge 扩展
 npm run lint        # 语法、ESM 守卫、模块接线、更新通道与文档一致性检查
-npm run test:unit   # 36 个单元测试套件（1,160 条测试）
+npm run test:unit   # 41 个单元测试套件（1,208 条测试）
 npm run test:e2e    # jsdom 端到端验收测试（107 条场景）
 ```
 

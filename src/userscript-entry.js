@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.11.0
+// @version      2.11.1
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -1367,7 +1367,7 @@ import {
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
         导出当前「<b>${statusLabel}</b>」列表，使用${meta.label}专属干净表格，并自动补抓详情页字段。<br>
-        <span style="color:#888;">提示：仅导出列表页（不补抓详情）时，豆瓣评分、厂牌/出版社、介质、简评等字段将留空。</span>
+        <span style="color:#888;">提示：仅导出列表页（不补抓详情）时，豆瓣评分、厂牌/出版社、介质、简介等字段将留空。</span>
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">时间范围</label>

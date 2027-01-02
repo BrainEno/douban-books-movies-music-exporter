@@ -4,7 +4,21 @@
 `npm run build` 会在校验不通过时直接失败（GreasyFork / Tampermonkey 靠 `@version` 判断要不要更新，
 两边不一致时脚本管理器以为自己是最新的）。
 
-## 第二阶段（进行中，尚未发布）
+## v2.11.1（2027-01-03）
+
+- **Chrome / Edge 扩展与油猴 `/mine` 入口修复（Issue #37）**：`@match`、`manifest.json` `content_scripts`、列表页识别、`getPeopleIdFromUrl()` 与 `getListModeFromUrl()` 全面覆盖 `book|movie|music.douban.com/mine`（及 `?status=collect|wish|do`），修复通过扩展 Popup 快捷入口打开 `/mine` 时浮窗无法注入的问题。
+- **日文/中文/符号歌名 UTF-8 编码回归防护（Issue #38）**：补齐日语假名、汉字与特殊符号专辑名在 ZIP（UTF-8 标志位 `0x0800`）、Obsidian Markdown 与 Notion CSV 中的全链路无乱码回归测试，并在 README 补充 Windows `tar` CP437 排错提示。
+- **Notion CSV 与 Obsidian Bases 导出体验升级（Issue #39）**：
+  - Notion CSV 将数组/JSON 数组转为纯文本逗号分隔、自动拆分多艺术家并过滤混入流派的 4 位年份；列表页快速导出面板补充缺省字段提示。
+  - Obsidian `.base` 的 `properties` 改用 `note.<prop>` 与 `file.name` 以在 Obsidian 1.9–1.15+ 正确显示中文列头；`cards` 封面墙视图自动绑定 `image: note.cover`；新增按评分/年份/流派分组预设视图。
+  - `obsidianSafeFileBase()` 剥离控制字符与前导点号，避免 `.xxx.md` 隐藏文件被 Obsidian Bases 忽略；音乐条目在 `author` 与 `creators` 相同时自动去重；新增可选 `yamlBlockList`、`linkCreators`（`[[艺术家]]` 双链）及 `coverQuality` 封面大图升级能力。
+
+## v2.11.0（2026-12-29）
+
+- 新增单文件离线静态 HTML 个人书影音画廊、个人书影音统计分析与 SVG 文化报告、Chrome/Edge MV3 扩展 Popup 状态感知与快捷入口、跨平台迁移导出（NeoDB / Letterboxd / Goodreads）及增量备份早停策略。
+- 聚焦核心稳定品类（书籍、电影、音乐、日记、广播），清理低价值扩展品类代码并完成全模块生产级安全与性能审计。
+
+## 第二阶段（历史开发记录）
 
 ### 第 15 轮 · 一：把"该问的问到、该说的说出"——按类别出候选 + 备份范围透明化（2.8.0 → 2.9.0）
 

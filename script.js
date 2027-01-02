@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         豆瓣个人资料备份（一键全量导出 CSV / Notion / Obsidian / Excel / Word）
 // @namespace    https://github.com/BrainEno/douban-books-movies-music-exporter
-// @version      2.11.0
+// @version      2.11.1
 // @description  一键备份豆瓣的书籍、电影、音乐、日记与广播：自动翻页、详情页补抓、断点续抓，打包成单个 zip（内含 MANIFEST.json 清单）；也可按类别导出 CSV / Notion CSV / Excel XLSX / Word DOCX / Obsidian Markdown / JSON。全程本地运行，不上传数据。
 // @author       BrainEno
 // @license      MIT
@@ -12871,7 +12871,7 @@ ${list.map((item) => `  - ${yamlSerializeString(String(item))}`).join("\n")}`;
     const RETRY_TIMES = 2;
     const DETAIL_CONCURRENCY = SCHEDULER_DEFAULTS.concurrency;
     const DETAIL_JITTER_RATIO = SCHEDULER_DEFAULTS.jitterRatio;
-    const SCRIPT_VERSION = true ? "2.11.0" : "0.0.0+dev";
+    const SCRIPT_VERSION = true ? "2.11.1" : "0.0.0+dev";
     const FIELD_PREF_VERSION = 2;
     const FIELD_PREF_KEY = getPreferenceKey("fields");
     const FORMAT_PREF_KEY = getPreferenceKey("formats");
@@ -13816,7 +13816,7 @@ ${storageNotice}` : message;
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
         \u5BFC\u51FA\u5F53\u524D\u300C<b>${statusLabel}</b>\u300D\u5217\u8868\uFF0C\u4F7F\u7528${meta.label}\u4E13\u5C5E\u5E72\u51C0\u8868\u683C\uFF0C\u5E76\u81EA\u52A8\u8865\u6293\u8BE6\u60C5\u9875\u5B57\u6BB5\u3002<br>
-        <span style="color:#888;">\u63D0\u793A\uFF1A\u4EC5\u5BFC\u51FA\u5217\u8868\u9875\uFF08\u4E0D\u8865\u6293\u8BE6\u60C5\uFF09\u65F6\uFF0C\u8C46\u74E3\u8BC4\u5206\u3001\u5382\u724C/\u51FA\u7248\u793E\u3001\u4ECB\u8D28\u3001\u7B80\u8BC4\u7B49\u5B57\u6BB5\u5C06\u7559\u7A7A\u3002</span>
+        <span style="color:#888;">\u63D0\u793A\uFF1A\u4EC5\u5BFC\u51FA\u5217\u8868\u9875\uFF08\u4E0D\u8865\u6293\u8BE6\u60C5\uFF09\u65F6\uFF0C\u8C46\u74E3\u8BC4\u5206\u3001\u5382\u724C/\u51FA\u7248\u793E\u3001\u4ECB\u8D28\u3001\u7B80\u4ECB\u7B49\u5B57\u6BB5\u5C06\u7559\u7A7A\u3002</span>
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">\u65F6\u95F4\u8303\u56F4</label>
