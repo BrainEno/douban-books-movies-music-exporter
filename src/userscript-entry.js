@@ -45,6 +45,9 @@
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
 // @match        https://music.douban.com/people/*/do*
+// @match        https://book.douban.com/mine*
+// @match        https://movie.douban.com/mine*
+// @match        https://music.douban.com/mine*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -455,7 +458,10 @@ import {
       return location.hostname === "www.douban.com" && /^\/people\/[^/]+\/?$/.test(location.pathname);
     }
     function isMediaListPage() {
-      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && /^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname);
+      return /^(book|movie|music)\.douban\.com$/.test(location.hostname) && (
+        /^\/people\/[^/]+\/(collect|wish|do)/.test(location.pathname) ||
+        /^\/mine(\/|$)/.test(location.pathname)
+      );
     }
     function isDoulistPage() {
       return location.hostname === "www.douban.com" && /^\/doulist\/\d+\/?/.test(location.pathname);
@@ -487,7 +493,22 @@ import {
     }
     function getPeopleIdFromUrl() {
       const match = location.pathname.match(/\/people\/([^/]+)\//);
-      return match ? match[1] : "";
+      if (match) return match[1];
+      if (/^\/mine(\/|$)/.test(location.pathname) && typeof document !== "undefined") {
+        const candidates = [
+          '#db-usr-profile .info a[href*="/people/"]',
+          '.nav-user-account a[href*="/people/"]',
+          '#profile a[href*="/people/"]',
+          'a[href*="/people/"]'
+        ];
+        for (const selector of candidates) {
+          const el = qs(selector);
+          const href = el && el.getAttribute("href");
+          const dm = href && href.match(/\/people\/([^/?#]+)\//);
+          if (dm && dm[1]) return dm[1];
+        }
+      }
+      return "";
     }
     function getDoulistIdFromUrl() {
       const match = location.pathname.match(/\/doulist\/(\d+)\/?/);
@@ -535,6 +556,11 @@ import {
       if (isBackupRequest()) return "full";
       if (isNoteListPage() || isNotePage()) return "note";
       if (isBroadcastListPage()) return "broadcast";
+      if (/^\/mine(\/|$)/.test(location.pathname)) {
+        const status = (new URLSearchParams(location.search).get("status") || "").toLowerCase();
+        if (status === "wish" || status === "do" || status === "collect") return status;
+        return "collect";
+      }
       if (location.pathname.includes("/wish")) return "wish";
       if (location.pathname.includes("/do")) return "do";
       return "collect";
@@ -1339,7 +1365,8 @@ import {
       if (!panelBody) return;
       panelBody.innerHTML = `
       <div style="color:#666;margin-bottom:10px;font-size:12px;line-height:1.5;">
-        导出当前「<b>${statusLabel}</b>」列表，使用${meta.label}专属干净表格，并自动补抓详情页字段。
+        导出当前「<b>${statusLabel}</b>」列表，使用${meta.label}专属干净表格，并自动补抓详情页字段。<br>
+        <span style="color:#888;">提示：仅导出列表页（不补抓详情）时，豆瓣评分、厂牌/出版社、介质、简评等字段将留空。</span>
       </div>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;">时间范围</label>

@@ -259,5 +259,24 @@ await test('extractListItemVisibility 识别私密条目且不被简评文字误
   assert.equal(extractListItemVisibility(null), '');
 });
 
+await test('Issue #38 回归：日文假名/汉字/符号混排专辑标题 UTF-8 保持完整且无 mojibake', () => {
+  const titles = [
+    'Darkness - Darkness 浅川マキ作品集',
+    'INU - メシ喰うな',
+    'Ginparis Session = 銀巴里セッション',
+    '(((',
+  ];
+  for (const raw of titles) {
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><h1><span>${raw}</span></h1></body></html>`;
+    const bytes = new TextEncoder().encode(html);
+    const decoded = decodeHtmlBytes(bytes, 'text/html; charset=utf-8');
+    const dom = new JSDOM(typeof decoded === 'string' ? decoded : decoded.text);
+    const extracted = dom.window.document.querySelector('h1 span').textContent.trim();
+    assert.equal(extracted, raw);
+    assert.ok(!extracted.includes('\ufffd'));
+    assert.ok(!/Ã|ã€/.test(extracted));
+  }
+});
+
 console.log(`\n===== 文本编码与标题识别测试结果: ${passed} 通过, ${failed} 失败 =====\n`);
 if (failed > 0) process.exit(1);

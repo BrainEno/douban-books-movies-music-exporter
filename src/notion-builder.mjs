@@ -51,6 +51,50 @@ const MEDIA_OF_GROUP = {
  * - date 列：ISO 日期（Notion 认），拿不到日期交空
  * - url 列：必须是 http(s)，其它一律交空（Notion 会把非 URL 文本存成坏链接）
  */
+const MULTI_VALUE_FIELD_IDS = new Set(['creators', 'author', 'genre', 'tags', 'director', 'writers', 'casts']);
+const PURE_YEAR_RE = /^(19|20)\d{2}$/;
+
+/**
+ * 把多值字段（数组、JSON 数组字符串、或分隔符串联字符串）整理成 Notion CSV 友好的纯文本逗号分隔串。
+ * - `["坂本慎太郎"]` → `坂本慎太郎`
+ * - `Peter Brötzmann,Shoji Hano,Haruhiko Gotsu` → `Peter Brötzmann, Shoji Hano, Haruhiko Gotsu`
+ * - 流派（`filterYears: true`）自动过滤纯 4 位年份，避免 `2001`/`1977`/`1987` 污染流派列。
+ */
+export function formatNotionMultiValue(value, { filterYears = false } = {}) {
+  if (value === undefined || value === null || value === '') return '';
+  let items;
+  if (Array.isArray(value)) {
+    items = value;
+  } else {
+    const str = String(value).trim();
+    if (!str) return '';
+    if (str.startsWith('[') && str.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(str);
+        items = Array.isArray(parsed) ? parsed : [str];
+      } catch (_) {
+        items = [str];
+      }
+    } else {
+      items = [str];
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const entry of items) {
+    const raw = entry && typeof entry === 'object' ? (entry.name || entry.title || '') : String(entry ?? '');
+    for (const part of raw.split(/[/;；、|,，]/)) {
+      const cleaned = collapseCellText(part);
+      if (!cleaned) continue;
+      if (filterYears && PURE_YEAR_RE.test(cleaned)) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out.join(', ');
+}
+
 export function normalizeNotionValue(field, item) {
   let raw = getFieldValue(item, field.id);
   // 年份列：详情页抓到的是「2020-01」这种串而 year 可能空着。
@@ -62,6 +106,10 @@ export function normalizeNotionValue(field, item) {
   if (field.type === 'number') return toNumberOrEmpty(raw);
   if (field.type === 'date') return toIsoDateOrEmpty(raw || item.dateText);
   if (field.type === 'url') return /^https?:\/\//i.test(String(raw || '').trim()) ? String(raw).trim() : '';
+  if (MULTI_VALUE_FIELD_IDS.has(field.id)) {
+    const sourceVal = item[field.id] !== undefined ? item[field.id] : raw;
+    return formatNotionMultiValue(sourceVal, { filterYears: field.id === 'genre' });
+  }
   const text = typeof raw === 'string' ? raw : String(raw ?? '');
   if (field.asPageContent) return text;
   return collapseCellText(text);

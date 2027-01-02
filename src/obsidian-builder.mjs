@@ -93,17 +93,28 @@ export function toYearOrNull(value) {
   return match ? Number(match[0]) : null;
 }
 
-// 创作者/流派这类"列表或分号串"的字段 → 数组，Obsidian Properties 里是列表属性
-export function toListOrNull(value) {
+const PURE_YEAR_RE = /^(19|20)\d{2}$/;
+
+// 创作者/流派这类"列表或分隔符串"的字段 → 数组，Obsidian Properties 里是列表属性
+export function toListOrNull(value, { filterYears = false, splitComma = false } = {}) {
   if (value === undefined || value === null || value === '') return null;
-  if (Array.isArray(value)) {
-    const arr = value.map((v) => toSingleLine(v && v.name ? v.name : v)).filter(Boolean);
-    return arr.length ? arr : null;
+  const splitter = splitComma ? /[;/；、|,，]/ : /[;/；、|]/;
+  const rawList = Array.isArray(value) ? value : [value];
+  const arr = [];
+  const seen = new Set();
+  for (const entry of rawList) {
+    const raw = entry && typeof entry === 'object' && entry.name ? entry.name : entry;
+    const str = toSingleLine(raw);
+    if (!str) continue;
+    for (const part of str.split(splitter)) {
+      const cleaned = toSingleLine(part);
+      if (!cleaned) continue;
+      if (filterYears && PURE_YEAR_RE.test(cleaned)) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      arr.push(cleaned);
+    }
   }
-  const arr = String(value)
-    .split(/[;/；、|]/)
-    .map((s) => toSingleLine(s))
-    .filter(Boolean);
   return arr.length ? arr : null;
 }
 
@@ -211,8 +222,8 @@ export function buildSubjectObsidianFile(item, options = {}) {
     props.push({ prop, line: `${prop}: ${num}` });
     usedProps.push(prop);
   };
-  const addList = (prop, value) => {
-    const list = toListOrNull(value);
+  const addList = (prop, value, opts) => {
+    const list = toListOrNull(value, opts);
     if (!list) return;
     props.push({ prop, line: `${prop}: ${yamlSerializeArray(list)}` });
     usedProps.push(prop);
@@ -224,12 +235,21 @@ export function buildSubjectObsidianFile(item, options = {}) {
     usedProps.push(prop);
   };
 
+  const creatorsNorm = toSingleLine(Array.isArray(item.creators) ? item.creators.join(',') : item.creators);
+  const authorNorm = toSingleLine(Array.isArray(item.author) ? item.author.join(',') : item.author);
+  const skipDuplicateMusicAuthor = mediaType === 'music' && Boolean(creatorsNorm) && authorNorm === creatorsNorm;
+
   OBSIDIAN_FIELD_MAP.forEach((f) => {
     if (!want(f.id) || f.kind === 'section') return;
+    if (f.id === 'author' && skipDuplicateMusicAuthor) return;
     const value = item[f.id];
     if (value === undefined || value === null || value === '') return;
-    if (f.kind === 'list') addList(f.prop, value);
-    else if (f.kind === 'rating5' || f.kind === 'rating10') addNumber(f.prop, value);
+    if (f.kind === 'list') {
+      addList(f.prop, value, {
+        filterYears: f.id === 'genre',
+        splitComma: f.id === 'creators' || f.id === 'author' || f.id === 'genre',
+      });
+    } else if (f.kind === 'rating5' || f.kind === 'rating10') addNumber(f.prop, value);
     else if (f.kind === 'year') {
       const y = toYearOrNull(value);
       if (y === null) return;
@@ -293,6 +313,7 @@ export function buildSubjectObsidianFile(item, options = {}) {
   const meta = [];
   OBSIDIAN_FIELD_MAP.forEach((f) => {
     if (!want(f.id) || f.kind === 'section') return;
+    if (f.id === 'author' && skipDuplicateMusicAuthor) return;
     const value = item[f.id];
     if (value === undefined || value === null || value === '') return;
     let display = '';
@@ -420,10 +441,10 @@ export function buildObsidianBaseFile(mediaType, info = {}) {
     lines.push('    order:');
     columns.forEach((c) => lines.push(`      - ${c}`));
   }
-  // Cards 视图：把封面变成海报墙。Obsidian 1.9+ 内置布局，在视图设置里
-  // 选 Image property = cover 即可（cover 已经写进每篇笔记的 YAML）。
+  // Cards 视图：把封面变成海报墙。Obsidian 1.9+ 内置布局，自动绑定 image: note.cover。
   lines.push('  - type: cards');
   lines.push('    name: 封面墙');
+  if (coverOk) lines.push('    image: note.cover');
   lines.push('    order:');
   lines.push('      - file.name');
   if (coverOk) lines.push('      - cover');

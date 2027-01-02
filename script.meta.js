@@ -45,6 +45,9 @@
 // @match        https://music.douban.com/people/*/collect*
 // @match        https://music.douban.com/people/*/wish*
 // @match        https://music.douban.com/people/*/do*
+// @match        https://book.douban.com/mine*
+// @match        https://movie.douban.com/mine*
+// @match        https://music.douban.com/mine*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
